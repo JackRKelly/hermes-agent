@@ -151,7 +151,7 @@ class DispatchResult:
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
     idle_reclaimed: list[str] = field(default_factory=list)  # kanban_db_idle: no progress past the grace
-    held_cap: int = 0  # ready rows left unspawned by the host/board cap this tick (health snapshot)
+    held_cap: int = 0  # ready rows the tick's budget held back (health snapshot, CLI held-back line)
     held_limit: Optional[HeldByLimit] = None
     """Which limit set this tick's spawn budget when it left ready rows unspawned: the host
     total cap, a ``--max``/``kanban.max_spawn`` bound, or memory pressure. Set whenever a
