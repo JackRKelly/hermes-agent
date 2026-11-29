@@ -296,6 +296,21 @@ def test_other_blocked_runs_still_count(conn):
     assert _guard(conn, tid) == "run_cap"
 
 
+def test_a_claimed_runs_block_reason_quoting_the_marker_still_counts(conn):
+    """A real run ended by ``block_task`` keeps its claim lock (``_end_run``), so only the cap's
+    synthesized rows are skippable: a worker whose block reason merely quotes an earlier
+    ``[run-cap]`` park still spends a run (steer on t_358cd3ff)."""
+    tid = _card(conn)
+    _runs(conn, tid, 11)
+    run = kb.claim_task(conn, tid)
+    assert run is not None
+    assert kb.block_task(conn, tid, kind="needs_input", expected_run_id=run.current_run_id,
+                         reason=f"still looping after the {CAP_PARK} park")
+    assert kb.unblock_task(conn, tid)
+    # 11 crashed runs plus the claimed-and-blocked one: the cap is hit at 12, not floated by the quote.
+    assert _guard(conn, tid) == "run_cap"
+
+
 def test_reset_and_unblock_let_a_parked_card_run_again(conn, all_assignees_spawnable, spawns, spawn_fn):
     tid = _card(conn)
     _runs(conn, tid, 12, ago=3600)

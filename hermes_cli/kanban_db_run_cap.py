@@ -10,18 +10,20 @@ import sqlite3
 
 # Not real runs: quota bounces, spawn refusals and reclaims.
 UNCOUNTED = ("rate_limited", "spawn_failed", "reclaimed")
-# The cap's own park (``block_task`` on a ready or review card) books a zero-length ``blocked`` run
-# whose summary is this reason; counting it would keep every released card at the cap forever. The
+# The cap's own park (``record_guarded`` -> ``block_task``) books a zero-length ``blocked`` run whose
+# summary carries this reason; counting it would keep every released card at the cap forever. The
 # autopilot's untagged pass re-parks an owner-less park as ``[captain:untagged] <reason>``, booking a
-# second such row, so the marker is matched anywhere in the summary, never only as a prefix.
+# second such row, so the marker is matched anywhere in the summary, never only as a prefix. Only a
+# synthesized row counts as the cap's park (``claim_lock IS NULL``): a real claimed run whose block
+# reason merely quotes the text still counts.
 TAG = "[run-cap]"
 
 
 def hit(conn: sqlite3.Connection, task_id: str, now: int) -> bool:
     """True when the card ran ``HERMES_KANBAN_MAX_RUNS_PER_DAY`` (12) real runs in 24 h or
     ``HERMES_KANBAN_MAX_RUNS_PER_CARD`` (40) in total, both counted from its newest ``run_cap_reset``
-    event when that is later. Quota bounces, spawn refusals, reclaims and the cap's own parks are not
-    real runs. 0 turns a cap off."""
+    event when that is later. Quota bounces, spawn refusals, reclaims and the cap's own synthesized
+    parks are not real runs. 0 turns a cap off."""
     from hermes_cli import kanban_db as _kb
 
     per_day = _kb._env_int("HERMES_KANBAN_MAX_RUNS_PER_DAY", 12)
@@ -33,9 +35,12 @@ def hit(conn: sqlite3.Connection, task_id: str, now: int) -> bool:
     reset = max((_kb._to_epoch(r[0]) or 0 for r in conn.execute(
         "SELECT created_at FROM task_events WHERE task_id = ? AND kind = 'run_cap_reset'", (task_id,))), default=0)
     skip = ",".join("?" * len(UNCOUNTED))
+    # ``claim_lock IS NULL`` keeps the marker exclusion to the cap's own synthesized rows: a run a
+    # worker really claimed keeps its lock after it ends (``_end_run``), so a block reason merely
+    # quoting ``[run-cap]`` spends a run like any other.
     sql = (f"SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND started_at >= ? "
            f"AND COALESCE(outcome, '') NOT IN ({skip}) "
-           f"AND NOT (outcome = 'blocked' AND COALESCE(summary, '') LIKE ?)")
+           f"AND NOT (outcome = 'blocked' AND claim_lock IS NULL AND COALESCE(summary, '') LIKE ?)")
     counted = (*UNCOUNTED, f"%{TAG}%")
     if per_day > 0 and conn.execute(sql, (task_id, max(now - 86400, reset), *counted)).fetchone()[0] >= per_day:
         return True
