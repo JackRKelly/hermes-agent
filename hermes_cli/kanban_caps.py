@@ -442,11 +442,13 @@ def _read_dispatch_doc(path: Path) -> tuple[Any, Optional[str]]:
     """``(document, None)`` — the document may be ``None`` for an empty file — or ``(None, why)``
     when the file is absent or cannot be read (YAML error, permissions, unavailable backend).
 
-    Read through ``load_user_config_effective`` so the dispatcher's keys get the same ``${VAR}``
-    expansion and managed overlay the gateway's ``load_config`` applies; a raw read would disagree
-    with the caps the gateway enforces on a managed host. A file that vanished since the caller's
-    ``exists()`` check counts as unreadable: the loader's empty document would otherwise read as
-    "no caps", the fail-open the applied-caps record exists to prevent, not a fail-closed fallback.
+    Read through ``load_user_config_effective`` so the dispatcher's keys get the managed overlay
+    and ``${VAR}`` expansion the gateway applies, resolved against THIS process's env and secret
+    scope rather than the gateway's; a raw read would disagree with the caps the gateway enforces
+    on a managed host. The ``exists()`` re-check narrows, but cannot close, the vanish window
+    after the caller's check: a caught vanish reports unreadable rather than letting the loader
+    serve its empty document as "no caps" (the fail-open the applied-caps record exists to
+    prevent); a later vanish still reads as that document.
     """
     from hermes_cli.config_backend import ConfigBackendUnavailable
     from hermes_cli.config_effective import load_user_config_effective

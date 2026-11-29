@@ -233,11 +233,26 @@ def tick_spawn_budget(
     cap by N — exactly the fan-out the memory-derived default exists to prevent.
 
     Records the tightest limit on ``result.held_limit`` when one bounds the budget (the CLI's
-    held-back reporting attributes a hold to it). A tie keeps the bound ``--ignore-caps`` cannot
-    lift — ``max_spawn``, or memory's ceiling of one worker — so naming it never points at a flag
-    that would not help.
+    held-back reporting attributes a hold to it). A tie goes to memory: critical pressure spawns
+    nothing even uncapped, and elevated pressure's ceiling of one beats a cap that left room for
+    exactly one (raising ``--max`` or passing ``--ignore-caps`` would buy the same single worker).
+    A ``max_spawn``/host tie keeps ``max_spawn``, which ``--ignore-caps`` cannot lift — so naming
+    the tightest limit never points at a flag that would not help.
     """
     from hermes_cli import kanban_db_dispatch as kbd
+
+    # Sampled before the caps too, so a full cap under critical pressure is still attributed to
+    # memory: that pass would spawn nothing even with the caps lifted, and naming the cap would
+    # point at a flag that cannot help (#70 review finding F3).
+    pressure = kbd._memory_pressure_level()
+    if pressure == "critical":
+        result.memory_pressure = pressure
+        kbd._kb._log.warning(
+            "kanban dispatch: system memory pressure is critical; "
+            "spawning no new workers this tick (deferred, not dropped)"
+        )
+        result.held_limit = "memory"
+        return False, None
 
     # Count already-running tasks so max_spawn enforces concurrency, not a
     # per-tick budget: "running" tasks stay running until the worker makes a terminal
@@ -265,19 +280,9 @@ def tick_spawn_budget(
             spawn_budget = remaining
             result.held_limit = "host"
 
-    # Memory-pressure guard: a static cap can't see the host's actual state.
-    # critical -> spawn nothing this tick; elevated -> at most one new worker.
-    # Reclaim/promotion already ran, so bookkeeping stays live; deferred tasks
-    # wait for a later tick. "unknown" imposes no restriction.
-    pressure = kbd._memory_pressure_level()
-    if pressure == "critical":
-        result.memory_pressure = pressure
-        kbd._kb._log.warning(
-            "kanban dispatch: system memory pressure is critical; "
-            "spawning no new workers this tick (deferred, not dropped)"
-        )
-        result.held_limit = "memory"
-        return False, None
+    # Memory-pressure guard, continued: a static cap can't see the host's actual state.
+    # Elevated -> at most one new worker. Reclaim/promotion already ran, so bookkeeping
+    # stays live; deferred tasks wait for a later tick. "unknown" imposes no restriction.
     if pressure == "elevated":
         result.memory_pressure = pressure
         if spawn_budget is None or spawn_budget > 1:

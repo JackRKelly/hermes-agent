@@ -115,6 +115,22 @@ def test_cap_held_count(board):
     assert doc["dispatch"]["held_back"]["cap"] == 2
 
 
+def test_critical_memory_hold_stays_out_of_the_snapshot_cap(board, monkeypatch):
+    """A critical-memory stop is not a cap hold: schema-1 consumers (the assistant autopilot's
+    "full lane" check) label ``held_back.cap`` "cap", so it keeps its old value (0) under
+    critical pressure until the cap/max_spawn/memory split lands with that consumer
+    (#69 finding 8)."""
+    conn = board
+    monkeypatch.setattr(kbd, "_system_memory_sample",
+                        lambda: {"mem_available_kib": 32 * 1024, "mem_total_kib": 1024 * 1024})
+    for i in range(3):
+        kb.create_task(conn, title=f"t{i}", assignee="p3")
+    res = kbd.dispatch_once(conn, spawn_fn=_spawn, max_in_progress=10)
+    assert res.memory_pressure == "critical" and res.held_limit == "memory" and res.held_cap == 3
+    doc = json.loads(kbh.snapshot_path(kb.kanban_db_path()).read_text())
+    assert doc["dispatch"]["held_back"]["cap"] == 0
+
+
 def test_health_cli_prints_contract(board, capsys):
     conn = board
     kb.create_task(conn, title="t", assignee="p3")

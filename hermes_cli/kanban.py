@@ -638,11 +638,6 @@ def _rows_by_task(conn, table: str, ids: list[str]) -> dict[str, list]:
 def _cmd_diagnostics(args: argparse.Namespace) -> int:
     """List active diagnostics on the board via the same rule engine the dashboard uses."""
     from hermes_cli import kanban_diagnostics as kd
-    # Honour kanban.default_assignee as the fallback for unassigned ready tasks (#27145),
-    # kanban.max_in_progress as the global concurrency cap (#33488), kanban.max_in_progress_per_profile as
-    # the per-profile cap (#21582), and kanban.max_spawn as the cap on running workers on the board (#28805). Same
-    # semantics as the gateway dispatch path so behavior matches whether the user runs the CLI directly or
-    # relies on the gateway-embedded dispatcher.
     from hermes_cli.config import load_config
 
     diag_config = kd.config_from_runtime_config(load_config())

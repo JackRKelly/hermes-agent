@@ -2897,11 +2897,11 @@ def run_daemon(
 ) -> None:
     """Run the dispatcher in a loop until interrupted.
 
-    Calls :func:`dispatch_once` every ``interval`` seconds; exits cleanly on
-    SIGINT / SIGTERM so it is systemd-friendly. ``stop_event`` and ``on_tick``
-    are test hooks. Each tick resolves only ``kanban.max_in_progress`` and ``kanban.disk_guard``
-    from the invoking profile's own config, not the dispatcher's whole ``kanban:`` section that
-    ``hermes kanban dispatch`` applies: no per-profile cap or ``fast_lane``, but never uncapped.
+    Calls :func:`dispatch_once` every ``interval`` seconds; exits cleanly on SIGINT / SIGTERM so
+    it is systemd-friendly. ``stop_event`` and ``on_tick`` are test hooks. Each tick re-resolves
+    ``kanban.max_in_progress`` (explicit, else the memory-derived default: uncapped where memory
+    cannot be read) and ``kanban.disk_guard`` from the invoking profile, where ``dispatch_once``
+    also reads ``dispatch_profiles``, ``review_dispatch``, ``provider_breaker`` and ``idle_reclaim_*``.
     """
     import threading
 
