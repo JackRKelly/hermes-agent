@@ -233,8 +233,9 @@ def tick_spawn_budget(
     cap by N — exactly the fan-out the memory-derived default exists to prevent.
 
     Records the tightest limit on ``result.held_limit`` when one bounds the budget (the CLI's
-    held-back reporting attributes a hold to it). A tie keeps ``max_spawn``: it is the bound
-    ``--ignore-caps`` cannot lift, so naming it never points at a flag that would not help.
+    held-back reporting attributes a hold to it). A tie keeps the bound ``--ignore-caps`` cannot
+    lift — ``max_spawn``, or memory's ceiling of one worker — so naming it never points at a flag
+    that would not help.
     """
     from hermes_cli import kanban_db_dispatch as kbd
 
@@ -285,5 +286,7 @@ def tick_spawn_budget(
                 "limiting to at most 1 new worker this tick"
             )
             spawn_budget = 1
-            result.held_limit = "memory"
+        # Memory's ceiling of one binds even when a cap already left room for exactly one
+        # worker: ``--ignore-caps`` cannot lift it, so the hold must not be tagged "host".
+        result.held_limit = "memory"
     return True, spawn_budget

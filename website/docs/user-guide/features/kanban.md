@@ -1015,6 +1015,8 @@ All commands are also available as a slash command in the interactive CLI and in
 
 `--max-retries` is a per-task circuit-breaker override for the dispatcher. `--max-retries 1` blocks the task on the first non-successful attempt, while `--max-retries 3` allows two retries and blocks on the third failure. Omit it to use `kanban.failure_limit` from `config.yaml`, then the built-in default.
 
+`--max N` bounds running workers on the board, not the number of spawns in a pass: the pass spawns only while fewer than N workers are running, so `--max 1` starts nothing while any card runs. A pass without the flag takes `kanban.max_spawn` from the dispatcher's `config.yaml`; `--ignore-caps` does not lift either.
+
 ### Concurrency, scheduling, and child promotion config
 
 | Config key | Default | What it does |
@@ -1041,7 +1043,7 @@ kanban:
 
 The gateway dispatcher re-reads the three caps (`max_in_progress`, `max_in_progress_per_profile`, `max_in_progress_by_profile`) before every tick, so a change applies within one `dispatch_interval_seconds` with no gateway restart. The other `kanban.*` keys are still read at gateway start.
 
-A manual `hermes kanban dispatch` applies those caps too, whichever profile runs it: the pass reads its `kanban:` settings from the same `config.yaml` the gateway dispatcher reads — the path in that dispatcher's caps record, else the default home's `config.yaml` when it carries a `kanban:` section, else the invoking profile's own file. If that config exists but cannot be read, the pass applies the caps the dispatcher recorded as applied or refuses to run; the dashboard's "Nudge dispatcher" resolves the same caps. The output always names the caps applied, their source file, and (when something was held) held-back counts attributed to the limit that held them — the host cap, `--max`/`kanban.max_spawn`, per-profile caps, or memory pressure. Add `--ignore-caps` to step past the total and per-profile caps for one pass (`--max` still bounds running workers).
+A manual `hermes kanban dispatch` applies those caps too, whichever profile runs it: the pass takes seven keys from the `config.yaml` the gateway dispatcher reads — the path in that dispatcher's caps record, else the default home's `config.yaml` when it carries a `kanban:` section, else the invoking profile's own file — the three caps plus `max_spawn` (for one pass, `--max` overrides it), `default_assignee`, `fast_lane` and `disk_guard`. The rest of the `kanban:` section is still resolved from the invoking profile inside the tick: `dispatch_profiles`, `review_dispatch`, `provider_breaker` and `idle_reclaim_minutes`. If that config exists but cannot be read, the pass applies the caps the dispatcher recorded as applied or refuses to run; the dashboard's "Nudge dispatcher" resolves the same caps. The output always names the caps applied, their source file, and (when something was held) held-back counts attributed to the limit that held them — the host cap, `--max`/`kanban.max_spawn`, per-profile caps, or memory pressure. Add `--ignore-caps` to step past the total and per-profile caps for one pass (`--max` still bounds running workers).
 
 ```bash
 hermes kanban caps                                   # configured vs live caps, running/ready per lane

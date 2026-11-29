@@ -217,6 +217,24 @@ def test_dispatch_unknown_pressure_imposes_no_restriction(
     assert res.memory_pressure is None
 
 
+def test_dispatch_critical_pressure_attributes_every_held_row_to_memory(
+    kanban_home, all_assignees_spawnable, monkeypatch,
+):
+    """The critical stop holds every ready row: ``held_cap`` counts them and ``held_limit``
+    says memory, so ``hermes kanban dispatch`` reports ``held_back.memory``, not zeros."""
+    monkeypatch.setattr(
+        kbd, "_system_memory_sample", lambda: _pressure_sample("critical")
+    )
+    with kbc.connect() as conn:
+        for title in ("a", "b", "c"):
+            kb.create_task(conn, title=title, assignee="alice")
+        res = kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: 42)
+
+    assert res.memory_pressure == "critical"
+    assert res.held_limit == "memory"
+    assert res.held_cap == 3
+
+
 def test_dispatch_critical_pressure_still_runs_reclaim_bookkeeping(
     kanban_home, all_assignees_spawnable, monkeypatch,
 ):
