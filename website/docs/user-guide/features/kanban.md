@@ -992,7 +992,7 @@ hermes kanban heartbeat <id> [--note "..."]            # worker liveness signal 
 hermes kanban runs <id> [--json]                       # attempt history (one row per run)
 hermes kanban assignees [--json]                       # profiles on disk + per-assignee task counts
 hermes kanban dispatch [--dry-run] [--max N]           # one-shot pass
-        [--failure-limit N] [--json]
+        [--failure-limit N] [--ignore-caps] [--json]
 hermes kanban daemon --force                           # DEPRECATED — standalone dispatcher (use `hermes gateway start` instead)
         [--failure-limit N] [--pidfile PATH] [-v]
 hermes kanban stats [--json]                           # per-status + per-assignee counts
@@ -1040,6 +1040,8 @@ kanban:
 #### Changing concurrency live (no restart)
 
 The gateway dispatcher re-reads the three caps (`max_in_progress`, `max_in_progress_per_profile`, `max_in_progress_by_profile`) before every tick, so a change applies within one `dispatch_interval_seconds` with no gateway restart. The other `kanban.*` keys are still read at gateway start.
+
+A manual `hermes kanban dispatch` applies those caps too, whichever profile runs it: the pass reads its `kanban:` settings from the same `config.yaml` the gateway dispatcher reads — the path in that dispatcher's caps record, else the default home's `config.yaml` when it carries a `kanban:` section, else the invoking profile's own file. If that config exists but cannot be read, the pass applies the caps the dispatcher recorded as applied or refuses to run; the dashboard's "Nudge dispatcher" resolves the same caps. The output always names the caps applied, their source file, and (when something was held) held-back counts attributed to the limit that held them — the host cap, `--max`/`kanban.max_spawn`, per-profile caps, or memory pressure. Add `--ignore-caps` to step past the total and per-profile caps for one pass (`--max` still bounds running workers).
 
 ```bash
 hermes kanban caps                                   # configured vs live caps, running/ready per lane

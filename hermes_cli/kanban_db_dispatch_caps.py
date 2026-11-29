@@ -1,4 +1,5 @@
-"""Dispatcher concurrency caps: per-profile running counts and the opt-in fast lane.
+"""Dispatcher concurrency caps: the tick's host/board spawn budget, per-profile running counts
+and the opt-in fast lane.
 
 The fast lane (``kanban.fast_lane``) exists for short, latency-bound cards such as reply drafts:
 under the host caps (``max_in_progress``, ``max_in_progress_per_profile``) long builds hold every
@@ -207,7 +208,82 @@ def budget_after_fast_lane(
     if not spawned:
         return spawn_budget
     if lane.pressure == "elevated" or result.memory_pressure == "elevated":
+        # The elevated-pressure slot is spent: a hold this tick is memory's, not a cap's.
+        result.held_limit = "memory"
         return 0
     if dry_run and spawn_budget is not None:
         return max(spawn_budget - spawned, 0)
     return spawn_budget
+
+
+def tick_spawn_budget(
+    conn: sqlite3.Connection,
+    result: DispatchResult,
+    *,
+    max_spawn: Optional[int],
+    max_in_progress: Optional[int],
+    board: Optional[str],
+) -> tuple[bool, Optional[int]]:
+    """``(may_spawn, spawn_budget)`` for this tick; ``budget None`` = uncapped.
+
+    ``max_spawn`` is a live per-board concurrency cap (running + this tick's
+    spawns), not a per-tick budget — a per-tick reading would grow concurrency
+    by N every tick. ``max_in_progress`` is a HOST-level cap: running workers on
+    every other board count against the same budget, else N boards multiply the
+    cap by N — exactly the fan-out the memory-derived default exists to prevent.
+
+    Records the tightest limit on ``result.held_limit`` when one bounds the budget (the CLI's
+    held-back reporting attributes a hold to it). A tie keeps ``max_spawn``: it is the bound
+    ``--ignore-caps`` cannot lift, so naming it never points at a flag that would not help.
+    """
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    # Count already-running tasks so max_spawn enforces concurrency, not a
+    # per-tick budget: "running" tasks stay running until the worker makes a terminal
+    # board call (kanban_complete/kanban_block/kanban_request_review) or the TTL reclaims them.
+    running_count = 0
+    spawn_budget: Optional[int] = None
+    if max_spawn is not None or max_in_progress is not None:
+        running_count = kbd.count_running_tasks(conn)
+
+    # Both ready and review loops consume from the same budget.
+    if max_spawn is not None:
+        if running_count >= max_spawn:
+            result.held_limit = "max_spawn"
+            return False, None
+        spawn_budget = max_spawn - running_count
+        result.held_limit = "max_spawn"
+
+    if max_in_progress is not None:
+        total_running = running_count + kbd.count_running_tasks_other_boards(board)
+        if total_running >= max_in_progress:
+            result.held_limit = "host"
+            return False, None
+        remaining = max_in_progress - total_running
+        if spawn_budget is None or spawn_budget > remaining:
+            spawn_budget = remaining
+            result.held_limit = "host"
+
+    # Memory-pressure guard: a static cap can't see the host's actual state.
+    # critical -> spawn nothing this tick; elevated -> at most one new worker.
+    # Reclaim/promotion already ran, so bookkeeping stays live; deferred tasks
+    # wait for a later tick. "unknown" imposes no restriction.
+    pressure = kbd._memory_pressure_level()
+    if pressure == "critical":
+        result.memory_pressure = pressure
+        kbd._kb._log.warning(
+            "kanban dispatch: system memory pressure is critical; "
+            "spawning no new workers this tick (deferred, not dropped)"
+        )
+        result.held_limit = "memory"
+        return False, None
+    if pressure == "elevated":
+        result.memory_pressure = pressure
+        if spawn_budget is None or spawn_budget > 1:
+            kbd._kb._log.warning(
+                "kanban dispatch: system memory pressure is elevated; "
+                "limiting to at most 1 new worker this tick"
+            )
+            spawn_budget = 1
+            result.held_limit = "memory"
+    return True, spawn_budget

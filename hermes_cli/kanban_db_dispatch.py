@@ -22,8 +22,10 @@ from pathlib import Path
 from typing import Any
 from typing import Callable
 from typing import Iterator
+from typing import Literal
 from typing import Mapping
 from typing import Optional
+from typing import overload
 from typing import TYPE_CHECKING
 
 from hermes_cli.kanban_db_dispatch_argv import _hermes_path_argv, _looks_like_path, _path_search_names
@@ -79,6 +81,11 @@ DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 
 # Within this window a comment citing this card's own GitHub PR blocks re-spawn.
 _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
+
+
+# Which limit set a tick's spawn budget when it held ready rows back; read via
+# ``DispatchResult.held_limit`` so callers attribute a hold to the limit that caused it.
+HeldByLimit = Literal["host", "max_spawn", "memory"]
 
 
 @dataclass
@@ -145,6 +152,11 @@ class DispatchResult:
     no DB writes; the lock holder is making progress on the same board."""
     idle_reclaimed: list[str] = field(default_factory=list)  # kanban_db_idle: no progress past the grace
     held_cap: int = 0  # ready rows left unspawned by the host/board cap this tick (health snapshot)
+    held_limit: Optional[HeldByLimit] = None
+    """Which limit set this tick's spawn budget when it left ready rows unspawned: the host
+    total cap, a ``--max``/``kanban.max_spawn`` bound, or memory pressure. Set whenever a
+    budget existed (meaningful only with ``held_cap > 0``); the CLI's held-back line and its
+    ``--json`` attribution read it so a hold is never blamed on the wrong limit."""
     memory_pressure: Optional[str] = None
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
@@ -2291,67 +2303,6 @@ def _run_reclaim_phase(
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
 
-def _tick_spawn_budget(
-    conn: sqlite3.Connection,
-    result: DispatchResult,
-    *,
-    max_spawn: Optional[int],
-    max_in_progress: Optional[int],
-    board: Optional[str],
-) -> tuple[bool, Optional[int]]:
-    """``(may_spawn, spawn_budget)`` for this tick; ``budget None`` = uncapped.
-
-    ``max_spawn`` is a live per-board concurrency cap (running + this tick's
-    spawns), not a per-tick budget — a per-tick reading would grow concurrency
-    by N every tick. ``max_in_progress`` is a HOST-level cap: running workers on
-    every other board count against the same budget, else N boards multiply the
-    cap by N — exactly the fan-out the memory-derived default exists to prevent.
-    """
-    # Count already-running tasks so max_spawn enforces concurrency, not a
-    # per-tick budget: "running" tasks stay running until the worker makes a terminal
-    # board call (kanban_complete/kanban_block/kanban_request_review) or the TTL reclaims them.
-    running_count = 0
-    spawn_budget: Optional[int] = None
-    if max_spawn is not None or max_in_progress is not None:
-        running_count = count_running_tasks(conn)
-
-    # Both ready and review loops consume from the same budget.
-    if max_spawn is not None:
-        if running_count >= max_spawn:
-            return False, None
-        spawn_budget = max_spawn - running_count
-
-    if max_in_progress is not None:
-        total_running = running_count + count_running_tasks_other_boards(board)
-        if total_running >= max_in_progress:
-            return False, None
-        remaining = max_in_progress - total_running
-        if spawn_budget is None or spawn_budget > remaining:
-            spawn_budget = remaining
-
-    # Memory-pressure guard: a static cap can't see the host's actual state.
-    # critical -> spawn nothing this tick; elevated -> at most one new worker.
-    # Reclaim/promotion already ran, so bookkeeping stays live; deferred tasks
-    # wait for a later tick. "unknown" imposes no restriction.
-    pressure = _memory_pressure_level()
-    if pressure == "critical":
-        result.memory_pressure = pressure
-        _kb._log.warning(
-            "kanban dispatch: system memory pressure is critical; "
-            "spawning no new workers this tick (deferred, not dropped)"
-        )
-        return False, None
-    if pressure == "elevated":
-        result.memory_pressure = pressure
-        if spawn_budget is None or spawn_budget > 1:
-            _kb._log.warning(
-                "kanban dispatch: system memory pressure is elevated; "
-                "limiting to at most 1 new worker this tick"
-            )
-            spawn_budget = 1
-    return True, spawn_budget
-
-
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
     return conn.execute(
@@ -2436,7 +2387,8 @@ def _dispatch_once_locked(
     todo -> ready, then atomically claim each spawnable ready/review row and
     call ``spawn_fn(task, workspace_path, board) -> Optional[int]``, recording
     the PID so later ticks catch crashes before the TTL. Cap semantics:
-    :func:`_tick_spawn_budget`; ``fast_lane`` cards spawn first, past the caps
+    :func:`hermes_cli.kanban_db_dispatch_caps.tick_spawn_budget`; ``fast_lane`` cards spawn
+    first, past the caps
     (:func:`hermes_cli.kanban_db_dispatch_caps.run_fast_lane`). ``disk_guard``
     holds spawns on a nearly full disk (:mod:`hermes_cli.kanban_disk_guard`)."""
     result = DispatchResult()
@@ -2462,7 +2414,7 @@ def _dispatch_once_locked(
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running, disk=disk,
     )
     fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs)
-    may_spawn, spawn_budget = _tick_spawn_budget(
+    may_spawn, spawn_budget = _kbcaps.tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
     spawn_budget = _kbcaps.budget_after_fast_lane(result, spawn_budget, fast, dry_run=dry_run)
@@ -2520,7 +2472,15 @@ def _dispatch_once_locked(
     return result
 
 
-def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
+@overload
+def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int: ...
+
+
+@overload
+def _positive_int(value: Any, default: None = None, *, minimum: int = 1) -> Optional[int]: ...
+
+
+def _positive_int(value: Any, default: Optional[int] = None, *, minimum: int = 1) -> Optional[int]:
     try:
         parsed = int(value)
     except (TypeError, ValueError):
