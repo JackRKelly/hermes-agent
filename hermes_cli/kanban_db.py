@@ -3125,12 +3125,18 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None, actor: Optional[str] = None,
+    allow_review: bool = False,
 ) -> bool:
-    """``running``/``ready``/``review`` -> ``blocked`` (or ``todo`` / ``triage``, see :func:`_route_block`).
+    """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see :func:`_route_block`).
     ``kind='dependency'`` with no incomplete parent is re-kinded to ``needs_input`` (sticky) so
     ``recompute_ready`` cannot promote it into a context-free respawn. ``transient`` still counts
     toward the loop breaker so a forever-flaky task escalates. True on any transition. ``actor``
     (the parking profile) is stamped on the block event: action items bind their park to it.
+    ``allow_review`` extends the guard to ``review`` for the dispatcher's run-cap park only
+    (``kanban_db_run_cap.record_guarded``): review has no other mover (``claim_review_task`` is
+    dispatcher-only), so the dashboard PATCH, CLI, tool and Action Items callers keep refusing
+    ``review -> blocked`` exactly as the manual-move table (``kanban_workflow.DEFAULT_WORKFLOW``)
+    says they must.
 
     An already-``blocked`` card that the failure breaker parked UNTYPED (``block_kind IS NULL``,
     no live run) is classified in place when *kind* is supplied: ``block_kind``/``block_recurrences``
@@ -3149,7 +3155,7 @@ def block_task(
         # The breaker (``_record_task_failure``) parks cards ``blocked`` with no
         # ``block_kind`` and no ``blocked`` event -- the policy is the
         # supervisor's, not the kernel's -- but the transition guard below only
-        # matches running/ready/review, so that policy could never be attached later
+        # matches running/ready, so that policy could never be attached later
         # (#117363). Classify in place; never re-type or flap status. A caller
         # asserting run ownership (``expected_run_id``) cannot own a parked
         # card -- its run is over -- so it is refused like any stale worker.
@@ -3187,6 +3193,13 @@ def block_task(
             payload["rekind_reason"] = rekind_reason
         if actor:
             payload["actor"] = actor
+        # Every public caller's guard is running/ready; only ``record_guarded``'s run-cap
+        # park passes ``allow_review`` (a review card holds no live run, and
+        # ``claim_review_task`` is the lane's only mover, under the dispatch lock).
+        # Widening this guard for everyone would accept ``review -> blocked`` from the
+        # dashboard PATCH, ``hermes kanban block``, the tool and the Action Items park,
+        # which the manual-move table refuses (tests/plugins/test_kanban_workflow_matrix.py).
+        lanes = "('running', 'ready', 'review')" if allow_review else "('running', 'ready')"
         sql = f"""
                 UPDATE tasks
                    SET status        = '{new_status}',
@@ -3195,7 +3208,7 @@ def block_task(
                        worker_pid    = NULL,
                        {set_sql}
                  WHERE id = ?
-                   AND status IN ('running', 'ready', 'review')
+                   AND status IN {lanes}
                 """
         params = (*params, task_id)
         if expected_run_id is not None:

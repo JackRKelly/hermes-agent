@@ -366,9 +366,21 @@ def _at_the_daily_cap(conn, tid: str) -> None:
     _runs(conn, tid, 12 - runs)
 
 
+def test_only_the_run_cap_park_moves_a_review_card(conn):
+    """``block_task`` keeps the public guard at running/ready: the dashboard PATCH, ``hermes kanban
+    block``, the tool and the Action Items park must keep refusing ``review -> blocked`` exactly as
+    the manual-move table says (tests/plugins/test_kanban_workflow_matrix.py re-measures the live
+    API), while ``record_guarded``'s run-cap park passes ``allow_review``."""
+    tid = _review_card(conn)
+    assert kb.block_task(conn, tid, kind="needs_input", reason="not the dispatcher's park") is False
+    task = kb.get_task(conn, tid)
+    assert task is not None and task.status == "review"
+
+
 def test_a_capped_review_card_is_parked_not_silently_skipped(conn, all_assignees_spawnable, spawns, spawn_fn):
-    """``block_task`` accepts a review card now: the cap parks it needs_input for Jack instead of
-    recording a ``respawn_guarded`` event every tick while no reviewer spawns (t_78892195)."""
+    """The run-cap park (``allow_review``) moves a review card: the cap parks it needs_input for
+    Jack instead of recording a ``respawn_guarded`` event every tick while no reviewer spawns
+    (t_78892195)."""
     tid = _review_card(conn)
     _at_the_daily_cap(conn, tid)
     res = kbd.dispatch_once(conn, spawn_fn=spawn_fn)

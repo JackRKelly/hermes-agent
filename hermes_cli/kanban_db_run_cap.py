@@ -50,7 +50,10 @@ def record_guarded(conn: sqlite3.Connection, task_id: str, guard_reason: str) ->
     with _kb.write_txn(conn):
         _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
     if guard_reason == "run_cap":
-        _kb.block_task(conn, task_id, kind="needs_input", actor="dispatcher", reason=(
+        # ``allow_review``: this dispatcher park is the one caller that may move a review card
+        # (t_78892195 otherwise got a guard event per tick with no reviewer ever spawning). Every
+        # public caller keeps the running/ready guard -- see ``block_task``.
+        _kb.block_task(conn, task_id, kind="needs_input", actor="dispatcher", allow_review=True, reason=(
             f"{TAG} Too many runs without finishing (12 in 24 h or 40 total). Look at why it loops, "
             "then unblock it. To give it 40 more runs, add a run_cap_reset event: sqlite3 ~/.hermes/kanban.db "
             f"\"insert into task_events(task_id,kind,created_at) values('{task_id}','run_cap_reset',strftime('%s','now'))\""))
