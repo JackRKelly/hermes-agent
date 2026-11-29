@@ -11,7 +11,9 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Any, Mapping, Optional
 
+from hermes_cli import kanban_caps as kcaps
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
@@ -60,37 +62,99 @@ def _cmd_tail(args: argparse.Namespace) -> int:
     return _poll_loop(args.interval, tick)
 
 
+def _caps_line(caps: kcaps.KanbanCaps, effective_total: Optional[int], source: Optional[Path],
+               *, ignored: bool = False) -> str:
+    """One line naming the caps this pass applied and the config file they came from.
+
+    ``ignored`` marks a ``--ignore-caps`` pass, where the values shown are what the pass
+    stepped past, not what it applied.
+    """
+    total = "uncapped" if effective_total is None else str(effective_total)
+    per = "no per-profile cap" if caps.per_profile is None else f"{caps.per_profile} per profile"
+    by = ""
+    if caps.by_profile:
+        by = " [" + ", ".join(f"{name}={cap}" for name, cap in caps.by_profile) + "]"
+    src = f" ({source})" if source else ""
+    line = f"Caps: {total} total / {per}{by}{src}"
+    return f"{line} (ignored this pass)" if ignored else line
+
+
+# How a hold names its cause in the held-back line (DispatchResult.held_limit -> cause, hint).
+_HOLD_CAUSES: dict[str, tuple[str, str]] = {
+    "host": ("the host cap", "; --ignore-caps exceeds it"),
+    "max_spawn": ("--max/kanban.max_spawn", "; raise it to spawn them"),
+    "memory": ("memory pressure", "; deferred to a later tick"),
+}
+
+
+def _held_back_report(res: kbd.DispatchResult) -> tuple[list[str], dict[str, int]]:
+    """Human lines and JSON counts attributing this pass's holds to the limit that made them.
+
+    ``res.held_cap`` counts ready rows the tick's spawn budget left unspawned, and that budget
+    is the tightest of the host cap, ``--max``/``kanban.max_spawn`` and memory pressure
+    (``DispatchResult.held_limit``) — so the line names the real cause and recommends
+    ``--ignore-caps`` only when a cap actually held. ``skipped_per_profile_capped`` is a
+    separate bucket.
+    """
+    held_budget = res.held_cap
+    held_profile = len(res.skipped_per_profile_capped)
+    lines: list[str] = []
+    if held_budget:
+        cause, hint = _HOLD_CAUSES.get(res.held_limit or "", ("the tick's spawn budget", ""))
+        lines.append(f"Held back by {cause}: {held_budget}{hint}")
+    if held_profile:
+        lines.append(f"Deferred by per-profile caps: {held_profile}; --ignore-caps exceeds them")
+    counts = {
+        "cap": held_budget if res.held_limit == "host" else 0,
+        "per_profile_cap": held_profile,
+        "max_spawn": held_budget if res.held_limit == "max_spawn" else 0,
+        "memory": held_budget if res.held_limit == "memory" else 0,
+    }
+    return lines, counts
+
+
 def _cmd_dispatch(args: argparse.Namespace) -> int:
-    # Honour kanban.default_assignee, kanban.max_in_progress,
-    # kanban.max_in_progress_per_profile, kanban.fast_lane and kanban.max_spawn with the same
-    # semantics as the gateway dispatch path.
-    try:
-        from hermes_cli.config import load_config
-        _cfg = load_config()
-        _kanban_cfg = _cfg.get("kanban", {}) if isinstance(_cfg, dict) else {}
-        default_assignee = (_kanban_cfg.get("default_assignee") or "").strip() or None
-        max_in_progress_per_profile = kbd._positive_int(
-            _kanban_cfg.get("max_in_progress_per_profile"), None
-        )
-        # Per-lane overrides; dispatch_once drops non-positive entries.
-        by_profile = _kanban_cfg.get("max_in_progress_by_profile")
-        max_in_progress_by_profile = dict(by_profile) if isinstance(by_profile, dict) else None
-        # Memory-derived default when unset — same fallback the gateway applies.
-        max_in_progress = kbd.resolve_max_in_progress(
-            kbd._positive_int(_kanban_cfg.get("max_in_progress"), None)
-        )
-        # CLI --max is the more explicit signal, so it wins over kanban.max_spawn.
-        cli_max = getattr(args, "max", None)
-        max_spawn = (
-            cli_max if cli_max is not None else kbd._positive_int(_kanban_cfg.get("max_spawn"), None)
-        )
-        fast_lane = parse_fast_lane(_kanban_cfg.get("fast_lane"))
-        disk_guard = parse_disk_guard(_kanban_cfg.get("disk_guard"))
-    except Exception:
-        default_assignee = max_in_progress_per_profile = max_in_progress = fast_lane = None
-        disk_guard = parse_disk_guard(None)  # unreadable config: guarded with the defaults
-        max_in_progress_by_profile = None
-        max_spawn = getattr(args, "max", None)
+    # Honour kanban.default_assignee, kanban.max_in_progress, kanban.max_in_progress_per_profile,
+    # kanban.max_in_progress_by_profile, kanban.fast_lane and kanban.max_spawn with the same
+    # semantics as the gateway dispatch path, read from the config the gateway dispatcher reads
+    # (kanban_caps.dispatcher_dispatch_config): the caps bound the HOST, and a one-shot pass can
+    # run under any profile — the Nov 27, 2026 pass from a profile without a kanban: section
+    # spawned 78 workers past the host cap because it saw only that profile's file.
+    ignore_caps = bool(getattr(args, "ignore_caps", False))
+    resolved = kcaps.dispatcher_dispatch_config()
+    if resolved.caps is None:
+        # Fail closed: the dispatcher's config exists but cannot be read and no applied-caps
+        # record is usable; running uncapped here is the incident this pass must never repeat.
+        if not ignore_caps:
+            return _err(
+                f"kanban dispatch: {resolved.unreadable} exists but cannot be read and no "
+                "applied-caps record is usable; refusing to dispatch uncapped. Fix the file, or "
+                "pass --ignore-caps to run this pass without caps.", 2)
+        print(f"warning: {resolved.unreadable} exists but cannot be read; dispatching with no "
+              "caps (--ignore-caps)", file=sys.stderr)
+    elif resolved.notice:
+        print(f"warning: {resolved.notice}", file=sys.stderr)
+    caps = resolved.caps or kcaps.KanbanCaps()
+    section: Mapping[str, Any] = resolved.section
+    raw_default = section.get("default_assignee")
+    default_assignee = (raw_default.strip() or None) if isinstance(raw_default, str) else None
+    max_spawn_from_config = kbd._positive_int(section.get("max_spawn"), None)
+    fast_lane = parse_fast_lane(section.get("fast_lane"))
+    disk_guard = parse_disk_guard(section.get("disk_guard"))
+    # Memory-derived default when unset — same fallback the gateway applies.
+    max_in_progress = resolved.effective_total if resolved.caps is not None else None
+    max_in_progress_per_profile = caps.per_profile
+    # Per-lane overrides; dispatch_once drops non-positive entries.
+    max_in_progress_by_profile = dict(caps.by_profile) or None
+    # CLI --max is the more explicit signal, so it wins over kanban.max_spawn.
+    cli_max = getattr(args, "max", None)
+    max_spawn = cli_max if cli_max is not None else max_spawn_from_config
+    if ignore_caps:
+        # One deliberate pass past the caps for an operator who takes responsibility; --max,
+        # the respawn guards, the provider breaker and the memory and disk guards still bound it.
+        max_in_progress = max_in_progress_per_profile = max_in_progress_by_profile = None
+        print("warning: --ignore-caps: ignoring the total and per-profile caps for this pass "
+              "(--max still bounds running workers on the board)", file=sys.stderr)
     with kbc.connect_closing() as conn:
         res = kbd.dispatch_once(
             conn,
@@ -104,6 +168,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             fast_lane=fast_lane,
             disk_guard=disk_guard,
         )
+    held_lines, held_counts = _held_back_report(res)
+    # The caps line and --json report the dispatcher's configured caps and their source — what
+    # this pass stepped past under --ignore-caps, so `caps_ignored` has a referent.
+    caps_source = resolved.caps_source or resolved.source
     if getattr(args, "json", False):
         _print_json({
             **{k: getattr(res, k)
@@ -127,8 +195,13 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
+            "caps": {**caps.as_dict(), "effective_total": resolved.effective_total,
+                     "source": str(caps_source) if caps_source else None},
+            "held_back": held_counts,
+            "caps_ignored": ignore_caps,
         }, ascii=True)
         return 0
+    print(_caps_line(caps, resolved.effective_total, caps_source, ignored=ignore_caps))
     print(f"Reclaimed:    {res.reclaimed}")
     if res.reaped_terminal_workers:
         print(f"Reaped workers of finished tasks: {', '.join(res.reaped_terminal_workers)}")
@@ -170,6 +243,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print("Skipped: another dispatcher holds this board's lock (no writes this tick)")
     if res.memory_pressure:
         print(f"Memory pressure {res.memory_pressure}: new workers restricted this tick")
+    for line in held_lines:
+        print(line)
     return 0
 
 

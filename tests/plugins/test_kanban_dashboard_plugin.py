@@ -499,6 +499,28 @@ def test_dispatch_nudge_is_disk_guarded(client, monkeypatch):
     assert body["disk_guard"] == "all_paused"
     assert [tid, "disk_low"] in body["respawn_guarded"] and body["spawned"] == []
 
+
+def test_dispatch_nudge_applies_the_dispatchers_caps(client, kanban_home, monkeypatch):
+    """The nudge resolves the caps the gateway dispatcher enforces (kanban_caps
+    .dispatcher_dispatch_config): it must not be a second uncapped entry point past the host
+    cap (Nov 27, 2026)."""
+    from hermes_cli import profiles
+
+    monkeypatch.setattr(profiles, "profile_exists", lambda name: True)
+    (kanban_home / "config.yaml").write_text("kanban:\n  max_in_progress: 1\n", encoding="utf-8")
+    for i in range(3):
+        client.post("/api/plugins/kanban/tasks", json={"title": f"work {i}", "assignee": "worker"})
+    body = client.post("/api/plugins/kanban/dispatch?dry_run=true&max=8").json()
+    assert len(body["spawned"]) == 1
+
+
+def test_dispatch_nudge_refuses_an_unreadable_config(client, kanban_home):
+    """An unreadable dispatcher config with no applied-caps record is a 409, not an uncapped run."""
+    (kanban_home / "config.yaml").write_text("kanban: [unterminated\n", encoding="utf-8")
+    r = client.post("/api/plugins/kanban/dispatch?dry_run=true&max=4")
+    assert r.status_code == 409
+    assert "cannot be read" in r.json()["detail"]
+
 # ---------------------------------------------------------------------------
 # Triage column (new v1 status)
 # ---------------------------------------------------------------------------
