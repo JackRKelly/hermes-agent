@@ -5,7 +5,9 @@ Regression for the Nov 27, 2026 fan-out: a pass from a profile whose ``config.ya
 gateway dispatcher enforces never applied and the pass spawned 78 workers past them. The CLI
 now takes its whole ``kanban:`` section from the config the gateway dispatcher reads — the path
 recorded in the live-caps record, else the default home's ``config.yaml``, else the invoking
-profile's own file — and reports the caps applied plus what the caps held back.
+profile's own file — and reports the caps applied plus what the caps held back. A dispatcher
+config that exists but cannot be read never falls through to a config without caps: the pass
+applies the caps the dispatcher recorded as applied, or refuses (``--ignore-caps`` overrides).
 """
 
 from __future__ import annotations
@@ -82,8 +84,7 @@ def test_total_cap_holds_back_the_rest(home, spawns, capsys):
     assert spawns == [first, second]
     out = capsys.readouterr().out
     assert f"Caps: 2 total / no per-profile cap ({home / 'config.yaml'})" in out
-    assert ("Held back by caps: 2 (host cap: 2, per-profile caps: 0); "
-            "--ignore-caps exceeds them") in out
+    assert "Held back by the host cap: 2; --ignore-caps exceeds it" in out
     assert "Deferred" not in out
     with kbc.connect_closing() as conn:
         unfinished = (kb.get_task(conn, third), kb.get_task(conn, fourth))
@@ -98,7 +99,7 @@ def test_per_profile_cap_defers_the_next_card(home, spawns, capsys):
     out = capsys.readouterr().out
     assert f"Caps: 10 total / 1 per profile ({home / 'config.yaml'})" in out
     assert f"Deferred (builder at per-profile cap, 1 running): {second}" in out
-    assert "Held back by caps: 1 (host cap: 0, per-profile caps: 1)" in out
+    assert "Deferred by per-profile caps: 1; --ignore-caps exceeds them" in out
 
 
 def test_by_profile_override_caps_one_lane_only(home, spawns, capsys):
@@ -151,9 +152,72 @@ def test_without_a_record_the_default_home_config_wins_over_the_profile(
     assert f"Caps: 2 total / no per-profile cap ({home / 'config.yaml'})" in capsys.readouterr().out
 
 
+def test_unreadable_dispatcher_config_applies_the_recorded_caps(home, spawns, capsys, monkeypatch):
+    """A recorded config that exists but does not parse never falls through to a config
+    without caps: the pass applies the caps the dispatcher recorded as applied.
+
+    The invoking profile's own config is readable (the Nov 27 shape — the broken file belongs
+    to the dispatcher), so the pre-existing ``kanban.dispatch_profiles`` fail-closed read is
+    not what keeps the card count down; the record's caps are."""
+    config = home / "config.yaml"
+    config.write_text("kanban: [unterminated\n", encoding="utf-8")
+    kcaps.write_live_caps(kcaps.KanbanCaps(total=2, per_profile=1), effective_total=2,
+                          config_path=config)
+    other = home / "profiles" / "other"
+    other.mkdir(parents=True)
+    (other / "config.yaml").write_text("display:\n  skin: default\n", encoding="utf-8")
+    first, second, third = _ready_tasks(("builder", 100), ("builder", 90), ("builder", 80))
+    monkeypatch.setenv("HERMES_HOME", str(other))
+    assert _run("dispatch") == 0
+    assert spawns == [first]  # the record's per-profile cap 1, not the broken file
+    with kbc.connect_closing() as conn:
+        second_task = kb.get_task(conn, second)
+        third_task = kb.get_task(conn, third)
+    assert second_task is not None and second_task.status == "ready"
+    assert third_task is not None and third_task.status == "ready"
+    captured = capsys.readouterr()
+    assert "exists but cannot be read" in captured.err
+    assert f"Caps: 2 total / 1 per profile ({kcaps.live_caps_path()})" in captured.out
+
+
+def test_unreadable_home_config_falls_back_to_the_recorded_caps(home, spawns, capsys, monkeypatch, tmp_path):
+    """The default-home branch fails closed the same way when the recorded file itself is gone."""
+    kcaps.write_live_caps(kcaps.KanbanCaps(total=1), effective_total=1,
+                          config_path=tmp_path / "moved-away" / "config.yaml")
+    (home / "config.yaml").write_text("kanban: [unterminated\n", encoding="utf-8")
+    other = home / "profiles" / "other"
+    other.mkdir(parents=True)
+    (other / "config.yaml").write_text("display:\n  skin: default\n", encoding="utf-8")
+    first, _second = _ready_tasks(("builder", 100), ("builder", 90))
+    monkeypatch.setenv("HERMES_HOME", str(other))
+    assert _run("dispatch") == 0
+    assert spawns == [first]
+    captured = capsys.readouterr()
+    assert "exists but cannot be read" in captured.err
+    assert "Held back by the host cap: 1" in captured.out
+
+
+def test_unreadable_config_without_a_record_refuses_until_ignore_caps(home, spawns, capsys, monkeypatch):
+    """No record and an unreadable dispatcher config: refuse instead of running uncapped;
+    ``--ignore-caps`` is the explicit way past."""
+    config = home / "config.yaml"
+    config.write_text("kanban: [unterminated\n", encoding="utf-8")
+    other = home / "profiles" / "other"
+    other.mkdir(parents=True)
+    (other / "config.yaml").write_text("display:\n  skin: default\n", encoding="utf-8")
+    first, second = _ready_tasks(("builder", 100), ("builder", 90))
+    monkeypatch.setenv("HERMES_HOME", str(other))
+    assert _run("dispatch") == 2
+    assert spawns == []
+    err = capsys.readouterr().err
+    assert "exists but cannot be read" in err and str(config) in err
+    assert _run("dispatch", "--ignore-caps") == 0
+    assert spawns == [first, second]
+
+
 def test_invalid_caps_fall_back_like_the_gateway_boot(home, spawns, capsys):
     """A half-valid set (per-profile above total) must not drop every cap: the gateway boots
-    on the plain integer values, so this pass does too."""
+    on the plain integer values, so this pass does too when no dispatcher is running."""
     _write_config(home, "kanban:\n  max_in_progress: 1\n  max_in_progress_per_profile: 5\n")
     first, _second = _ready_tasks(("builder", 100), ("builder", 90))
     assert _run("dispatch") == 0
@@ -161,6 +225,40 @@ def test_invalid_caps_fall_back_like_the_gateway_boot(home, spawns, capsys):
     captured = capsys.readouterr()
     assert "is above max_in_progress=1" in captured.err
     assert f"Caps: 1 total / 5 per profile ({home / 'config.yaml'})" in captured.out
+
+
+def test_invalid_live_edit_keeps_the_running_dispatchers_caps(home, spawns, capsys):
+    """A live edit past the 1..32 guard is ignored by the running dispatcher
+    (``CapsReloader.poll`` keeps its applied caps); the pass must not run under values the
+    gateway refused, so it applies the live record's caps instead of the boot fallback."""
+    config = home / "config.yaml"
+    config.write_text("kanban:\n  max_in_progress: 40\n", encoding="utf-8")
+    kcaps.write_live_caps(kcaps.KanbanCaps(total=8, per_profile=2), effective_total=8,
+                          config_path=config)
+    _ready_tasks(("builder", 100), ("builder", 90), ("builder", 80))
+    assert _run("dispatch") == 0
+    assert len(spawns) == 2  # the live record's per-profile 2, not 40 from the invalid edit
+    captured = capsys.readouterr()
+    assert "fail validation" in captured.err
+    assert "the running dispatcher keeps 8/2" in captured.err
+    assert f"Caps: 8 total / 2 per profile ({kcaps.live_caps_path()})" in captured.out
+
+
+def test_a_max_hold_is_attributed_to_max_spawn_not_the_cap(home, spawns, capsys):
+    """``held_cap`` counts rows the tick's budget held: with ``--max`` binding, the line names
+    ``--max`` and does not recommend ``--ignore-caps``, which would not lift it."""
+    _write_config(home, "kanban:\n  max_in_progress: 30\n")
+    first, _second, _third = _ready_tasks(("builder", 100), ("builder", 90), ("builder", 80))
+    assert _run("dispatch", "--max", "1") == 0
+    assert spawns == [first]
+    out = capsys.readouterr().out
+    assert "Held back by --max/kanban.max_spawn: 2; raise it to spawn them" in out
+    assert "--ignore-caps exceeds" not in out
+    assert _run("dispatch", "--max", "1", "--ignore-caps") == 0
+    assert spawns == [first]
+    out = capsys.readouterr().out
+    assert "Held back by --max/kanban.max_spawn: 2; raise it to spawn them" in out
+    assert "--ignore-caps exceeds" not in out
 
 
 def test_ignore_caps_spawns_past_them(home, spawns, capsys):
@@ -174,7 +272,8 @@ def test_ignore_caps_spawns_past_them(home, spawns, capsys):
     assert spawns == [first, second, third]
     captured = capsys.readouterr()
     assert "--ignore-caps" in captured.err
-    assert f"Caps: 1 total / 1 per profile ({home / 'config.yaml'})" in captured.out
+    assert (f"Caps: 1 total / 1 per profile ({home / 'config.yaml'}) (ignored this pass)"
+            in captured.out)
 
 
 def test_dry_run_reports_caps_and_holds_without_spawning(home, spawns, capsys):
@@ -184,7 +283,7 @@ def test_dry_run_reports_caps_and_holds_without_spawning(home, spawns, capsys):
     assert spawns == []
     out = capsys.readouterr().out
     assert f"Caps: 2 total / 1 per profile ({home / 'config.yaml'})" in out
-    assert "Held back by caps: 1 (host cap: 0, per-profile caps: 1)" in out
+    assert "Deferred by per-profile caps: 1; --ignore-caps exceeds them" in out
 
 
 def test_json_carries_caps_and_held_back_counts(home, spawns, capsys):
@@ -196,9 +295,17 @@ def test_json_carries_caps_and_held_back_counts(home, spawns, capsys):
         "total": 2, "per_profile": None, "by_profile": {},
         "effective_total": 2, "source": str(home / "config.yaml"),
     }
-    assert payload["held_back"] == {"cap": 1, "per_profile_cap": 0}
+    assert payload["held_back"] == {"cap": 1, "per_profile_cap": 0, "max_spawn": 0, "memory": 0}
     assert payload["caps_ignored"] is False
     assert [s["task_id"] for s in payload["spawned"]] == [first, second]
+
+
+def test_json_held_back_attributes_a_max_hold(home, spawns, capsys):
+    _write_config(home, "kanban:\n  max_in_progress: 30\n")
+    _ready_tasks(("builder", 100), ("builder", 90), ("builder", 80))
+    assert _run("dispatch", "--max", "1", "--json") == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["held_back"] == {"cap": 0, "per_profile_cap": 0, "max_spawn": 2, "memory": 0}
 
 
 def test_json_marks_ignored_caps(home, spawns, capsys):
@@ -209,4 +316,4 @@ def test_json_marks_ignored_caps(home, spawns, capsys):
     assert payload["caps_ignored"] is True
     assert payload["caps"]["total"] == 1  # what the dispatcher's config says
     assert len(payload["spawned"]) == 2  # what this pass did
-    assert payload["held_back"] == {"cap": 0, "per_profile_cap": 0}
+    assert payload["held_back"] == {"cap": 0, "per_profile_cap": 0, "max_spawn": 0, "memory": 0}

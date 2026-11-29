@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 from hermes_cli import kanban_db
 from hermes_cli import kanban_workflow
 from hermes_cli.web_read_coalescing import coalesced_read
+from hermes_cli import kanban_caps as kcaps
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
@@ -1313,10 +1314,26 @@ def get_task_log(task_id: str, tail: Optional[int] = Query(None, ge=1, le=2_000_
 
 @router.post("/dispatch")
 def dispatch(dry_run: bool = Query(False), max_n: int = Query(8, alias="max"), board: Optional[str] = Query(None)):
-    """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick."""
+    """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick.
+
+    Applies the same host total and per-profile caps the gateway dispatcher enforces, resolved
+    from the dispatcher's config (``kanban_caps.dispatcher_dispatch_config``): the nudge must
+    not be a second uncapped entry point past the caps (Nov 27, 2026).
+    """
+    resolved = kcaps.dispatcher_dispatch_config()
+    if resolved.caps is None:
+        raise HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail=(
+            f"the dispatcher's config {resolved.unreadable} exists but cannot be read and no "
+            "applied-caps record is usable; refusing to dispatch uncapped"))
+    if resolved.notice:
+        log.warning("kanban dispatch nudge: %s", resolved.notice)
     with _board_conn(board) as (board, conn):
-        result = kbd.dispatch_once(conn, dry_run=dry_run, max_spawn=max_n, board=board,
-                                   disk_guard=kbdg.configured_disk_guard())
+        result = kbd.dispatch_once(
+            conn, dry_run=dry_run, max_spawn=max_n, board=board,
+            max_in_progress=resolved.effective_total,
+            max_in_progress_per_profile=resolved.caps.per_profile,
+            max_in_progress_by_profile=dict(resolved.caps.by_profile) or None,
+            disk_guard=kbdg.configured_disk_guard())
         try:
             return asdict(result)  # DispatchResult is a dataclass
         except TypeError:

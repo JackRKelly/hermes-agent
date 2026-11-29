@@ -403,6 +403,172 @@ def _dispatcher_kanban_section(live: Optional[Mapping[str, Any]]) -> tuple[Path,
     return Path(recorded), dict(section) if isinstance(section, Mapping) else {}
 
 
+# --- Where a manual dispatch pass takes its settings -------------------------------------------
+
+
+@dataclass(frozen=True)
+class DispatcherDispatchConfig:
+    """The ``kanban:`` settings a dispatch pass outside the gateway must apply.
+
+    One resolution for every manual entry point — ``hermes kanban dispatch`` and the
+    dashboard's dispatch nudge — so both take the caps from the config the gateway dispatcher
+    reads, whichever profile runs them (Nov 27, 2026: a pass from a profile without a
+    ``kanban:`` section spawned 78 workers past the host cap of 12).
+
+    ``section``/``source``: the ``kanban:`` mapping to apply and the config.yaml it came from
+    (empty/``None`` when ``caps`` come from the applied-caps record). ``caps``: the validated
+    caps to apply; ``None`` is the one fail-closed case — the source file exists but cannot be
+    read and no applied-caps record is usable, so the caller must refuse the pass
+    (``hermes kanban dispatch --ignore-caps`` is the explicit way past it) rather than fall
+    through to a config that may hold no caps. ``effective_total``:
+    ``resolve_max_in_progress(caps.total)``, or the total the record carries.
+    ``caps_source``: the applied-caps record, when that is where ``caps`` came from.
+    ``notice``: one human line for stderr when a fallback was applied; ``unreadable`` names
+    the file behind a refusal.
+    """
+
+    section: Mapping[str, Any]
+    source: Optional[Path]
+    caps: Optional[KanbanCaps]
+    effective_total: Optional[int]
+    caps_source: Optional[Path] = None
+    notice: Optional[str] = None
+    unreadable: Optional[Path] = None
+
+
+def _read_dispatch_doc(path: Path) -> tuple[Any, Optional[str]]:
+    """``(document, None)`` — the document may be ``None`` for an empty file — or ``(None, why)``
+    when the file exists but cannot be read (YAML error, permissions, unavailable backend)."""
+    from hermes_cli.config_backend import ConfigBackendUnavailable, read_config_doc_readonly
+
+    try:
+        return read_config_doc_readonly(path), None
+    except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- reported as a notice or a refusal
+        # One line: a YAML error's str() is multi-line, and this lands in a stderr notice.
+        return None, " ".join(str(exc).split()) or type(exc).__name__
+
+
+def _kanban_mapping(doc: Any) -> dict[str, Any]:
+    """The doc's ``kanban:`` mapping as a copy, or ``{}`` when it holds none."""
+    section = doc.get("kanban") if isinstance(doc, Mapping) else None
+    return dict(section) if isinstance(section, Mapping) else {}
+
+
+def _resolve_total(configured: Optional[int]) -> Optional[int]:
+    """``kanban_db_dispatch.resolve_max_in_progress`` (lazy: this module loads first)."""
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    return kbd.resolve_max_in_progress(configured)
+
+
+def _recorded_caps(record: Optional[Mapping[str, Any]]) -> tuple[Optional[KanbanCaps], Optional[int]]:
+    """``(caps, effective_total)`` from an applied-caps record, or ``(None, None)`` when unusable."""
+    if not record:
+        return None, None
+    try:
+        caps = KanbanCaps.from_dict(record)
+    except (AttributeError, TypeError, ValueError):
+        return None, None
+    effective_total = record.get("effective_total")
+    if isinstance(effective_total, bool) or not isinstance(effective_total, int) or effective_total < 1:
+        effective_total = _resolve_total(caps.total)
+    return caps, effective_total
+
+
+def _recorded_dispatch_config(record: Optional[Mapping[str, Any]], config_path: Path, why: str) -> DispatcherDispatchConfig:
+    """Fail closed for a dispatcher config that exists but cannot be read.
+
+    Applies the caps the dispatcher recorded as applied; without a usable record the pass is
+    refused (``caps=None``) — falling through to a config that may hold no caps is the Nov 27,
+    2026 fan-out.
+    """
+    caps, effective_total = _recorded_caps(record)
+    if caps is None:
+        return DispatcherDispatchConfig(section={}, source=None, caps=None, effective_total=None,
+                                        unreadable=config_path)
+    return DispatcherDispatchConfig(
+        section={}, source=None, caps=caps, effective_total=effective_total,
+        caps_source=live_caps_path(),
+        notice=(f"{config_path} exists but cannot be read ({why}); applying the caps the "
+                f"dispatcher recorded as applied ({caps.label()})"),
+        unreadable=config_path)
+
+
+def _validated_dispatch_config(path: Path, section: Mapping[str, Any],
+                               record: Optional[Mapping[str, Any]]) -> DispatcherDispatchConfig:
+    """Validate the cap keys of *section* like the gateway; on failure apply the caps in force.
+
+    ``parse_caps`` is all-or-nothing (1..32, per-lane caps at most the total). A running
+    dispatcher ignores an invalid edit and keeps its applied caps (``CapsReloader.poll``), so
+    the pass prefers the live record's caps over values the running gateway never took; with no
+    dispatcher running it applies the plain integer values, which is what the next gateway boot
+    would apply (``gateway.kanban_watchers_dispatcher::_boot_caps``).
+    """
+    caps, errors = parse_caps(section)
+    if caps is not None:
+        return DispatcherDispatchConfig(section=section, source=path, caps=caps,
+                                        effective_total=_resolve_total(caps.total))
+    why = "; ".join(errors)
+    recorded, recorded_total = _recorded_caps(read_live_caps())
+    if recorded is not None:
+        return DispatcherDispatchConfig(
+            section=section, source=path, caps=recorded, effective_total=recorded_total,
+            caps_source=live_caps_path(),
+            notice=(f"kanban caps in the dispatcher's config fail validation ({why}); the "
+                    f"running dispatcher keeps {recorded.label()}; applying those for this pass"))
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    fallback = KanbanCaps(total=kbd._positive_int(section.get(TOTAL_KEY), None),
+                          per_profile=kbd._positive_int(section.get(PER_PROFILE_KEY), None))
+    return DispatcherDispatchConfig(
+        section=section, source=path, caps=fallback,
+        effective_total=_resolve_total(fallback.total),
+        notice=(f"kanban caps in the dispatcher's config fail validation ({why}); applying the "
+                "plain integer values like the gateway boot"))
+
+
+def dispatcher_dispatch_config() -> DispatcherDispatchConfig:
+    """Resolve the dispatch settings for a pass run outside the gateway dispatcher.
+
+    Order: the ``config_path`` recorded in the applied-caps record (the file the dispatcher
+    reads — live or stale, only the path is used), else the default home's ``config.yaml`` when
+    it carries a ``kanban:`` section, else the invoking profile's own file (the historical
+    behaviour). A candidate that exists but cannot be read is never skipped: the pass applies
+    the caps the dispatcher recorded as applied or is refused (:func:`_recorded_dispatch_config`).
+    The whole ``kanban:`` section travels with the caps, so ``default_assignee``, ``max_spawn``,
+    ``fast_lane`` and ``disk_guard`` follow the same source.
+    """
+    from hermes_cli import kanban_db as kb
+
+    record = read_live_caps_record()
+    recorded_path = (record or {}).get("config_path")
+    if recorded_path:
+        path = Path(recorded_path)
+        if path.exists():
+            doc, why = _read_dispatch_doc(path)
+            if why is not None:
+                return _recorded_dispatch_config(record, path, why)
+            return _validated_dispatch_config(path, _kanban_mapping(doc), record)
+        # Absent: the home moved or the file was deleted; try the default home like before.
+    home_config = kb.kanban_home() / "config.yaml"
+    if home_config.exists():
+        doc, why = _read_dispatch_doc(home_config)
+        if why is not None:
+            return _recorded_dispatch_config(record, home_config, why)
+        raw_section = doc.get("kanban") if isinstance(doc, Mapping) else None
+        if isinstance(raw_section, Mapping):
+            return _validated_dispatch_config(home_config, dict(raw_section), record)
+        # Readable but without a kanban: section — falling through can only ADD caps.
+    own, section = _dispatcher_kanban_section(None)
+    if section is None:
+        # The invoking profile's own file could not be read: the historical behaviour (no caps),
+        # but say so instead of looking like a clean read.
+        return DispatcherDispatchConfig(
+            section={}, source=own, caps=KanbanCaps(), effective_total=_resolve_total(None),
+            notice=f"cannot read {own}; dispatching with no caps")
+    return _validated_dispatch_config(own, dict(section), record)
+
+
 def caps_summary() -> dict[str, Any]:
     """Configured caps next to the dispatcher's live record (no board reads; the dashboard uses it).
 
