@@ -243,7 +243,7 @@ _LATEST_TRIAGE_ENTRY_SQL = (
 
 
 def is_block_loop_escalation(conn, task_id: str) -> bool:
-    """True when a triage task got there through ``_route_block``'s block-loop breaker.
+    """True when a triage task got there through ``kanban_db_block.route_block``'s block-loop breaker.
 
     Sweeps must not auto-promote it: ``triage -> todo -> ready`` respawns a
     worker that re-blocks for the same cause and lands straight back in triage,
