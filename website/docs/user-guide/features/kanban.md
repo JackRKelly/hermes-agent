@@ -1015,7 +1015,7 @@ All commands are also available as a slash command in the interactive CLI and in
 
 `--max-retries` is a per-task circuit-breaker override for the dispatcher. `--max-retries 1` blocks the task on the first non-successful attempt, while `--max-retries 3` allows two retries and blocks on the third failure. Omit it to use `kanban.failure_limit` from `config.yaml`, then the built-in default.
 
-`--max N` bounds running workers on the board, not the number of spawns in a pass: the pass spawns only while fewer than N workers are running, so `--max 1` starts nothing while any card runs. A pass without the flag takes `kanban.max_spawn` from the dispatcher's `config.yaml`; `--ignore-caps` does not lift either.
+`--max N` bounds running workers on the board, not the number of spawns in a pass: the pass spawns only while fewer than N workers are running, so `--max 1` starts nothing while any card runs. A pass without the flag takes `kanban.max_spawn` from the dispatcher's `config.yaml`, and `--ignore-caps` does not lift this bound.
 
 ### Concurrency, scheduling, and child promotion config
 
