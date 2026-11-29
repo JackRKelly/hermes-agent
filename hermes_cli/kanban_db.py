@@ -107,7 +107,7 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
 
 VALID_INITIAL_STATUSES = {"running", "blocked"}
 
-# Typed block reasons (routing in ``_route_block``); ``None`` = legacy un-typed.
+# Typed block reasons (routing in ``kanban_db_block``); ``None`` = legacy un-typed.
 VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
 
 # Same-reason block -> unblock -> re-block cycles before routing to ``triage``.
@@ -3127,7 +3127,8 @@ def block_task(
     kind: Optional[str] = None, expected_run_id: Optional[int] = None, actor: Optional[str] = None,
     allow_review: bool = False,
 ) -> bool:
-    """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see :func:`_route_block`).
+    """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
+    :func:`kanban_db_block.route_block`).
     ``kind='dependency'`` with no incomplete parent is re-kinded to ``needs_input`` (sticky) so
     ``recompute_ready`` cannot promote it into a context-free respawn. ``transient`` still counts
     toward the loop breaker so a forever-flaky task escalates. True on any transition. ``actor``
@@ -3184,7 +3185,7 @@ def block_task(
         if kind == "dependency" and _parents_satisfied(conn, task_id):
             kind = "needs_input"
             rekind_reason = "no_open_parent"
-        new_status, event_kind, set_sql, params, payload = _route_block(
+        new_status, event_kind, set_sql, params, payload = route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
             prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
             conn=conn, task_id=task_id)
@@ -3223,35 +3224,6 @@ def block_task(
         blocked_task = get_task(conn, task_id)
     _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
     return True
-
-
-def _route_block(
-    kind: Optional[str], reason: Optional[str], source_status: str, *,
-    prev_kind: Optional[str], prev_recurrences: int, conn: sqlite3.Connection, task_id: str,
-) -> tuple[str, str, str, tuple, dict]:
-    """``(new_status, event_kind, set_sql, params, payload)`` for :func:`block_task`.
-
-    ``dependency`` waits in ``todo`` for ``recompute_ready``, never in the human ``blocked`` bucket.
-    Every other kind counts same-kind re-blocks (blocked -> unblocked -> re-block) and routes to
-    ``triage`` at ``BLOCK_RECURRENCE_LIMIT``, except a Jack park. A Captain continue handoff is held
-    to ``CONTINUE_RECURRENCE_LIMIT`` by its own run of handoffs in a row (``continue_streak``).
-    """
-    from hermes_cli import kanban_jack_park as jp
-
-    payload = {"reason": reason, "kind": kind, "source_status": source_status}
-    if kind == "dependency":
-        return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
-    recurrences = prev_recurrences + 1 if prev_kind == kind else 1
-    set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
-    payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
-    count, limit = recurrences, BLOCK_RECURRENCE_LIMIT
-    if jp.is_captain_continue_reason(reason):
-        count = payload["continues"] = jp.continue_streak(conn, task_id) + 1
-        limit = jp.CONTINUE_RECURRENCE_LIMIT
-    if count >= limit and not jp.is_jack_park_reason(reason):
-        payload["limit"] = limit
-        return "triage", "block_loop_detected", set_sql, (kind, recurrences), payload
-    return "blocked", "blocked", set_sql, (kind, recurrences), payload
 
 
 def redact_review_value(value: Any) -> Any:
@@ -4239,3 +4211,4 @@ from hermes_cli.kanban_db_dispatch import (
     _worker_terminal_timeout_env,
 )
 from hermes_cli.kanban_db_schedule import schedule_source_status, unblock_resume_status
+from hermes_cli.kanban_db_block import route_block

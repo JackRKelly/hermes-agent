@@ -1,6 +1,6 @@
 """A block-loop escalation stays parked until a human acts.
 
-``_route_block`` sends a same-cause re-block to ``triage`` "for a human". The
+``kanban_db_block.route_block`` sends a same-cause re-block to ``triage`` "for a human". The
 triage sweeps (the dispatcher's auto-decompose tick, ``specify --all``) used
 to list every triage task, so they promoted it ``triage -> todo -> ready``
 within one tick; the respawned worker re-blocked for the same cause and the
