@@ -20,6 +20,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_run_cap as kbrc
+from hermes_cli import kanban_transfer as kbt
 
 DAY = 86400
 PER_DAY_ENV = "HERMES_KANBAN_MAX_RUNS_PER_DAY"
@@ -358,6 +359,31 @@ def test_the_autopilots_retagged_park_row_does_not_count(conn, all_assignees_spa
     assert any(s.startswith("[run-cap]") for s in summaries)
     assert any(s.startswith("[captain:untagged] [run-cap]") for s in summaries)
     assert not kbrc.hit(conn, tid, int(time.time()))
+
+
+def test_a_board_import_keeps_real_quoting_runs_counted(conn, tmp_path):
+    """A board import scrubs every run's ``claim_lock`` off (``kanban_transfer``), so on the imported
+    board the lock alone cannot tell the cap's synthesized park rows from real ones; the ``claimed``
+    event each real run booked survives the import (review on t_358cd3ff)."""
+    tid = _card(conn)
+    _runs(conn, tid, 11)
+    run = kb.claim_task(conn, tid)
+    assert run is not None
+    assert kb.block_task(conn, tid, kind="needs_input", expected_run_id=run.current_run_id,
+                         reason=f"still looping after the {CAP_PARK} park")
+    assert kb.unblock_task(conn, tid)
+    assert _guard(conn, tid) == "run_cap"
+
+    archive = tmp_path / "board.tar.gz"
+    kbt.export_board(None, str(archive))
+    kbt.import_board(str(archive), slug="imported")
+
+    with kbc.connect_closing(board="imported") as imported:
+        # The scrub nulled the blocked run's lock; only its claimed event still counts it.
+        assert imported.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ? "
+                                "AND claim_lock IS NOT NULL", (tid,)).fetchone()[0] == 0
+        assert kbrc.hit(imported, tid, int(time.time()))
+        assert _guard(imported, tid) == "run_cap"
 
 
 # ---- the review lane: a capped review card is parked too (t_358cd3ff, Nov 29) --------------------
