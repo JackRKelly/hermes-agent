@@ -131,15 +131,28 @@ def test_critical_memory_hold_stays_out_of_the_snapshot_cap(board, monkeypatch):
     assert doc["dispatch"]["held_back"]["cap"] == 0
 
 
-@pytest.mark.parametrize("cap", [{"max_in_progress": 1}, {"max_spawn": 1}])
-def test_full_cap_under_critical_pressure_keeps_the_snapshot_cap(board, monkeypatch, cap):
+@pytest.mark.parametrize("cap,filled_on", [
+    ({"max_in_progress": 1}, None),
+    ({"max_spawn": 1}, None),
+    # The host budget can be consumed on another board entirely (``count_running_tasks_other_boards``
+    # in ``tick_spawn_budget``'s critical branch); a host cap full there must still read as a cap
+    # hold, not as a pure memory stop.
+    ({"max_in_progress": 1}, "second"),
+])
+def test_full_cap_under_critical_pressure_keeps_the_snapshot_cap(board, monkeypatch, cap, filled_on):
     """A full cap (host or ``max_spawn``) under critical pressure is still a cap hold to schema-1
     consumers (the assistant autopilot's "full lane" check): the snapshot keeps the full lane's
-    count and writes 0 only for a pure memory stop (the test above)."""
+    count and writes 0 only for a pure memory stop (the test above). A host cap filled by a
+    worker on another board (``filled_on``) counts the same as one filled here."""
     conn = board
     monkeypatch.setattr(kbd, "_system_memory_sample",
                         lambda: {"mem_available_kib": 32 * 1024, "mem_total_kib": 1024 * 1024})
-    kb.claim_task(conn, kb.create_task(conn, title="running", assignee="p3"))
+    if filled_on is None:
+        kb.claim_task(conn, kb.create_task(conn, title="running", assignee="p3"))
+    else:
+        kb.create_board(filled_on)
+        with kbc.connect(board=filled_on) as other:
+            kb.claim_task(other, kb.create_task(other, title="running", assignee="p3"))
     for i in range(2):
         kb.create_task(conn, title=f"t{i}", assignee="p3")
     res = kbd.dispatch_once(conn, spawn_fn=_spawn, **cap)
