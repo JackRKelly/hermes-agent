@@ -317,3 +317,74 @@ def test_json_marks_ignored_caps(home, spawns, capsys):
     assert payload["caps"]["total"] == 1  # what the dispatcher's config says
     assert len(payload["spawned"]) == 2  # what this pass did
     assert payload["held_back"] == {"cap": 0, "per_profile_cap": 0, "max_spawn": 0, "memory": 0}
+
+
+def _pressure_sample(level: str) -> dict:
+    """A 1 GiB system sample whose ``classify_pressure`` level is ``level``."""
+    total = 1024 * 1024  # KiB per GiB
+    if level == "critical":  # < 64 MiB available
+        return {"mem_available_kib": 32 * 1024, "mem_total_kib": total}
+    if level == "elevated":  # < 128 MiB available
+        return {"mem_available_kib": 100 * 1024, "mem_total_kib": total}
+    return {"mem_available_kib": total // 2, "mem_total_kib": total}
+
+
+def test_critical_pressure_counts_the_hold_as_memory(home, spawns, capsys, monkeypatch):
+    """The critical-pressure stop holds every ready card; the line and --json attribute that
+    hold to memory instead of reporting zeros."""
+    monkeypatch.setattr(kbd, "_system_memory_sample", lambda: _pressure_sample("critical"))
+    _write_config(home, "kanban:\n  max_in_progress: 10\n")
+    _ready_tasks(("builder", 100), ("builder", 90), ("builder", 80))
+    assert _run("dispatch", "--json") == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["memory_pressure"] == "critical" and payload["spawned"] == []
+    assert payload["held_back"] == {"cap": 0, "per_profile_cap": 0, "max_spawn": 0, "memory": 3}
+    assert _run("dispatch") == 0
+    out = capsys.readouterr().out
+    assert "Held back by memory pressure: 3; deferred to a later tick" in out
+    assert "--ignore-caps exceeds" not in out
+
+
+def test_host_room_one_under_elevated_pressure_names_memory(home, spawns, capsys, monkeypatch):
+    """Host room 1 with ELEVATED pressure: memory's one-worker ceiling is the binding limit,
+    so the line must not point at --ignore-caps, which buys the same single card."""
+    monkeypatch.setattr(kbd, "_system_memory_sample", lambda: _pressure_sample("elevated"))
+    _write_config(home, "kanban:\n  max_in_progress: 2\n")
+    with kbc.connect_closing() as conn:
+        kb.claim_task(conn, kb.create_task(conn, title="running", assignee="builder"))
+    first, second, _third = _ready_tasks(("builder", 100), ("builder", 90), ("builder", 80))
+    assert _run("dispatch") == 0
+    assert spawns == [first]
+    out = capsys.readouterr().out
+    assert "Held back by memory pressure: 2; deferred to a later tick" in out
+    assert "Held back by the host cap" not in out
+    # --ignore-caps on the same board buys the same one card (memory binds at 1), not two more.
+    assert _run("dispatch", "--ignore-caps") == 0
+    assert spawns == [first, second]
+
+
+def test_dispatcher_config_expands_env_refs_like_the_gateway(home, spawns, capsys, monkeypatch):
+    """``${VAR}`` in the dispatcher's config expands the way the gateway's load_config does; the
+    raw read treated it as an invalid cap and ran the pass uncapped."""
+    monkeypatch.setenv("KANBAN_TEST_TOTAL", "2")
+    _write_config(home, 'kanban:\n  max_in_progress: "${KANBAN_TEST_TOTAL}"\n')
+    first, second, _third = _ready_tasks(("builder", 100), ("builder", 90), ("builder", 80))
+    assert _run("dispatch") == 0
+    assert spawns == [first, second]
+    captured = capsys.readouterr()
+    assert f"Caps: 2 total / no per-profile cap ({home / 'config.yaml'})" in captured.out
+    assert "fail validation" not in captured.err
+
+
+def test_dispatcher_config_includes_the_managed_overlay(home, spawns, capsys, monkeypatch, tmp_path):
+    """The dispatcher's file is read with the managed overlay the gateway applies: a managed
+    ``max_in_progress`` wins over the user file instead of being ignored."""
+    _write_config(home, "kanban:\n  max_in_progress: 4\n")
+    managed = tmp_path / "etc-hermes"
+    managed.mkdir()
+    (managed / "config.yaml").write_text("kanban:\n  max_in_progress: 1\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    first, _second, _third = _ready_tasks(("builder", 100), ("builder", 90), ("builder", 80))
+    assert _run("dispatch") == 0
+    assert spawns == [first]
+    assert f"Caps: 1 total / no per-profile cap ({home / 'config.yaml'})" in capsys.readouterr().out

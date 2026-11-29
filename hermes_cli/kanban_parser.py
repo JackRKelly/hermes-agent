@@ -383,7 +383,8 @@ _SPECS = [
     ], help="One dispatcher pass: reclaim stale, promote ready, spawn workers"),
     _cmd("daemon", [
         _arg("--interval", type=float, default=60.0, help="Seconds between dispatch ticks (default: 60)"),
-        _arg("--max", type=int, help="Cap number of spawns per tick"),
+        _arg("--max", type=int,
+             help="Cap running workers on the board (spawn only while fewer than N are running)"),
         _arg("--failure-limit", type=int, default=kbd.DEFAULT_FAILURE_LIMIT),
         _arg("--pidfile", help="Write the daemon's PID to this file on start"),
         _arg("--verbose", "-v", action="store_true", help="Log each tick's outcome to stdout"),

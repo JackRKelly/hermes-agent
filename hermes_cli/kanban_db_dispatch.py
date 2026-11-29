@@ -151,7 +151,7 @@ class DispatchResult:
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
     idle_reclaimed: list[str] = field(default_factory=list)  # kanban_db_idle: no progress past the grace
-    held_cap: int = 0  # ready rows left unspawned by the host/board cap this tick (health snapshot)
+    held_cap: int = 0  # ready rows the tick's budget held back (health snapshot, CLI held-back line)
     held_limit: Optional[HeldByLimit] = None
     """Which limit set this tick's spawn budget when it left ready rows unspawned: the host
     total cap, a ``--max``/``kanban.max_spawn`` bound, or memory pressure. Set whenever a
@@ -2421,7 +2421,7 @@ def _dispatch_once_locked(
     # The fast lane already spawned or recorded the rows it tried.
     ready_rows = [r for r in _lane_rows(conn, "ready") if r["id"] not in fast.tried]
     if not may_spawn:
-        result.held_cap = 0 if result.memory_pressure else len(ready_rows)
+        result.held_cap = len(ready_rows)  # attributed via result.held_limit (host/max_spawn/memory)
         return result
 
     # Review rows are enumerated up front so the budget split can see whether
@@ -2899,9 +2899,9 @@ def run_daemon(
 
     Calls :func:`dispatch_once` every ``interval`` seconds; exits cleanly on
     SIGINT / SIGTERM so it is systemd-friendly. ``stop_event`` and ``on_tick``
-    are test hooks. Each tick resolves ``kanban.max_in_progress`` exactly like
-    the gateway dispatcher and ``hermes kanban dispatch`` — the standalone
-    daemon must not be the one uncapped entry point.
+    are test hooks. Each tick resolves only ``kanban.max_in_progress`` and ``kanban.disk_guard``
+    from the invoking profile's own config, not the dispatcher's whole ``kanban:`` section that
+    ``hermes kanban dispatch`` applies: no per-profile cap or ``fast_lane``, but never uncapped.
     """
     import threading
 
