@@ -388,3 +388,41 @@ def test_dispatcher_config_includes_the_managed_overlay(home, spawns, capsys, mo
     assert _run("dispatch") == 0
     assert spawns == [first]
     assert f"Caps: 1 total / no per-profile cap ({home / 'config.yaml'})" in capsys.readouterr().out
+
+
+def test_full_cap_under_critical_pressure_names_memory(home, spawns, capsys, monkeypatch):
+    """A full cap plus CRITICAL pressure: ``--ignore-caps`` would spawn nothing either (memory
+    stops the pass), so the hold must name memory, not the cap the operator could otherwise lift."""
+    monkeypatch.setattr(kbd, "_system_memory_sample", lambda: _pressure_sample("critical"))
+    _write_config(home, "kanban:\n  max_in_progress: 1\n")
+    with kbc.connect_closing() as conn:
+        kb.claim_task(conn, kb.create_task(conn, title="running", assignee="builder"))
+    _first, _second = _ready_tasks(("builder", 100), ("builder", 90))
+    assert _run("dispatch", "--json") == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["memory_pressure"] == "critical" and payload["spawned"] == []
+    assert payload["held_back"] == {"cap": 0, "per_profile_cap": 0, "max_spawn": 0, "memory": 2}
+    assert _run("dispatch") == 0
+    out = capsys.readouterr().out
+    assert "Held back by memory pressure: 2; deferred to a later tick" in out
+    assert "--ignore-caps exceeds" not in out
+    assert "Held back by the host cap" not in out
+    # Same board with --ignore-caps: memory still stops the pass, so nothing spawns.
+    assert _run("dispatch", "--ignore-caps") == 0
+    assert spawns == []
+
+
+def test_max_room_one_under_elevated_pressure_names_memory(home, spawns, capsys, monkeypatch):
+    """``--max`` leaving room for exactly one under ELEVATED pressure: memory's ceiling of one
+    is the binding limit (raising ``--max`` buys the same single worker), so the tie must name
+    memory and recommend no flag."""
+    monkeypatch.setattr(kbd, "_system_memory_sample", lambda: _pressure_sample("elevated"))
+    _write_config(home, "kanban:\n  max_in_progress: 30\n")
+    with kbc.connect_closing() as conn:
+        kb.claim_task(conn, kb.create_task(conn, title="running", assignee="builder"))
+    first, _second, _third = _ready_tasks(("builder", 100), ("builder", 90), ("builder", 80))
+    assert _run("dispatch", "--max", "2") == 0
+    assert spawns == [first]
+    out = capsys.readouterr().out
+    assert "Held back by memory pressure: 2; deferred to a later tick" in out
+    assert "--max/kanban.max_spawn" not in out

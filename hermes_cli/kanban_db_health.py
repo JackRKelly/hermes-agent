@@ -126,7 +126,14 @@ def _ready_spawnable(conn: sqlite3.Connection) -> int:
 def dispatch_section(conn: sqlite3.Connection, result: Any, previous: Optional[dict], now: int) -> dict:
     prev = (previous or {}).get("dispatch") or {}
     held = dict.fromkeys(HELD_BACK_KEYS, 0)
-    held["cap"] = int(getattr(result, "held_cap", 0) or 0)
+    # A pure critical-memory stop writes 0, the value schema-1 consumers saw before #70; a tick
+    # whose cap was full anyway (``cap_full_under_critical``) was a cap hold too, so it keeps the
+    # count — the assistant autopilot's "full lane" check reads this field as "cap" and must still
+    # see a genuinely full lane. The cap/max_spawn/memory split lands with that consumer
+    # (#69 finding 8; #70 review F4/arm a).
+    critical = getattr(result, "memory_pressure", None) == "critical"
+    held["cap"] = 0 if critical and not getattr(result, "cap_full_under_critical", False) else int(
+        getattr(result, "held_cap", 0) or 0)
     held["per_profile_cap"] = len(getattr(result, "skipped_per_profile_capped", []) or [])
     for _task_id, reason in getattr(result, "respawn_guarded", []) or []:
         held[reason if reason in held else "other"] += 1
