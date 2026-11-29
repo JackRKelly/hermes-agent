@@ -261,3 +261,58 @@ def test_an_uncapped_card_still_spawns(conn, all_assignees_spawnable, spawns, sp
     _runs(conn, tid, 11)
     kbd.dispatch_once(conn, spawn_fn=spawn_fn)
     assert spawns == [tid]
+
+
+# ---- a reset lifts both caps, and the cap's own parks never count (t_11005df1, Nov 28) ---------
+# The card ran 78 runs in 24 h; after an operator's ``run_cap_reset`` it was parked again ten
+# minutes later because the daily count ignored the reset and each park's own run row counted.
+
+CAP_PARK = "[run-cap] Too many runs without finishing"
+
+
+def test_a_reset_lifts_the_daily_cap(conn):
+    tid = _card(conn)
+    _runs(conn, tid, 12, ago=3600)
+    assert _guard(conn, tid) == "run_cap"
+    _reset(conn, tid, ago=60)
+    assert _guard(conn, tid) is None
+    # Runs after the reset count toward the daily cap again.
+    _runs(conn, tid, 12, ago=1)
+    assert _guard(conn, tid) == "run_cap"
+
+
+def test_the_caps_own_park_runs_do_not_count(conn):
+    tid = _card(conn)
+    _runs(conn, tid, 50, outcome="blocked", summary=f"{CAP_PARK} (12 in 24 h or 40 total).")
+    assert not kbd._run_cap_hit(conn, tid, int(time.time()))
+
+
+def test_other_blocked_runs_still_count(conn):
+    tid = _card(conn)
+    _runs(conn, tid, 12, outcome="blocked", summary="[captain:scope] needs a decision")
+    assert _guard(conn, tid) == "run_cap"
+
+
+def test_reset_and_unblock_let_a_parked_card_run_again(conn, all_assignees_spawnable, spawns, spawn_fn):
+    tid = _card(conn)
+    _runs(conn, tid, 12, ago=3600)
+    kbd.dispatch_once(conn, spawn_fn=spawn_fn)
+    assert kb.get_task(conn, tid).status == "blocked"
+    _reset(conn, tid, as_text=True)
+    assert kb.unblock_task(conn, tid)
+    kbd.dispatch_once(conn, spawn_fn=spawn_fn)
+    assert spawns == [tid]
+
+
+def test_park_rows_do_not_keep_a_card_under_the_cap_parked(conn, all_assignees_spawnable, spawns, spawn_fn):
+    """Each park adds a ``blocked`` run row; only the real runs decide, so 11 real runs plus a park run again."""
+    tid = _card(conn)
+    _runs(conn, tid, 12, ago=3600)
+    kbd.dispatch_once(conn, spawn_fn=spawn_fn)
+    # Drop one real run: the card is now one under the cap, with its park row on top.
+    with kb.write_txn(conn):
+        conn.execute("DELETE FROM task_runs WHERE id = (SELECT MIN(id) FROM task_runs WHERE task_id = ? "
+                     "AND outcome = 'crashed')", (tid,))
+    assert kb.unblock_task(conn, tid)
+    kbd.dispatch_once(conn, spawn_fn=spawn_fn)
+    assert spawns == [tid]
