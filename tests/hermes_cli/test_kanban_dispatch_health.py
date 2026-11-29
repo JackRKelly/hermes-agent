@@ -116,10 +116,10 @@ def test_cap_held_count(board):
 
 
 def test_critical_memory_hold_stays_out_of_the_snapshot_cap(board, monkeypatch):
-    """A critical-memory stop is not a cap hold: schema-1 consumers (the assistant autopilot's
-    "full lane" check) label ``held_back.cap`` "cap", so it keeps its old value (0) under
-    critical pressure until the cap/max_spawn/memory split lands with that consumer
-    (#69 finding 8)."""
+    """A pure critical-memory stop (the caps had room) is not a cap hold: schema-1 consumers
+    (the assistant autopilot's "full lane" check) label ``held_back.cap`` "cap", so it keeps its
+    old value (0) there until the cap/max_spawn/memory split lands with that consumer
+    (#69 finding 8). A tick whose cap was full anyway keeps the count — its test below."""
     conn = board
     monkeypatch.setattr(kbd, "_system_memory_sample",
                         lambda: {"mem_available_kib": 32 * 1024, "mem_total_kib": 1024 * 1024})
@@ -129,6 +129,23 @@ def test_critical_memory_hold_stays_out_of_the_snapshot_cap(board, monkeypatch):
     assert res.memory_pressure == "critical" and res.held_limit == "memory" and res.held_cap == 3
     doc = json.loads(kbh.snapshot_path(kb.kanban_db_path()).read_text())
     assert doc["dispatch"]["held_back"]["cap"] == 0
+
+
+@pytest.mark.parametrize("cap", [{"max_in_progress": 1}, {"max_spawn": 1}])
+def test_full_cap_under_critical_pressure_keeps_the_snapshot_cap(board, monkeypatch, cap):
+    """A full cap (host or ``max_spawn``) under critical pressure is still a cap hold to schema-1
+    consumers (the assistant autopilot's "full lane" check): the snapshot keeps the full lane's
+    count and writes 0 only for a pure memory stop (the test above)."""
+    conn = board
+    monkeypatch.setattr(kbd, "_system_memory_sample",
+                        lambda: {"mem_available_kib": 32 * 1024, "mem_total_kib": 1024 * 1024})
+    kb.claim_task(conn, kb.create_task(conn, title="running", assignee="p3"))
+    for i in range(2):
+        kb.create_task(conn, title=f"t{i}", assignee="p3")
+    res = kbd.dispatch_once(conn, spawn_fn=_spawn, **cap)
+    assert res.spawned == [] and res.held_cap == 2
+    doc = json.loads(kbh.snapshot_path(kb.kanban_db_path()).read_text())
+    assert doc["dispatch"]["held_back"]["cap"] == 2
 
 
 def test_health_cli_prints_contract(board, capsys):

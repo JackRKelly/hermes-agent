@@ -132,7 +132,8 @@ class FastLaneOutcome:
     """The memory pressure level that limited the lane (``critical``/``elevated``), if any.
 
     Kept off ``result.memory_pressure`` on purpose: the tick's own cap check owns that field, and
-    ``held_cap`` reads it to decide whether the cap or memory held the ready rows.
+    its later sample may disagree. :func:`budget_after_fast_lane` reads this lane-local copy so an
+    elevated slot spent here still holds the normal lanes.
     """
 
 
@@ -241,9 +242,21 @@ def tick_spawn_budget(
     """
     from hermes_cli import kanban_db_dispatch as kbd
 
-    # Sampled before the caps too, so a full cap under critical pressure is still attributed to
+    # Count already-running tasks so max_spawn enforces concurrency, not a
+    # per-tick budget: "running" tasks stay running until the worker makes a terminal
+    # board call (kanban_complete/kanban_block/kanban_request_review) or the TTL reclaims them.
+    # Counted before the pressure check too, which needs it to tell a full cap from a pure
+    # memory stop on a critical tick.
+    running_count = 0
+    spawn_budget: Optional[int] = None
+    if max_spawn is not None or max_in_progress is not None:
+        running_count = kbd.count_running_tasks(conn)
+
+    # Sampled before the caps, so a full cap under critical pressure is still attributed to
     # memory: that pass would spawn nothing even with the caps lifted, and naming the cap would
-    # point at a flag that cannot help (#70 review finding F3).
+    # point at a flag that cannot help (#70 review finding F3). A cap that had room 0 anyway is
+    # still recorded on the result: the health snapshot keeps counting such a tick as a cap hold
+    # and writes 0 only for a pure memory stop (#70 review arm a).
     pressure = kbd._memory_pressure_level()
     if pressure == "critical":
         result.memory_pressure = pressure
@@ -252,15 +265,12 @@ def tick_spawn_budget(
             "spawning no new workers this tick (deferred, not dropped)"
         )
         result.held_limit = "memory"
+        if max_spawn is not None and running_count >= max_spawn:
+            result.cap_full_under_critical = True
+        if max_in_progress is not None:
+            if running_count + kbd.count_running_tasks_other_boards(board) >= max_in_progress:
+                result.cap_full_under_critical = True
         return False, None
-
-    # Count already-running tasks so max_spawn enforces concurrency, not a
-    # per-tick budget: "running" tasks stay running until the worker makes a terminal
-    # board call (kanban_complete/kanban_block/kanban_request_review) or the TTL reclaims them.
-    running_count = 0
-    spawn_budget: Optional[int] = None
-    if max_spawn is not None or max_in_progress is not None:
-        running_count = kbd.count_running_tasks(conn)
 
     # Both ready and review loops consume from the same budget.
     if max_spawn is not None:
