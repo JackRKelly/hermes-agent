@@ -10,8 +10,10 @@ import sqlite3
 
 # Not real runs: quota bounces, spawn refusals and reclaims.
 UNCOUNTED = ("rate_limited", "spawn_failed", "reclaimed")
-# The cap's own park (``block_task`` on a ready card) books a zero-length ``blocked`` run carrying this
-# reason; counting it would keep every released card at the cap forever.
+# The cap's own park (``block_task`` on a ready or review card) books a zero-length ``blocked`` run
+# whose summary is this reason; counting it would keep every released card at the cap forever. The
+# autopilot's untagged pass re-parks an owner-less park as ``[captain:untagged] <reason>``, booking a
+# second such row, so the marker is matched anywhere in the summary, never only as a prefix.
 TAG = "[run-cap]"
 
 
@@ -26,14 +28,15 @@ def hit(conn: sqlite3.Connection, task_id: str, now: int) -> bool:
     per_card = _kb._env_int("HERMES_KANBAN_MAX_RUNS_PER_CARD", 40)
     if per_day <= 0 and per_card <= 0:
         return False
-    # The documented reset is written by hand with ``strftime('%s','now')`` (TEXT), so parse each stamp.
+    # A reset is normally an epoch int (``strftime('%s','now')`` under the column's INTEGER affinity),
+    # but a hand-written one can be ISO-8601 text: parse every stamp, never compare the raw value.
     reset = max((_kb._to_epoch(r[0]) or 0 for r in conn.execute(
         "SELECT created_at FROM task_events WHERE task_id = ? AND kind = 'run_cap_reset'", (task_id,))), default=0)
     skip = ",".join("?" * len(UNCOUNTED))
     sql = (f"SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND started_at >= ? "
            f"AND COALESCE(outcome, '') NOT IN ({skip}) "
            f"AND NOT (outcome = 'blocked' AND COALESCE(summary, '') LIKE ?)")
-    counted = (*UNCOUNTED, TAG + "%")
+    counted = (*UNCOUNTED, f"%{TAG}%")
     if per_day > 0 and conn.execute(sql, (task_id, max(now - 86400, reset), *counted)).fetchone()[0] >= per_day:
         return True
     return per_card > 0 and conn.execute(sql, (task_id, reset, *counted)).fetchone()[0] >= per_card
