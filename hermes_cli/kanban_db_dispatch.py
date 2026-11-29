@@ -161,6 +161,7 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    cap_full_under_critical: bool = False  # a cap was full when critical memory held: snapshot keeps its count
     disk_guard: Optional[str] = None  # kanban_disk_guard state (None = off); holds are ``disk_low``
 
 
@@ -2383,14 +2384,12 @@ def _dispatch_once_locked(
     fast_lane: Optional[_kbcaps.FastLaneSettings] = None,
     disk_guard: Optional[_kbdg.DiskGuardSettings] = None,
 ) -> DispatchResult:
-    """One dispatcher tick: reclaim stale/crashed running tasks, promote
-    todo -> ready, then atomically claim each spawnable ready/review row and
-    call ``spawn_fn(task, workspace_path, board) -> Optional[int]``, recording
-    the PID so later ticks catch crashes before the TTL. Cap semantics:
-    :func:`hermes_cli.kanban_db_dispatch_caps.tick_spawn_budget`; ``fast_lane`` cards spawn
-    first, past the caps
-    (:func:`hermes_cli.kanban_db_dispatch_caps.run_fast_lane`). ``disk_guard``
-    holds spawns on a nearly full disk (:mod:`hermes_cli.kanban_disk_guard`)."""
+    """One dispatcher tick: reclaim stale/crashed running tasks, promote todo -> ready, then atomically claim
+    each spawnable ready/review row and call ``spawn_fn(task, workspace_path, board) -> Optional[int]``,
+    recording the PID so later ticks catch crashes before the TTL. Cap semantics:
+    :func:`hermes_cli.kanban_db_dispatch_caps.tick_spawn_budget`; ``fast_lane`` cards spawn first,
+    past the caps (:func:`hermes_cli.kanban_db_dispatch_caps.run_fast_lane`); ``disk_guard`` holds
+    spawns on a nearly full disk (:mod:`hermes_cli.kanban_disk_guard`)."""
     result = DispatchResult()
     # Measured first, so the crash/timeout accounting below sees this tick's disk state.
     disk = _kbdg.begin_tick(conn, disk_guard, dry_run=dry_run)
@@ -2897,11 +2896,12 @@ def run_daemon(
 ) -> None:
     """Run the dispatcher in a loop until interrupted.
 
-    Calls :func:`dispatch_once` every ``interval`` seconds; exits cleanly on
-    SIGINT / SIGTERM so it is systemd-friendly. ``stop_event`` and ``on_tick``
-    are test hooks. Each tick resolves only ``kanban.max_in_progress`` and ``kanban.disk_guard``
-    from the invoking profile's own config, not the dispatcher's whole ``kanban:`` section that
-    ``hermes kanban dispatch`` applies: no per-profile cap or ``fast_lane``, but never uncapped.
+    Calls :func:`dispatch_once` every ``interval`` seconds; exits cleanly on SIGINT / SIGTERM so
+    it is systemd-friendly. ``stop_event``/``on_tick`` are test hooks. Each tick re-resolves
+    ``kanban.max_in_progress`` (explicit, else the memory-derived default: uncapped where memory
+    cannot be read) and ``kanban.disk_guard`` from the invoking profile (no per-profile cap or
+    ``fast_lane``); ``dispatch_once`` also reads, for example, ``dispatch_profiles``, ``review_dispatch``,
+    ``provider_breaker``, ``idle_reclaim_*``, ``worker_log_rotate_bytes`` and ``worker_log_backup_count``.
     """
     import threading
 

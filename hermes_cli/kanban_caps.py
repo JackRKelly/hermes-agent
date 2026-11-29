@@ -387,7 +387,8 @@ def _dispatcher_kanban_section(live: Optional[Mapping[str, Any]]) -> tuple[Path,
     gateway dispatcher; comparing the live record with that profile's file would show a
     permanent "pending" state. So when the live record names another file, read that one —
     through :func:`_read_dispatch_doc`, so the summary compares the effective caps (expansion
-    and managed overlay included) the gateway itself would enforce.
+    and managed overlay included) the gateway itself enforces — though ``${VAR}`` resolves
+    against this process's env and secret scope, not the gateway's.
     """
     from hermes_cli.config import get_config_path
 
@@ -442,11 +443,13 @@ def _read_dispatch_doc(path: Path) -> tuple[Any, Optional[str]]:
     """``(document, None)`` — the document may be ``None`` for an empty file — or ``(None, why)``
     when the file is absent or cannot be read (YAML error, permissions, unavailable backend).
 
-    Read through ``load_user_config_effective`` so the dispatcher's keys get the same ``${VAR}``
-    expansion and managed overlay the gateway's ``load_config`` applies; a raw read would disagree
-    with the caps the gateway enforces on a managed host. A file that vanished since the caller's
-    ``exists()`` check counts as unreadable: the loader's empty document would otherwise read as
-    "no caps", the fail-open the applied-caps record exists to prevent, not a fail-closed fallback.
+    Read through ``load_user_config_effective`` so the dispatcher's keys get the managed overlay
+    and ``${VAR}`` expansion the gateway applies, resolved against THIS process's env and secret
+    scope rather than the gateway's; a raw read would disagree with the caps the gateway enforces
+    on a managed host. The ``exists()`` re-check narrows, but cannot close, the vanish window
+    after the caller's check: a caught vanish reports unreadable rather than letting the loader
+    serve its empty document as "no caps" (the fail-open the applied-caps record exists to
+    prevent); a later vanish still reads as that document.
     """
     from hermes_cli.config_backend import ConfigBackendUnavailable
     from hermes_cli.config_effective import load_user_config_effective
@@ -545,7 +548,8 @@ def dispatcher_dispatch_config() -> DispatcherDispatchConfig:
     reads — live or stale, only the path is used), else the default home's ``config.yaml`` when
     it carries a ``kanban:`` section, else the invoking profile's own file (the historical
     behaviour). Each candidate is read through :func:`_read_dispatch_doc`, so its keys get the
-    ``${VAR}`` expansion and managed overlay the gateway applies. A candidate that exists but
+    ``${VAR}`` expansion and managed overlay the gateway applies — expansion resolved against
+    this process's env and secret scope, not the gateway's. A candidate that exists but
     cannot be read is never skipped: the pass applies the caps the dispatcher recorded as applied
     or is refused (:func:`_recorded_dispatch_config`).
     The whole ``kanban:`` section travels with the caps, so ``default_assignee``, ``max_spawn``,
