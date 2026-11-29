@@ -10,6 +10,7 @@ instead of skipping it silently every tick.
 from __future__ import annotations
 
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -64,11 +65,12 @@ def _runs(conn, tid: str, n: int, *, ago: int = 60, outcome: str | None = "crash
 
 
 def _reset(conn, tid: str, ago: int = 0, *, as_text: bool = False) -> None:
-    """A ``run_cap_reset`` event; ``as_text`` stores it the way ``strftime('%s','now')`` does."""
+    """A ``run_cap_reset`` event; ``as_text`` stores an ISO-8601 stamp, which the INTEGER-affinity
+    column keeps as TEXT (it is not numeric) — the form a hand-written reset could take."""
     at = int(time.time()) - ago
     with kb.write_txn(conn):
         conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES (?, 'run_cap_reset', ?)",
-                     (tid, str(at) if as_text else at))
+                     (tid, datetime.fromtimestamp(at).isoformat() if as_text else at))
 
 
 def _guard(conn, tid: str):
@@ -122,7 +124,7 @@ def test_a_reset_newer_than_the_runs_lifts_the_card_cap(conn):
 
 
 def test_a_reset_written_as_text_lifts_the_card_cap(conn):
-    """The documented reset is ``strftime('%s','now')``, which SQLite stores as TEXT."""
+    """A hand-written ISO-8601 reset is stored as TEXT (not integer-convertible) and still parses."""
     tid = _card(conn)
     _runs(conn, tid, 40, ago=3 * DAY)
     _reset(conn, tid, ago=2 * DAY, as_text=True)
@@ -317,3 +319,72 @@ def test_park_rows_do_not_keep_a_card_under_the_cap_parked(conn, all_assignees_s
     assert kb.unblock_task(conn, tid)
     kbd.dispatch_once(conn, spawn_fn=spawn_fn)
     assert spawns == [tid]
+
+
+def test_the_autopilots_retagged_park_row_does_not_count(conn, all_assignees_spawnable, spawns, spawn_fn):
+    """The autopilot's untagged pass re-parks an owner-less ``[run-cap]`` park as
+    ``[captain:untagged] <reason>`` (unblock + block), which books a second zero-length blocked run.
+    Neither row may count, or a card one real run under the cap stays capped forever."""
+    tid = _card(conn)
+    _runs(conn, tid, 12, ago=3600)
+    kbd.dispatch_once(conn, spawn_fn=spawn_fn)
+    original = [e.payload["reason"] for e in kb.list_events(conn, tid) if e.kind == "blocked"][-1]
+    assert original.startswith(CAP_PARK)
+    # What kanban_autopilot._reroute_to_captain does to an owner-less needs_input park.
+    assert kb.unblock_task(conn, tid)
+    assert kb.block_task(conn, tid, kind="needs_input", actor="autopilot",
+                         reason=f"[captain:untagged] {original}")
+    # Drop one real run: 11 real runs plus the plain and the re-tagged park row.
+    with kb.write_txn(conn):
+        conn.execute("DELETE FROM task_runs WHERE id = (SELECT MIN(id) FROM task_runs WHERE task_id = ? "
+                     "AND outcome = 'crashed')", (tid,))
+    summaries = [r[0] for r in conn.execute(
+        "SELECT summary FROM task_runs WHERE task_id = ? AND outcome = 'blocked'", (tid,))]
+    assert any(s.startswith("[run-cap]") for s in summaries)
+    assert any(s.startswith("[captain:untagged] [run-cap]") for s in summaries)
+    assert not kbrc.hit(conn, tid, int(time.time()))
+
+
+# ---- the review lane: a capped review card is parked too (t_358cd3ff, Nov 29) --------------------
+
+
+def _review_card(conn) -> str:
+    """A queue-position review card as the review lane sees it: claimed, then handed to review."""
+    tid = kb.create_task(conn, title="review me", assignee="builder")
+    impl = kb.claim_task(conn, tid)
+    assert impl is not None
+    assert kb.request_review(conn, tid, summary="ready", reviewer="reviewer",
+                             expected_run_id=impl.current_run_id)
+    assert kb.get_task(conn, tid).status == "review"
+    return tid
+
+
+def _at_the_daily_cap(conn, tid: str) -> None:
+    """Top the card's real runs up to exactly 12 in 24 h (the claim handoff run counts as one)."""
+    runs = conn.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (tid,)).fetchone()[0]
+    assert 1 <= runs <= 12
+    _runs(conn, tid, 12 - runs)
+
+
+def test_a_capped_review_card_is_parked_not_silently_skipped(conn, all_assignees_spawnable, spawns, spawn_fn):
+    """``block_task`` accepts a review card now: the cap parks it needs_input for Jack instead of
+    recording a ``respawn_guarded`` event every tick while no reviewer spawns (t_78892195)."""
+    tid = _review_card(conn)
+    _at_the_daily_cap(conn, tid)
+    res = kbd.dispatch_once(conn, spawn_fn=spawn_fn)
+    assert (tid, "run_cap") in res.respawn_guarded
+    assert spawns == []
+    task = kb.get_task(conn, tid)
+    assert (task.status, task.block_kind) == ("blocked", "needs_input")
+    reason = [e.payload["reason"] for e in kb.list_events(conn, tid) if e.kind == "blocked"][-1]
+    assert reason.startswith("[run-cap]") and tid in reason
+
+
+def test_a_parked_review_card_unblocks_back_to_review(conn, all_assignees_spawnable, spawns, spawn_fn):
+    """The park keeps the review lane as the source phase, so an unblock resumes the review."""
+    tid = _review_card(conn)
+    _at_the_daily_cap(conn, tid)
+    kbd.dispatch_once(conn, spawn_fn=spawn_fn)
+    assert kb.get_task(conn, tid).status == "blocked"
+    assert kb.unblock_task(conn, tid)
+    assert kb.get_task(conn, tid).status == "review"
