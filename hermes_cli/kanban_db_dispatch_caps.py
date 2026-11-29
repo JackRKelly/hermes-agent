@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_caps import ProfileCapPolicy
-    from hermes_cli.kanban_db_dispatch import DispatchResult
+    from hermes_cli.kanban_db_dispatch import DispatchResult, HeldByLimit
 
 # Used when ``kanban.fast_lane.max_running`` is absent or not a positive integer.
 DEFAULT_FAST_LANE_MAX_RUNNING = 2
@@ -248,15 +248,28 @@ def tick_spawn_budget(
     # Counted before the pressure check too, which needs it to tell a full cap from a pure
     # memory stop on a critical tick.
     running_count = 0
-    spawn_budget: Optional[int] = None
     if max_spawn is not None or max_in_progress is not None:
         running_count = kbd.count_running_tasks(conn)
 
+    # Free room left under each configured cap, read once before the memory sample: the
+    # critical branch below only needs to know *whether* a cap was already full (a pure memory
+    # stop writes 0 to the health snapshot, a full cap keeps its count — #70 review arm a), and
+    # the normal branch needs the same numbers for the budget and the ``held_limit``
+    # attribution. ``max_spawn`` wins a both-full tie (``--ignore-caps`` cannot lift it), and a
+    # full ``max_spawn`` skips the host read entirely.
+    full_cap: Optional[HeldByLimit] = None
+    host_room: Optional[int] = None
+    max_spawn_room = None if max_spawn is None else max_spawn - running_count
+    if max_spawn_room is not None and max_spawn_room <= 0:
+        full_cap = "max_spawn"
+    elif max_in_progress is not None:
+        host_room = max_in_progress - (running_count + kbd.count_running_tasks_other_boards(board))
+        if host_room <= 0:
+            full_cap = "host"
+
     # Sampled before the caps, so a full cap under critical pressure is still attributed to
     # memory: that pass would spawn nothing even with the caps lifted, and naming the cap would
-    # point at a flag that cannot help (#70 review finding F3). A cap that had room 0 anyway is
-    # still recorded on the result: the health snapshot keeps counting such a tick as a cap hold
-    # and writes 0 only for a pure memory stop (#70 review arm a).
+    # point at a flag that cannot help (#70 review finding F3).
     pressure = kbd._memory_pressure_level()
     if pressure == "critical":
         result.memory_pressure = pressure
@@ -265,29 +278,22 @@ def tick_spawn_budget(
             "spawning no new workers this tick (deferred, not dropped)"
         )
         result.held_limit = "memory"
-        if max_spawn is not None and running_count >= max_spawn:
-            result.cap_full_under_critical = True
-        if max_in_progress is not None:
-            if running_count + kbd.count_running_tasks_other_boards(board) >= max_in_progress:
-                result.cap_full_under_critical = True
+        result.cap_full_under_critical = full_cap is not None
+        return False, None
+
+    if full_cap is not None:
+        result.held_limit = full_cap
         return False, None
 
     # Both ready and review loops consume from the same budget.
-    if max_spawn is not None:
-        if running_count >= max_spawn:
-            result.held_limit = "max_spawn"
-            return False, None
-        spawn_budget = max_spawn - running_count
+    spawn_budget: Optional[int] = None
+    if max_spawn_room is not None:
+        spawn_budget = max_spawn_room
         result.held_limit = "max_spawn"
 
-    if max_in_progress is not None:
-        total_running = running_count + kbd.count_running_tasks_other_boards(board)
-        if total_running >= max_in_progress:
-            result.held_limit = "host"
-            return False, None
-        remaining = max_in_progress - total_running
-        if spawn_budget is None or spawn_budget > remaining:
-            spawn_budget = remaining
+    if host_room is not None:
+        if spawn_budget is None or spawn_budget > host_room:
+            spawn_budget = host_room
             result.held_limit = "host"
 
     # Memory-pressure guard, continued: a static cap can't see the host's actual state.
