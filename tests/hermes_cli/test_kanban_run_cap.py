@@ -18,6 +18,7 @@ from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_run_cap as kbrc
 
 DAY = 86400
 PER_DAY_ENV = "HERMES_KANBAN_MAX_RUNS_PER_DAY"
@@ -155,7 +156,7 @@ def test_uncounted_outcomes_never_trip_either_cap(conn, outcome):
     tid = _card(conn)
     _runs(conn, tid, 50, outcome=outcome)
     _runs(conn, tid, 50, ago=3 * DAY, outcome=outcome)
-    assert not kbd._run_cap_hit(conn, tid, int(time.time()))
+    assert not kbrc.hit(conn, tid, int(time.time()))
     # Behind a real (crashed) run as the latest, the guard reaches the cap check and still passes.
     _runs(conn, tid, 1, ago=1)
     assert _guard(conn, tid) is None
@@ -284,7 +285,7 @@ def test_a_reset_lifts_the_daily_cap(conn):
 def test_the_caps_own_park_runs_do_not_count(conn):
     tid = _card(conn)
     _runs(conn, tid, 50, outcome="blocked", summary=f"{CAP_PARK} (12 in 24 h or 40 total).")
-    assert not kbd._run_cap_hit(conn, tid, int(time.time()))
+    assert not kbrc.hit(conn, tid, int(time.time()))
 
 
 def test_other_blocked_runs_still_count(conn):

@@ -1,0 +1,53 @@
+"""Run cap: park a card that keeps burning real runs (2026-11-28 usage cut; cards looped 50-95 runs).
+
+``check_respawn_guard`` returns ``"run_cap"`` when :func:`hit` holds, and the dispatch pass then
+parks the card ``needs_input`` (:func:`record_guarded`) instead of skipping it silently every tick.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+
+# Not real runs: quota bounces, spawn refusals and reclaims.
+UNCOUNTED = ("rate_limited", "spawn_failed", "reclaimed")
+# The cap's own park (``block_task`` on a ready card) books a zero-length ``blocked`` run carrying this
+# reason; counting it would keep every released card at the cap forever.
+TAG = "[run-cap]"
+
+
+def hit(conn: sqlite3.Connection, task_id: str, now: int) -> bool:
+    """True when the card ran ``HERMES_KANBAN_MAX_RUNS_PER_DAY`` (12) real runs in 24 h or
+    ``HERMES_KANBAN_MAX_RUNS_PER_CARD`` (40) in total, both counted from its newest ``run_cap_reset``
+    event when that is later. Quota bounces, spawn refusals, reclaims and the cap's own parks are not
+    real runs. 0 turns a cap off."""
+    from hermes_cli import kanban_db as _kb
+
+    per_day = _kb._env_int("HERMES_KANBAN_MAX_RUNS_PER_DAY", 12)
+    per_card = _kb._env_int("HERMES_KANBAN_MAX_RUNS_PER_CARD", 40)
+    if per_day <= 0 and per_card <= 0:
+        return False
+    # The documented reset is written by hand with ``strftime('%s','now')`` (TEXT), so parse each stamp.
+    reset = max((_kb._to_epoch(r[0]) or 0 for r in conn.execute(
+        "SELECT created_at FROM task_events WHERE task_id = ? AND kind = 'run_cap_reset'", (task_id,))), default=0)
+    skip = ",".join("?" * len(UNCOUNTED))
+    sql = (f"SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND started_at >= ? "
+           f"AND COALESCE(outcome, '') NOT IN ({skip}) "
+           f"AND NOT (outcome = 'blocked' AND COALESCE(summary, '') LIKE ?)")
+    counted = (*UNCOUNTED, TAG + "%")
+    if per_day > 0 and conn.execute(sql, (task_id, max(now - 86400, reset), *counted)).fetchone()[0] >= per_day:
+        return True
+    return per_card > 0 and conn.execute(sql, (task_id, reset, *counted)).fetchone()[0] >= per_card
+
+
+def record_guarded(conn: sqlite3.Connection, task_id: str, guard_reason: str) -> None:
+    """The ``respawn_guarded`` event, so ``hermes kanban tail`` shows why the task looks stuck; a
+    run-cap hold also parks the card visibly for Jack instead of skipping it silently every tick."""
+    from hermes_cli import kanban_db as _kb
+
+    with _kb.write_txn(conn):
+        _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+    if guard_reason == "run_cap":
+        _kb.block_task(conn, task_id, kind="needs_input", actor="dispatcher", reason=(
+            f"{TAG} Too many runs without finishing (12 in 24 h or 40 total). Look at why it loops, "
+            "then unblock it. To give it 40 more runs, add a run_cap_reset event: sqlite3 ~/.hermes/kanban.db "
+            f"\"insert into task_events(task_id,kind,created_at) values('{task_id}','run_cap_reset',strftime('%s','now'))\""))

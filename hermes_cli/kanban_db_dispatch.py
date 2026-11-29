@@ -1671,10 +1671,8 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
-    # 1b. Run cap (2026-11-28 usage cut): cards were looping 50-95 real runs. Park a card that
-    #     burned too many real runs (quota bounces, spawn refusals and reclaims don't count).
-    #     The lifetime count restarts at the newest ``run_cap_reset`` event.
-    if _run_cap_hit(conn, task_id, now):
+    # 1b. Run cap (kanban_db_run_cap): park a card that burned too many real runs.
+    if _kbrc.hit(conn, task_id, now):
         return "run_cap"
 
     # 2. Quota / auth blocker: retrying will not help. Judged on the latest ended run's own error: the column
@@ -1718,34 +1716,6 @@ def check_respawn_guard(
         return "active_pr"
 
     return None
-
-
-_RUN_CAP_UNCOUNTED = ("rate_limited", "spawn_failed", "reclaimed")
-# The cap's own park (``block_task`` on a ready card) books a zero-length ``blocked`` run carrying this
-# reason; counting it would keep every released card at the cap forever.
-_RUN_CAP_TAG = "[run-cap]"
-
-
-def _run_cap_hit(conn: sqlite3.Connection, task_id: str, now: int) -> bool:
-    """True when the card ran ``HERMES_KANBAN_MAX_RUNS_PER_DAY`` (12) real runs in 24 h or
-    ``HERMES_KANBAN_MAX_RUNS_PER_CARD`` (40) in total, both counted from its newest ``run_cap_reset``
-    event when that is later. Quota bounces, spawn refusals, reclaims and the cap's own parks are not
-    real runs. 0 turns a cap off."""
-    per_day = _kb._env_int("HERMES_KANBAN_MAX_RUNS_PER_DAY", 12)
-    per_card = _kb._env_int("HERMES_KANBAN_MAX_RUNS_PER_CARD", 40)
-    if per_day <= 0 and per_card <= 0:
-        return False
-    # The documented reset is written by hand with ``strftime('%s','now')`` (TEXT), so parse each stamp.
-    reset = max((_kb._to_epoch(r[0]) or 0 for r in conn.execute(
-        "SELECT created_at FROM task_events WHERE task_id = ? AND kind = 'run_cap_reset'", (task_id,))), default=0)
-    skip = ",".join("?" * len(_RUN_CAP_UNCOUNTED))
-    sql = (f"SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND started_at >= ? "
-           f"AND COALESCE(outcome, '') NOT IN ({skip}) "
-           f"AND NOT (outcome = 'blocked' AND COALESCE(summary, '') LIKE ?)")
-    counted = (*_RUN_CAP_UNCOUNTED, _RUN_CAP_TAG + "%")
-    if per_day > 0 and conn.execute(sql, (task_id, max(now - 86400, reset), *counted)).fetchone()[0] >= per_day:
-        return True
-    return per_card > 0 and conn.execute(sql, (task_id, reset, *counted)).fetchone()[0] >= per_card
 
 
 _GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_comments": "created_at"}
@@ -2199,22 +2169,8 @@ def _dispatch_lane_task(
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
-        # Event so ``hermes kanban tail`` shows why the task looks stuck.
-        # Honour kanban.default_assignee: when the dispatcher hits an unassigned ready task and an
-        # operator-configured fallback exists, persist the assignment and proceed. This removes the
-        # dashboard footgun where a task created without an assignee parks in 'ready' forever even though
-        # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
-        # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
-        # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
         if not dry_run:
-            with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
-            if guard_reason == "run_cap":
-                # Park it visibly for Jack instead of skipping it silently every tick.
-                _kb.block_task(conn, task_id, kind="needs_input", actor="dispatcher", reason=(
-                    f"{_RUN_CAP_TAG} Too many runs without finishing (12 in 24 h or 40 total). Look at why it loops, "
-                    "then unblock it. To give it 40 more runs, add a run_cap_reset event: sqlite3 ~/.hermes/kanban.db "
-                    f"\"insert into task_events(task_id,kind,created_at) values('{task_id}','run_cap_reset',strftime('%s','now'))\""))
+            _kbrc.record_guarded(conn, task_id, guard_reason)
         return False
     if not _kbpb.take_probe(conn, assignee, task_id, dry_run=dry_run):
         result.respawn_guarded.append((task_id, "provider_paused"))
@@ -2993,5 +2949,6 @@ from hermes_cli import kanban_db_health as _kbh
 from hermes_cli import kanban_db_idle as _kbi
 from hermes_cli import kanban_db_provider_breaker as _kbpb
 from hermes_cli import kanban_db_respawn_pr as _kbpr
+from hermes_cli import kanban_db_run_cap as _kbrc
 from hermes_cli import kanban_db_workspace as _kbw
 from hermes_cli import kanban_disk_guard as _kbdg
