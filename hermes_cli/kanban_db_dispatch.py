@@ -1672,6 +1672,10 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
+    # 1b. Run cap (kanban_db_run_cap): park a card that burned too many real runs.
+    if _kbrc.hit(conn, task_id, now):
+        return "run_cap"
+
     # 2. Quota / auth blocker: retrying will not help. Judged on the latest ended run's own error: the column
     #    outlives the run that stamped it, so a later handoff or stale run inherited it forever (#119070); the
     #    column speaks only when no run has ended. Not after a crash, whose text is captured output (#117097).
@@ -2166,16 +2170,8 @@ def _dispatch_lane_task(
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
-        # Event so ``hermes kanban tail`` shows why the task looks stuck.
-        # Honour kanban.default_assignee: when the dispatcher hits an unassigned ready task and an
-        # operator-configured fallback exists, persist the assignment and proceed. This removes the
-        # dashboard footgun where a task created without an assignee parks in 'ready' forever even though
-        # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
-        # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
-        # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
         if not dry_run:
-            with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+            _kbrc.record_guarded(conn, task_id, guard_reason)
         return False
     if not _kbpb.take_probe(conn, assignee, task_id, dry_run=dry_run):
         result.respawn_guarded.append((task_id, "provider_paused"))
@@ -2953,5 +2949,6 @@ from hermes_cli import kanban_db_health as _kbh
 from hermes_cli import kanban_db_idle as _kbi
 from hermes_cli import kanban_db_provider_breaker as _kbpb
 from hermes_cli import kanban_db_respawn_pr as _kbpr
+from hermes_cli import kanban_db_run_cap as _kbrc
 from hermes_cli import kanban_db_workspace as _kbw
 from hermes_cli import kanban_disk_guard as _kbdg
