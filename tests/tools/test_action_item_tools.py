@@ -705,6 +705,46 @@ def test_an_edited_audit_log_breaks_the_chain(board, monkeypatch):
     assert out["verified"] is False and any("chain" in p for p in out["problems"])
 
 
+def _rewrite_park_actor(event_id: int, actor: str | None) -> None:
+    """The park event as a bare ``kanban_block`` of an emitted park line writes it: no ``actor`` (None), or
+    another profile's."""
+    conn = _conn()
+    try:
+        payload = json.loads(conn.execute("SELECT payload FROM task_events WHERE id = ?", (event_id,)).fetchone()[0])
+        payload.pop("actor", None)
+        if actor is not None:
+            payload["actor"] = actor
+        conn.execute("UPDATE task_events SET payload = ? WHERE id = ?", (json.dumps(payload), event_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_an_actorless_typed_park_is_untrusted_so_a_web_approval_never_verifies(board, monkeypatch):
+    """t_72e8d8d2 (Nov 26): a typed send park with no ``actor`` in its event. Jack approved it in the web app,
+    but no parker is recorded, so nothing ties the item comment to whoever parked: the item is untrusted and
+    the bound approval is not verified. The Action Items app applies the same rule and shows no Approve."""
+    from tools.action_item_view import NO_PARKER
+    tid, item, event_id = _parked(monkeypatch)
+    _rewrite_park_actor(event_id, None)
+    park_at = next(e for e in card_state(tid)[2] if e.id == event_id).created_at
+    assert call("action_item_get_decision", id=item["id"])["trusted_item"] is False
+    _audit(board, [_row(item, tid, event_id, at=park_at)])
+    _comment(tid, "action-items", _approval(item))
+    out = call("action_item_get_decision", id=item["id"])
+    assert out["status"] == "decided" and out["verified"] is False, out
+    assert any(NO_PARKER in p for p in out["problems"]), out
+    assert not any("is not the profile that parked it" in p for p in out["problems"]), out
+
+
+def test_a_park_by_another_profile_than_the_comment_author_stays_untrusted(board, monkeypatch):
+    tid, item, event_id = _parked(monkeypatch)  # comment by engineering
+    _rewrite_park_actor(event_id, "main-captain")
+    out = call("action_item_get_decision", id=item["id"])
+    assert out["trusted_item"] is False, out
+    assert any("is not the profile that parked it" in p for p in out["problems"]), out
+
+
 # --- KINDS_VERSION 2: answers, and v1 items stay decidable ------------------------------------------
 
 def _answer(item: dict, answers: str, note: str, audit_id: str = "a1") -> str:
