@@ -2300,12 +2300,16 @@ def _run_reclaim_phase(
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
 
-def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
-    """Unclaimed rows of one lane in dispatch order."""
+def _dispatch_rows(conn: sqlite3.Connection, *, include_review: bool) -> list[sqlite3.Row]:
+    """Ready (and review) rows in ONE dispatch order: ``priority DESC, created_at ASC``
+    across both lanes, ``rowid`` tying same-second cards to creation order (ids are random
+    hex, so an ``id`` tie-break would shuffle). One order lands a profile's cap and the
+    shared budget on its highest-priority card whichever lane it is in — the ready lane
+    alone first starved priority-1000 review cards behind priority-0 ready ones (Nov 30)."""
+    where = "('ready', 'review')" if include_review else "('ready')"
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
-        f"WHERE status = '{status}' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
+        f"SELECT id, assignee, status FROM tasks WHERE status IN {where} "
+        "AND claim_lock IS NULL ORDER BY priority DESC, created_at ASC, rowid ASC",
     ).fetchall()
 
 
@@ -2381,11 +2385,11 @@ def _dispatch_once_locked(
     disk_guard: Optional[_kbdg.DiskGuardSettings] = None,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote todo -> ready, then atomically claim
-    each spawnable ready/review row and call ``spawn_fn(task, workspace_path, board) -> Optional[int]``,
-    recording the PID so later ticks catch crashes before the TTL. Cap semantics:
-    :func:`hermes_cli.kanban_db_dispatch_caps.tick_spawn_budget`; ``fast_lane`` cards spawn first,
-    past the caps (:func:`hermes_cli.kanban_db_dispatch_caps.run_fast_lane`); ``disk_guard`` holds
-    spawns on a nearly full disk (:mod:`hermes_cli.kanban_disk_guard`)."""
+    each spawnable ready/review row in ONE priority order (:func:`_dispatch_rows`) and call
+    ``spawn_fn(task, workspace_path, board) -> Optional[int]``, recording the PID so later ticks catch
+    crashes before the TTL. Cap semantics: :func:`hermes_cli.kanban_db_dispatch_caps.tick_spawn_budget`;
+    ``fast_lane`` cards spawn first, past the caps (:func:`hermes_cli.kanban_db_dispatch_caps.run_fast_lane`);
+    ``disk_guard`` holds spawns on a nearly full disk (:mod:`hermes_cli.kanban_disk_guard`)."""
     result = DispatchResult()
     # Measured first, so the crash/timeout accounting below sees this tick's disk state.
     disk = _kbdg.begin_tick(conn, disk_guard, dry_run=dry_run)
@@ -2414,18 +2418,15 @@ def _dispatch_once_locked(
     )
     spawn_budget = _kbcaps.budget_after_fast_lane(result, spawn_budget, fast, dry_run=dry_run)
     # The fast lane already spawned or recorded the rows it tried.
-    ready_rows = [r for r in _lane_rows(conn, "ready") if r["id"] not in fast.tried]
+    rows = _dispatch_rows(conn, include_review=review_dispatch_enabled())
+    rows = [r for r in rows if not (r["status"] == "ready" and r["id"] in fast.tried)]
     if not may_spawn:
-        result.held_cap = len(ready_rows)  # attributed via result.held_limit (host/max_spawn/memory)
+        result.held_cap = sum(1 for r in rows if r["status"] == "ready")  # attributed via result.held_limit (host/max_spawn/memory)
         return result
 
-    # Review rows are enumerated up front so the budget split can see whether
-    # review work exists at all.
-    review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
-    # Review-lane reservation: the ready loop runs first and would otherwise
-    # consume the ENTIRE shared budget, starving reviews under a sustained ready
-    # backlog. When spawnable review work exists and there is any budget, hold
-    # one slot back.
+    # Review rows are pre-enumerated for the budget split: the reservation below holds one
+    # shared slot for a spawnable review row when an EQUAL/higher-priority ready backlog would eat it all.
+    review_rows = [r for r in rows if r["status"] == "review"]
     ready_budget = spawn_budget
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
         conn, review_rows,
@@ -2433,11 +2434,22 @@ def _dispatch_once_locked(
     ):
         ready_budget = max(spawn_budget - 1, 0)
     default_assignee = _resolve_default_assignee(default_assignee)
-    spawned = 0
-    for index, row in enumerate(ready_rows):
-        if ready_budget is not None and spawned >= ready_budget:
-            result.held_cap = len(ready_rows) - index
-            break
+    spawned = ready_spawned = 0
+    for row in rows:
+        if row["status"] == "review":
+            # Review rows never take ``default_assignee``: an unassigned card waits.
+            if spawn_budget is not None and spawned >= spawn_budget:
+                continue
+            if not row["assignee"]:
+                result.skipped_unassigned.append(row["id"])
+            elif _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
+                spawned += 1
+            continue
+        if ((ready_budget is not None and ready_spawned >= ready_budget)
+                or (spawn_budget is not None and spawned >= spawn_budget)):
+            # Ready rows the tick's budget held back: the ready reservation or the shared budget.
+            result.held_cap += 1
+            continue
         row_assignee = row["assignee"]
         if not row_assignee:
             # Honour kanban.default_assignee so an unassigned task doesn't
@@ -2451,19 +2463,7 @@ def _dispatch_once_locked(
             result.auto_assigned_default.append(row["id"])
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
-
-    # A review agent (sdlc-review) approves (→ done) or requests changes
-    # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
-    # checks the FULL shared ``spawn_budget`` — the reservation above caps the
-    # ready lane, it grants no extra capacity here.
-    for row in review_rows:
-        if spawn_budget is not None and spawned >= spawn_budget:
-            break
-        if not row["assignee"]:
-            result.skipped_unassigned.append(row["id"])
-            continue
-        if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
-            spawned += 1
+            ready_spawned += 1
     return result
 
 

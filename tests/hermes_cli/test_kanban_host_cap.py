@@ -192,8 +192,9 @@ def test_max_spawn_stays_per_board(kanban_home, all_assignees_spawnable):
 # ---------------------------------------------------------------------------
 
 
-def _park_in_review(conn: sqlite3.Connection, title: str, assignee: str) -> str:
-    tid = kb.create_task(conn, title=title, assignee=assignee)
+def _park_in_review(conn: sqlite3.Connection, title: str, assignee: "str | None", *,
+                    priority: int = 0) -> str:
+    tid = kb.create_task(conn, title=title, assignee=assignee, priority=priority)
     _set_task_status(conn, tid, "review")
     return tid
 
@@ -360,3 +361,125 @@ def test_review_budget_still_bounded_by_shared_cap(
 
     # Budget 2 total across both lanes, reservation notwithstanding.
     assert len(res.spawned) == 2
+
+
+# ---------------------------------------------------------------------------
+# 4. Ready and review rows dispatch in ONE priority order (Nov 30)
+#
+# A review card at priority 1000 sat unclaimed for hours while ready reviewer
+# cards at priority 0/1 took every per-profile slot, because the ready lane was
+# dispatched first and each lane was only ordered within itself. The per-profile
+# cap and the shared budget must land on a profile's highest-priority row
+# whichever lane it is in.
+# ---------------------------------------------------------------------------
+
+
+def _review_dispatch_on(monkeypatch) -> None:
+    import hermes_cli.config as cfgmod
+    monkeypatch.setattr(
+        cfgmod, "load_config",
+        lambda *a, **k: {"kanban": {"review_dispatch": True}},
+    )
+
+
+def test_priority_orders_review_ahead_of_ready_for_the_same_profile(
+    kanban_home, all_assignees_spawnable, monkeypatch,
+):
+    """A priority-1000 review card spawns before the same profile's priority-0
+    ready cards: its per-profile cap goes to the highest-priority row, so the
+    ready backlog can no longer take the slot the review card needs."""
+    _review_dispatch_on(monkeypatch)
+    spawns: list = []
+    with kbc.connect() as conn:
+        ready_a = kb.create_task(conn, title="ready a", assignee="reviewer", priority=0)
+        ready_b = kb.create_task(conn, title="ready b", assignee="reviewer", priority=0)
+        review_id = _park_in_review(conn, "review now", "reviewer", priority=1000)
+        res = kbd.dispatch_once(
+            conn, spawn_fn=_fake_spawn_factory(spawns),
+            max_in_progress=10, max_in_progress_per_profile=2,
+        )
+        claimed = kb.get_task(conn, review_id)
+        assert claimed is not None and claimed.status == "running"  # claimed this tick
+
+    spawned_ids = [task_id for task_id, *_ in res.spawned]
+    assert spawned_ids[0] == review_id           # highest priority first, across lanes
+    assert len(spawned_ids) == 2                 # the profile cap (2), no more
+    assert spawned_ids[1] in (ready_a, ready_b)
+    capped = [task_id for task_id, *_ in res.skipped_per_profile_capped]
+    assert len(capped) == 1
+    assert capped[0] in (ready_a, ready_b) and capped[0] != spawned_ids[1]
+
+
+def test_priority_orders_ready_ahead_of_review_for_the_same_profile(
+    kanban_home, all_assignees_spawnable, monkeypatch,
+):
+    """The interleave holds both ways: a priority-5 ready card beats a priority-1
+    review card of the same profile for its only per-profile slot."""
+    _review_dispatch_on(monkeypatch)
+    spawns: list = []
+    with kbc.connect() as conn:
+        ready_id = kb.create_task(conn, title="ready first", assignee="reviewer", priority=5)
+        review_id = _park_in_review(conn, "review later", "reviewer", priority=1)
+        res = kbd.dispatch_once(
+            conn, spawn_fn=_fake_spawn_factory(spawns),
+            max_in_progress=10, max_in_progress_per_profile=1,
+        )
+        parked = kb.get_task(conn, review_id)
+        assert parked is not None and parked.status == "review"  # not claimed this tick
+
+    assert [task_id for task_id, *_ in res.spawned] == [ready_id]
+    assert [(task_id, assignee) for task_id, assignee, _ in res.skipped_per_profile_capped] == [
+        (review_id, "reviewer"),
+    ]
+
+
+@pytest.mark.parametrize("older", ["ready", "review"])
+def test_equal_priority_across_lanes_older_created_at_first(
+    kanban_home, all_assignees_spawnable, monkeypatch, older,
+):
+    """At equal priority the older ``created_at`` is dispatched first, whichever
+    lane it sits in — the merged order is not a lane preference."""
+    _review_dispatch_on(monkeypatch)
+    spawns: list = []
+    with kbc.connect() as conn:
+        ready_id = kb.create_task(conn, title="ready", assignee="alice")
+        review_id = _park_in_review(conn, "review", "reviewer")
+        with kb.write_txn(conn):
+            # Same-second creation: backdate one side so created_at decides.
+            conn.execute(
+                "UPDATE tasks SET created_at = created_at - 60 WHERE id = ?",
+                (review_id if older == "review" else ready_id,),
+            )
+        res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn_factory(spawns))
+
+    expected = [review_id, ready_id] if older == "review" else [ready_id, review_id]
+    assert [task_id for task_id, *_ in res.spawned] == expected
+
+
+def test_unassigned_review_row_never_takes_default_assignee(
+    kanban_home, all_assignees_spawnable, monkeypatch,
+):
+    """An unassigned review row interleaved with ready rows lands in
+    ``skipped_unassigned``: ``kanban.default_assignee`` routes ready cards only,
+    so it must neither claim nor reassign the review card."""
+    _review_dispatch_on(monkeypatch)
+    spawns: list = []
+    with kbc.connect() as conn:
+        assigned_ready = kb.create_task(conn, title="ready assigned", assignee="alice")
+        unassigned_ready = kb.create_task(conn, title="ready unassigned")
+        review_id = _park_in_review(conn, "review unassigned", None, priority=1000)
+        res = kbd.dispatch_once(
+            conn, spawn_fn=_fake_spawn_factory(spawns), default_assignee="alice",
+        )
+        review_task = kb.get_task(conn, review_id)
+        assert review_task is not None
+        assert review_task.status == "review"    # still waiting for a reviewer
+        assert not review_task.assignee          # default_assignee never applied
+
+    assert review_id in res.skipped_unassigned
+    assert review_id not in res.auto_assigned_default
+    spawned_ids = [task_id for task_id, *_ in res.spawned]
+    assert review_id not in spawned_ids
+    assert assigned_ready in spawned_ids
+    assert unassigned_ready in spawned_ids       # ready cards still get the default
+    assert unassigned_ready in res.auto_assigned_default
