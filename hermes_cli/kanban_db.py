@@ -3125,7 +3125,7 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None, actor: Optional[str] = None,
-    allow_review: bool = False,
+    allow_review: bool = False, from_lane: Optional[str] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`kanban_db_block.route_block`).
@@ -3137,7 +3137,8 @@ def block_task(
     (``kanban_db_run_cap.record_guarded``): review has no other mover (``claim_review_task`` is
     dispatcher-only), so the dashboard PATCH, CLI, tool and Action Items callers keep refusing
     ``review -> blocked`` exactly as the manual-move table (``kanban_workflow.DEFAULT_WORKFLOW``)
-    says they must.
+    says they must. ``from_lane`` narrows the move to that one lane (one the guard accepts): the
+    dispatcher's park passes the lane its guard judged, so a card claimed in between keeps its run.
 
     An already-``blocked`` card that the failure breaker parked UNTYPED (``block_kind IS NULL``,
     no live run) is classified in place when *kind* is supplied: ``block_kind``/``block_recurrences``
@@ -3147,6 +3148,9 @@ def block_task(
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
+    movable = ("running", "ready", "review") if allow_review else ("running", "ready")
+    if from_lane is not None and from_lane not in movable:
+        raise ValueError(f"from_lane must be one of {list(movable)} or None")
     with write_txn(conn):
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
@@ -3175,6 +3179,8 @@ def block_task(
                 "kind": kind, "reason": reason, "classified_in_place": True,
             })
             return True
+        if from_lane is not None and cur_row["status"] != from_lane:
+            return False
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else cur_row["status"]
         requested_kind = kind
         rekind_reason = None
@@ -3200,7 +3206,7 @@ def block_task(
         # Widening this guard for everyone would accept ``review -> blocked`` from the
         # dashboard PATCH, ``hermes kanban block``, the tool and the Action Items park,
         # which the manual-move table refuses (tests/plugins/test_kanban_workflow_matrix.py).
-        lanes = "('running', 'ready', 'review')" if allow_review else "('running', 'ready')"
+        lanes = "(" + ", ".join(f"'{lane}'" for lane in ((from_lane,) if from_lane else movable)) + ")"
         sql = f"""
                 UPDATE tasks
                    SET status        = '{new_status}',
