@@ -2403,8 +2403,8 @@ def _dispatch_once_locked(
     # Per-profile cap (#21582): no single profile's local model / API quota /
     # browser pool is melted by a fan-out. Deferred tasks go to
     # skipped_per_profile_capped, not skipped_unassigned. Counted BEFORE the
-    # fast lane so its spawns count against the profile in the loops below, and
-    # before the review reservation, which must see the rows the loop refuses.
+    # fast lane so its spawns count against the profile in the row loop below,
+    # and before the review reservation, which must see the rows that loop refuses.
     per_profile_cap, per_profile_running = _kbcaps.per_profile_state(
         conn, _kcaps.ProfileCapPolicy.build(max_in_progress_per_profile, max_in_progress_by_profile))
     lane_kwargs: dict[str, Any] = dict(

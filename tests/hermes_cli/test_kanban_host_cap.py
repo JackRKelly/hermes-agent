@@ -192,7 +192,7 @@ def test_max_spawn_stays_per_board(kanban_home, all_assignees_spawnable):
 # ---------------------------------------------------------------------------
 
 
-def _park_in_review(conn: sqlite3.Connection, title: str, assignee: "str | None", *,
+def _park_in_review(conn: sqlite3.Connection, title: str, assignee: str | None, *,
                     priority: int = 0) -> str:
     tid = kb.create_task(conn, title=title, assignee=assignee, priority=priority)
     _set_task_status(conn, tid, "review")
@@ -483,3 +483,31 @@ def test_unassigned_review_row_never_takes_default_assignee(
     assert assigned_ready in spawned_ids
     assert unassigned_ready in spawned_ids       # ready cards still get the default
     assert unassigned_ready in res.auto_assigned_default
+
+
+def test_higher_priority_review_backlog_uses_the_full_shared_budget(
+    kanban_home, all_assignees_spawnable, monkeypatch,
+):
+    """Priority wins across lanes: a higher-priority review backlog may use the
+    full shared budget, just as a higher-priority ready backlog may use all but
+    the one reserved slot — the reservation is a floor for review work, not a
+    cap on it."""
+    _review_dispatch_on(monkeypatch)
+    spawns: list = []
+    with kbc.connect() as conn:
+        ready_a = kb.create_task(conn, title="ready a", assignee="alice")
+        ready_b = kb.create_task(conn, title="ready b", assignee="alice")
+        review_a = _park_in_review(conn, "review a", "reviewer", priority=1000)
+        review_b = _park_in_review(conn, "review b", "reviewer", priority=1000)
+        res = kbd.dispatch_once(
+            conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=2,
+        )
+        for tid in (review_a, review_b):
+            task = kb.get_task(conn, tid)
+            assert task is not None and task.status == "running"  # claimed this tick
+        for tid in (ready_a, ready_b):
+            task = kb.get_task(conn, tid)
+            assert task is not None and task.status == "ready"  # held: budget spent on review
+
+    assert [task_id for task_id, *_ in res.spawned] == [review_a, review_b]
+    assert res.held_cap == 2  # both priority-0 ready rows held by the exhausted budget

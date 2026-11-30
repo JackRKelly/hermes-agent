@@ -127,7 +127,7 @@ class FastLaneOutcome:
     """What :func:`run_fast_lane` did this tick."""
 
     tried: frozenset[str] = frozenset()
-    """Ids spawned or refused; the normal ready loop must skip them (already recorded)."""
+    """Ids spawned or refused; the normal loop must skip them (already recorded)."""
     pressure: Optional[str] = None
     """The memory pressure level that limited the lane (``critical``/``elevated``), if any.
 
@@ -150,7 +150,7 @@ def run_fast_lane(
     cap), and is bounded by ``settings.max_running`` running fast-lane cards on this board. Only
     cards created outside the worker fleet qualify (:func:`_fast_lane_rows_sql`). Critical memory
     pressure spawns nothing; elevated allows one spawn. Each spawn bumps
-    ``lane_kwargs["per_profile_running"]`` so the normal ready loop counts it against the profile.
+    ``lane_kwargs["per_profile_running"]`` so the normal loop counts it against the profile.
 
     Unassigned cards are not tried; the normal loop applies ``kanban.default_assignee`` to them.
     """
@@ -285,7 +285,7 @@ def tick_spawn_budget(
         result.held_limit = full_cap
         return False, None
 
-    # Both ready and review loops consume from the same budget.
+    # The ready and review lanes consume from the same budget.
     spawn_budget: Optional[int] = None
     if max_spawn_room is not None:
         spawn_budget = max_spawn_room
