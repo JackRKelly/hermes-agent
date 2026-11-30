@@ -738,7 +738,7 @@ def test_an_actorless_typed_park_is_untrusted_so_a_web_approval_never_verifies(b
 
 
 def test_a_park_by_another_profile_than_the_comment_author_stays_untrusted(board, monkeypatch):
-    tid, item, event_id = _parked(monkeypatch)  # comment by engineering
+    _tid, item, event_id = _parked(monkeypatch)  # comment by engineering
     _rewrite_park_actor(event_id, "main-captain")
     out = call("action_item_get_decision", id=item["id"])
     assert out["trusted_item"] is False, out
