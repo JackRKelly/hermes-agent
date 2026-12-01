@@ -2424,8 +2424,7 @@ def _dispatch_once_locked(
         result.held_cap = sum(1 for r in rows if r["status"] == "ready")  # attributed via result.held_limit (host/max_spawn/memory)
         return result
 
-    # Review rows are pre-enumerated for the budget split: the reservation below holds one
-    # shared slot for a spawnable review row when an EQUAL/higher-priority ready backlog would eat it all.
+    # Review rows are pre-enumerated so the reservation below can hold one shared slot for them.
     review_rows = [r for r in rows if r["status"] == "review"]
     ready_budget = spawn_budget
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
@@ -2437,10 +2436,11 @@ def _dispatch_once_locked(
     spawned = ready_spawned = 0
     for row in rows:
         if row["status"] == "review":
-            # Review rows never take ``default_assignee``: an unassigned card waits.
+            # Review rows spend the FULL shared ``spawn_budget``: the reservation above caps the ready lane.
             if spawn_budget is not None and spawned >= spawn_budget:
                 continue
             if not row["assignee"]:
+                # Review rows never take ``default_assignee``: an unassigned card waits.
                 result.skipped_unassigned.append(row["id"])
             elif _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
                 spawned += 1
