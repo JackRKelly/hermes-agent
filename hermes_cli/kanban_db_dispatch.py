@@ -2424,7 +2424,7 @@ def _dispatch_once_locked(
         result.held_cap = sum(1 for r in rows if r["status"] == "ready")  # attributed via result.held_limit (host/max_spawn/memory)
         return result
 
-    # Review rows are pre-enumerated so the reservation below can hold one shared slot for them.
+    # Review rows are pre-enumerated so the reservation below can hold one shared slot for them when an EQUAL/higher-priority ready backlog would eat it all.
     review_rows = [r for r in rows if r["status"] == "review"]
     ready_budget = spawn_budget
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(

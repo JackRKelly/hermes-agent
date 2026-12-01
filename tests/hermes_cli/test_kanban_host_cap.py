@@ -456,12 +456,15 @@ def test_equal_priority_across_lanes_older_created_at_first(
     assert [task_id for task_id, *_ in res.spawned] == expected
 
 
+@pytest.mark.parametrize("first", ["review", "ready"])
 def test_same_second_across_lanes_dispatch_in_creation_order(
-    kanban_home, all_assignees_spawnable, monkeypatch,
+    kanban_home, all_assignees_spawnable, monkeypatch, first,
 ):
     """Equal priority AND an equal ``created_at`` second: the tie still follows
-    creation order across lanes — ``_dispatch_rows`` ties same-second rows on
-    ``rowid``, never on the random hex id (an id tie-break would shuffle them).
+    creation order across lanes in EITHER orientation — ``_dispatch_rows`` ties
+    same-second rows on ``rowid``, never on the random hex id (an id tie-break
+    would shuffle them) and never on ``status`` (a status tie-break would hand
+    one lane every same-second tie).
 
     The two ids are pinned to sort AGAINST creation order: production ids are
     random, so an unpinned guard would fail an id tie-break only by luck."""
@@ -470,8 +473,12 @@ def test_same_second_across_lanes_dispatch_in_creation_order(
     monkeypatch.setattr(kb, "_new_task_id", lambda: next(ids))
     spawns: list = []
     with kbc.connect() as conn:
-        review_id = _park_in_review(conn, "review first", "alice")
-        ready_id = kb.create_task(conn, title="ready second", assignee="alice")
+        if first == "review":
+            review_id = _park_in_review(conn, "review first", "alice")
+            ready_id = kb.create_task(conn, title="ready second", assignee="alice")
+        else:
+            ready_id = kb.create_task(conn, title="ready first", assignee="alice")
+            review_id = _park_in_review(conn, "review second", "alice")
         with kb.write_txn(conn):
             # Same second on purpose: only creation (rowid) order may decide.
             conn.execute(
@@ -480,7 +487,8 @@ def test_same_second_across_lanes_dispatch_in_creation_order(
             )
         res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn_factory(spawns), max_in_progress=2)
 
-    assert [task_id for task_id, *_ in res.spawned] == [review_id, ready_id]
+    expected = [review_id, ready_id] if first == "review" else [ready_id, review_id]
+    assert [task_id for task_id, *_ in res.spawned] == expected
 
 
 def test_unassigned_review_row_never_takes_default_assignee(
