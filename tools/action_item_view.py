@@ -14,6 +14,9 @@ from tools.action_item_kinds import legacy
 from tools.action_item_kinds.core import comment_hash16, parse_comment, reason_item_hash
 from tools.action_item_kinds.registry import KINDS, classify
 
+# The trust problem of a typed park whose event has no ``actor`` (the Action Items app uses the same words).
+NO_PARKER = "the park records no parker (not written by action_item_add): re-park it with action_item_add"
+
 ITEM_ID_RE = re.compile(r"^(?P<board>[A-Za-z0-9][A-Za-z0-9_-]{0,63}):(?P<card>[A-Za-z0-9_-]{1,64})@(?P<event>[0-9]{1,18})$")
 
 
@@ -86,7 +89,13 @@ def load_item(kb, conn, board: str, card: str, event_id: int) -> ItemView:
         view.problems.append(f"item={wanted} matches {len(matches)} item comments, not exactly one")
         return view
     view.comment, view.envelope = matches[0], parse_comment(matches[0].body)
-    if not view.actor or view.comment.author != view.actor:
+    if not view.actor:
+        # A typed park written without ``action_item_add`` (a bare ``kanban_block`` of an emitted park line,
+        # e.g. while the live install ran upstream code, Nov 26-27) records no parker, so nothing ties the
+        # bound comment to whoever parked. Untrusted: the Action Items app applies the same rule
+        # (``action_items_app.bound_envelope``), so Jack is never shown Approve on it.
+        view.problems.append(NO_PARKER)
+    elif view.comment.author != view.actor:
         view.problems.append("the item comment's author is not the profile that parked it")
     view.classification = classify(view.envelope)
     if view.classification["fallback"]:
