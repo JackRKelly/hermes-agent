@@ -1,10 +1,11 @@
-"""Run cap: the dispatcher parks a card that keeps burning real runs (2026-11-28 usage cut).
+"""Run cap: the dispatcher parks a card that keeps burning claimed runs (2026-11-28 usage cut).
 
 ``check_respawn_guard`` returns ``"run_cap"`` when a card ran ``HERMES_KANBAN_MAX_RUNS_PER_DAY``
-(12) real runs in 24 h or ``HERMES_KANBAN_MAX_RUNS_PER_CARD`` (40) since its newest
-``run_cap_reset`` event; quota bounces, spawn refusals and reclaims never count, and 0 turns a cap
-off. A dispatch pass on a capped ready card parks it ``needs_input`` with a ``[run-cap]`` reason
-instead of skipping it silently every tick.
+(12) claimed runs in 24 h or ``HERMES_KANBAN_MAX_RUNS_PER_CARD`` (40) since its newest
+``run_cap_reset`` event; 0 turns a cap off. Only claimed runs count: a run with a claim lock or a
+``claimed`` event, minus quota bounces, spawn refusals and reclaims (``kbrc.UNCOUNTED``). A dispatch
+pass on a capped ready card parks it ``needs_input`` with a reason starting ``[captain:run-cap]``
+(``kbrc.TAG``) instead of skipping it silently every tick.
 """
 
 from __future__ import annotations
@@ -169,6 +170,17 @@ def test_uncounted_outcomes_never_trip_either_cap(conn, outcome):
     # Behind a real (crashed) run as the latest, the guard reaches the cap check and still passes.
     _runs(conn, tid, 1, ago=1)
     assert _guard(conn, tid) is None
+
+
+@pytest.mark.parametrize("outcome", ["timed_out", "gave_up"])
+def test_claimed_timed_out_and_gave_up_runs_count(conn, outcome):
+    """Only ``kbrc.UNCOUNTED`` outcomes are skipped: a claimed run that timed out or gave up is a
+    real run, so 12 of them in 24 h trip the daily cap (11 do not)."""
+    tid = _card(conn)
+    _runs(conn, tid, 11, outcome=outcome)
+    assert not kbrc.hit(conn, tid, int(time.time()))
+    _runs(conn, tid, 1, ago=1, outcome=outcome)
+    assert kbrc.hit(conn, tid, int(time.time()))
 
 
 def test_a_running_run_counts(conn):
