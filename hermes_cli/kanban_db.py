@@ -3125,7 +3125,7 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None, actor: Optional[str] = None,
-    allow_review: bool = False,
+    allow_review: bool = False, from_lane: Optional[str] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`kanban_db_block.route_block`).
@@ -3136,8 +3136,8 @@ def block_task(
     ``allow_review`` extends the guard to ``review`` for the dispatcher's run-cap park only
     (``kanban_db_run_cap.record_guarded``): review has no other mover (``claim_review_task`` is
     dispatcher-only), so the dashboard PATCH, CLI, tool and Action Items callers keep refusing
-    ``review -> blocked`` exactly as the manual-move table (``kanban_workflow.DEFAULT_WORKFLOW``)
-    says they must.
+    ``review -> blocked`` as the manual-move table (``kanban_workflow.DEFAULT_WORKFLOW``) says.
+    ``from_lane`` (``kanban_db_block.block_lanes``) narrows the move to the lane a guard judged.
 
     An already-``blocked`` card that the failure breaker parked UNTYPED (``block_kind IS NULL``,
     no live run) is classified in place when *kind* is supplied: ``block_kind``/``block_recurrences``
@@ -3147,6 +3147,7 @@ def block_task(
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
+    lanes = block_lanes(allow_review, from_lane)
     with write_txn(conn):
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
@@ -3200,7 +3201,6 @@ def block_task(
         # Widening this guard for everyone would accept ``review -> blocked`` from the
         # dashboard PATCH, ``hermes kanban block``, the tool and the Action Items park,
         # which the manual-move table refuses (tests/plugins/test_kanban_workflow_matrix.py).
-        lanes = "('running', 'ready', 'review')" if allow_review else "('running', 'ready')"
         sql = f"""
                 UPDATE tasks
                    SET status        = '{new_status}',
@@ -4211,4 +4211,4 @@ from hermes_cli.kanban_db_dispatch import (
     _worker_terminal_timeout_env,
 )
 from hermes_cli.kanban_db_schedule import schedule_source_status, unblock_resume_status
-from hermes_cli.kanban_db_block import route_block
+from hermes_cli.kanban_db_block import block_lanes, route_block
