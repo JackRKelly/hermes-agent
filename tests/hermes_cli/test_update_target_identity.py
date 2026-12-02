@@ -208,21 +208,26 @@ def test_branch_update_uses_real_refs_and_completion_request(update_tree, monkey
                 assert git(t.clone, 'remote') == 'origin'
 
 
-@pytest.mark.parametrize('server', ['sha', 'fetch-refused', 'at-release', 'ahead-release', 'explicit-branch'])
+@pytest.mark.parametrize('server', ['sha', 'fetch-refused', 'at-release', 'ahead-release',
+                                    'ahead-release-switch', 'explicit-branch'])
 def test_stable_git_uses_remote_identity_without_moving_local_tags(update_tree, monkeypatch, server):
     """A stable update is pinned to the channel's exact commit: no tag lookup on
     origin, the stale local ``v1.1.0`` never moves, and an explicit --branch
-    bypasses the channel."""
+    bypasses the channel. A named branch holding a commit the release lacks is
+    never detached onto it unless --switch-branch asks for that."""
     t = update_tree
     _publish_stable(monkeypatch, t)
     expected = t.wanted
-    if server in {'at-release', 'ahead-release'}:
+    if server in {'at-release', 'ahead-release', 'ahead-release-switch'}:
         git(t.clone, 'fetch', '--no-tags', 'origin', t.wanted)
         git(t.clone, 'merge', '--ff-only', t.wanted)
-        if server == 'ahead-release':
+        if server in {'ahead-release', 'ahead-release-switch'}:
             (t.clone / 'local.txt').write_text('local commit\n', encoding='utf-8')
             git(t.clone, 'add', 'local.txt')
             git(t.clone, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'local')
+    if server == 'ahead-release-switch':
+        t.args.switch_branch = True
+    local_head = git(t.clone, 'rev-parse', 'HEAD')
     if server == 'explicit-branch':
         git(t.origin, 'branch', 'retained-branch', t.newer)
         t.args.branch = 'retained-branch'
@@ -249,6 +254,18 @@ def test_stable_git_uses_remote_identity_without_moving_local_tags(update_tree, 
         assert git(t.clone, 'rev-parse', 'HEAD') == t.base
         assert t.resumed
         assert t.requests == []
+    elif server == 'ahead-release':
+        # The release lacks the branch's local commit: the code update is
+        # skipped and the branch keeps running, instead of a silent detach.
+        with pytest.raises(SystemExit) as error:
+            cli_main.cmd_update(t.args)
+        assert error.value.code == 1
+        assert git(t.clone, 'rev-parse', 'HEAD') == local_head
+        assert git(t.clone, 'branch', '--show-current') == 'retained-branch'
+        assert (t.clone / 'local.txt').is_file()
+        assert t.resumed
+        assert t.requests == []
+        assert not any(c[1:3] == ['checkout', '--detach'] for c in calls)
     else:
         cli_main.cmd_update(t.args)
         request, = t.requests

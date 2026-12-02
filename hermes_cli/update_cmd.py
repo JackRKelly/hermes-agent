@@ -22,6 +22,7 @@ from hermes_cli._subprocess_compat import no_prompt_git_kwargs as _no_prompt_git
 from hermes_cli.config import get_hermes_home
 from hermes_cli import update_handoff as _update_handoff
 from hermes_cli.update_cmd_common import _best_effort, _record_stop
+from hermes_cli.update_cmd_release_branch import refuse_release_over_parked_branch
 # Captured BEFORE a checkout swap: parent transport/lifecycle never imports new code.
 from hermes_cli.update_completion import run_completion
 from hermes_cli.update_channel import adopt_retired_channel
@@ -1396,8 +1397,10 @@ def _prepare_checkout_for_update(
         target_ref = f"origin/{branch}"
     release_tag = target_ref != f"origin/{branch}"
     if release_tag:
-        # A release lands detached at its exact commit, never merges into or
-        # rewrites the user's branch. Branch-policy machinery is main-only.
+        # A release lands detached at its exact commit, never merges into or rewrites the user's
+        # branch, and never detaches a branch the release lacks commits of (a fork deploy line).
+        refuse_release_over_parked_branch(git_cmd, branch, current_branch, target_ref, switch_branch=switch_branch,
+                                          _windows_gateway_resume=_windows_gateway_resume)
         parked_branch_switched, in_place_update, switch_block_reason = False, True, None
     else:
         parked_branch_switched, in_place_update, switch_block_reason = _apply_parked_branch_guard(

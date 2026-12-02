@@ -2383,12 +2383,14 @@ DEFAULT_CONFIG = {
         # If the checkout is parked on a feature branch and the tree is clean, switch to the update
         # target (commits stay on the branch; a loud notice names it) so non-interactive updates
         # keep working. A DIRTY tree blocks the switch and the code update is SKIPPED with a loud
-        # warning. False = never auto-switch.
+        # warning. False = never auto-switch. A release update (stable or canary) instead skips a
+        # branch holding commits the release lacks; `hermes update --switch-branch` moves it.
         "auto_switch_parked_branch": True,
         # Clean parked branch with unmerged commits: switch = move to the update target, commits
         # stay on the branch (never conflicts). update_in_place = for a maintained custom branch:
         # merge origin/<target> INTO it after leaving a pre-update-<stamp> tag; a conflict stops the
-        # update cleanly. `hermes update --switch-branch` overrides to switch for one run.
+        # update cleanly. `hermes update --switch-branch` overrides to switch for one run. A release
+        # update skips a branch holding commits the release lacks; `--switch-branch` moves it.
         "parked_branch_strategy": "switch",
         # Refresh an installed cua-driver during `hermes update` (best-effort, macOS only). Turn off
         # e.g. on non-admin accounts where /Applications isn't writable.
