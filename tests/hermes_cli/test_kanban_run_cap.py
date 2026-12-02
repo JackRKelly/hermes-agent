@@ -52,17 +52,23 @@ def _card(conn) -> str:
 
 
 def _runs(conn, tid: str, n: int, *, ago: int = 60, outcome: str | None = "crashed",
-          summary: str | None = None) -> None:
-    """``n`` runs started ``ago`` seconds back (``outcome None`` = still running)."""
+          summary: str | None = None, claimed: bool = True) -> None:
+    """``n`` runs started ``ago`` seconds back (``outcome None`` = still running). A claimed run
+    carries the claim lock and the ``claimed`` event a worker's claim leaves (``_claim_and_open_run``);
+    ``claimed=False`` writes the lock-less, event-less row a transition synthesizes
+    (``_synthesize_ended_run``)."""
     now = int(time.time())
     with kb.write_txn(conn):
         for i in range(n):
             started = now - ago - i
-            conn.execute(
-                "INSERT INTO task_runs (task_id, profile, status, outcome, summary, started_at, ended_at) "
-                "VALUES (?, 'builder', ?, ?, ?, ?, ?)",
-                (tid, outcome or "running", outcome, summary, started, None if outcome is None else started + 1),
-            )
+            lock = f"test-host:{started}" if claimed else None
+            run_id = conn.execute(
+                "INSERT INTO task_runs (task_id, profile, status, outcome, summary, claim_lock, started_at, ended_at) "
+                "VALUES (?, 'builder', ?, ?, ?, ?, ?, ?)",
+                (tid, outcome or "running", outcome, summary, lock, started, None if outcome is None else started + 1),
+            ).lastrowid
+            if claimed:
+                kb._append_event(conn, tid, "claimed", {"lock": lock, "run_id": run_id}, run_id=run_id)
 
 
 def _reset(conn, tid: str, ago: int = 0, *, as_text: bool = False) -> None:
@@ -246,7 +252,27 @@ def test_dispatch_parks_a_capped_card_needs_input(conn, all_assignees_spawnable,
     events = kb.list_events(conn, tid)
     assert {"reason": "run_cap"} in [e.payload for e in events if e.kind == "respawn_guarded"]
     reason = [e.payload for e in events if e.kind == "blocked"][-1]["reason"]
-    assert reason.startswith("[run-cap]") and tid in reason
+    assert reason.startswith(kbrc.TAG)
+
+
+def test_the_park_reason_names_the_configured_caps_in_plain_words(conn, monkeypatch, all_assignees_spawnable,
+                                                                  spawns, spawn_fn):
+    """The reason shows in Action Items and Captain triage: the configured caps, an owner tag the
+    autopilot does not re-tag, the reset named in words, and no local path or raw SQL (#71 body)."""
+    monkeypatch.setenv(PER_DAY_ENV, "5")
+    monkeypatch.setenv(PER_CARD_ENV, "30")
+    tid = _card(conn)
+    _runs(conn, tid, 5)
+    kbd.dispatch_once(conn, spawn_fn=spawn_fn)
+    reason = [e.payload["reason"] for e in kb.list_events(conn, tid) if e.kind == "blocked"][-1]
+    assert reason.startswith("[captain:run-cap] ")
+    assert "5 runs in 24 h or 30 runs in total" in reason
+    assert "run_cap_reset" in reason
+    for raw in ("sqlite3", "kanban.db", "~/", "insert", "12 in 24 h", "40"):
+        assert raw not in reason
+    # A cap turned off is not named.
+    monkeypatch.setenv(PER_DAY_ENV, "0")
+    assert "(30 runs in total)" in kbrc.park_reason()
 
 
 def test_dry_run_neither_blocks_nor_writes(conn, all_assignees_spawnable, spawns, spawn_fn):
@@ -271,7 +297,8 @@ def test_an_uncapped_card_still_spawns(conn, all_assignees_spawnable, spawns, sp
 # The card ran 78 runs in 24 h; after an operator's ``run_cap_reset`` it was parked again ten
 # minutes later because the daily count ignored the reset and each park's own run row counted.
 
-CAP_PARK = "[run-cap] Too many runs without finishing"
+CAP_PARK = "[captain:run-cap] Too many runs without finishing"
+LEGACY_CAP_PARK = "[run-cap] Too many runs without finishing"  # #71's reason, still on old parks
 
 
 def test_a_reset_lifts_the_daily_cap(conn):
@@ -285,13 +312,14 @@ def test_a_reset_lifts_the_daily_cap(conn):
     assert _guard(conn, tid) == "run_cap"
 
 
-def test_the_caps_own_park_runs_do_not_count(conn):
+@pytest.mark.parametrize("summary", [CAP_PARK, LEGACY_CAP_PARK, f"[captain:untagged] {LEGACY_CAP_PARK}"])
+def test_the_caps_own_park_runs_do_not_count(conn, summary):
     tid = _card(conn)
-    _runs(conn, tid, 50, outcome="blocked", summary=f"{CAP_PARK} (12 in 24 h or 40 total).")
+    _runs(conn, tid, 50, outcome="blocked", summary=summary, claimed=False)
     assert not kbrc.hit(conn, tid, int(time.time()))
 
 
-def test_other_blocked_runs_still_count(conn):
+def test_claimed_blocked_runs_still_count(conn):
     tid = _card(conn)
     _runs(conn, tid, 12, outcome="blocked", summary="[captain:scope] needs a decision")
     assert _guard(conn, tid) == "run_cap"
@@ -338,9 +366,10 @@ def test_park_rows_do_not_keep_a_card_under_the_cap_parked(conn, all_assignees_s
 
 
 def test_the_autopilots_retagged_park_row_does_not_count(conn, all_assignees_spawnable, spawns, spawn_fn):
-    """The autopilot's untagged pass re-parks an owner-less ``[run-cap]`` park as
-    ``[captain:untagged] <reason>`` (unblock + block), which books a second zero-length blocked run.
-    Neither row may count, or a card one real run under the cap stays capped forever."""
+    """The autopilot's untagged pass re-parked #71's owner-less ``[run-cap]`` park as
+    ``[captain:untagged] <reason>`` (unblock + block), booking a second zero-length blocked run; the
+    owner tag now keeps it from doing so, but whatever re-park lands, neither row may count, or a
+    card one real run under the cap stays capped forever."""
     tid = _card(conn)
     _runs(conn, tid, 12, ago=3600)
     kbd.dispatch_once(conn, spawn_fn=spawn_fn)
@@ -356,8 +385,8 @@ def test_the_autopilots_retagged_park_row_does_not_count(conn, all_assignees_spa
                      "AND outcome = 'crashed')", (tid,))
     summaries = [r[0] for r in conn.execute(
         "SELECT summary FROM task_runs WHERE task_id = ? AND outcome = 'blocked'", (tid,))]
-    assert any(s.startswith("[run-cap]") for s in summaries)
-    assert any(s.startswith("[captain:untagged] [run-cap]") for s in summaries)
+    assert any(s.startswith(CAP_PARK) for s in summaries)
+    assert any(s.startswith(f"[captain:untagged] {CAP_PARK}") for s in summaries)
     assert not kbrc.hit(conn, tid, int(time.time()))
 
 
@@ -402,7 +431,8 @@ def _review_card(conn) -> str:
 
 def _at_the_daily_cap(conn, tid: str) -> None:
     """Top the card's real runs up to exactly 12 in 24 h (the claim handoff run counts as one)."""
-    runs = conn.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (tid,)).fetchone()[0]
+    runs = conn.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND claim_lock IS NOT NULL",
+                        (tid,)).fetchone()[0]
     assert 1 <= runs <= 12
     _runs(conn, tid, 12 - runs)
 
@@ -430,7 +460,7 @@ def test_a_capped_review_card_is_parked_not_silently_skipped(conn, all_assignees
     task = kb.get_task(conn, tid)
     assert (task.status, task.block_kind) == ("blocked", "needs_input")
     reason = [e.payload["reason"] for e in kb.list_events(conn, tid) if e.kind == "blocked"][-1]
-    assert reason.startswith("[run-cap]") and tid in reason
+    assert reason.startswith(kbrc.TAG)
 
 
 def test_a_parked_review_card_unblocks_back_to_review(conn, all_assignees_spawnable, spawns, spawn_fn):
@@ -441,3 +471,123 @@ def test_a_parked_review_card_unblocks_back_to_review(conn, all_assignees_spawna
     assert kb.get_task(conn, tid).status == "blocked"
     assert kb.unblock_task(conn, tid)
     assert kb.get_task(conn, tid).status == "review"
+
+
+# ---- only claimed runs count (t_122e17bd, Nov 30) ------------------------------------------------
+# On the live board t_861824ef counted 54 rows with 1 claimed run and t_635f02cb 37 with 0: every
+# transition on an unclaimed card books a synthesized row (``_synthesize_ended_run``), and those
+# counted as runs. Each kind below is driven through its real API with the daily cap at 1, so one
+# counted row would cap the card.
+
+
+def _readied(conn) -> str:
+    tid = _card(conn)
+    assert kb.get_task(conn, tid).status == "ready"
+    return tid
+
+
+def _action_items_park(conn, tid):
+    assert kb.block_task(conn, tid, kind="needs_input", actor="action-items",
+                         reason="[awaiting-approval:merge] merge owner/repo#12 at abc1234")
+
+
+def _executor_completion(conn, tid):
+    assert kb.complete_task(conn, tid, summary="[action-done:merge] merged owner/repo#12")
+
+
+def _scheduled_park(conn, tid):
+    assert kb.schedule_task(conn, tid, reason="[wip-limit] the builder lane is full")
+
+
+def _review_handoff(conn, tid):
+    assert kb.request_review(conn, tid, summary="ready for review", reviewer="reviewer")
+
+
+def _needs_attention_block(conn, tid):
+    assert kb.block_task(conn, tid, kind="needs_input", actor="autopilot",
+                         reason="[needs-attention] turn budget spent twice")
+
+
+def _retag_of_a_non_cap_park(conn, tid):
+    assert kb.block_task(conn, tid, kind="needs_input", reason="which account?")
+    assert kb.unblock_task(conn, tid)
+    assert kb.block_task(conn, tid, kind="needs_input", actor="autopilot",
+                         reason="[captain:untagged] which account?")
+
+
+@pytest.mark.parametrize("transition", [
+    _action_items_park, _executor_completion, _scheduled_park, _review_handoff, _needs_attention_block,
+    _retag_of_a_non_cap_park,
+], ids=lambda f: f.__name__.lstrip("_"))
+def test_synthesized_rows_are_not_runs(conn, monkeypatch, transition):
+    monkeypatch.setenv(PER_DAY_ENV, "1")
+    monkeypatch.setenv(PER_CARD_ENV, "1")
+    tid = _readied(conn)
+    transition(conn, tid)
+    rows = conn.execute("SELECT claim_lock FROM task_runs WHERE task_id = ?", (tid,)).fetchall()
+    assert rows and all(r[0] is None for r in rows)  # the transition really booked a synthesized row
+    assert not kbrc.hit(conn, tid, int(time.time()))
+
+
+def test_eleven_claimed_runs_under_many_synthesized_rows_still_spawn(conn, all_assignees_spawnable, spawns,
+                                                                     spawn_fn):
+    """t_68713ef1 and t_922ebb42: 11 claimed runs plus a synthesized row hit 12 counted rows in 24 h."""
+    tid = _card(conn)
+    _runs(conn, tid, 11)
+    for outcome, summary in (("blocked", "[awaiting-approval:merge] x"), ("scheduled", "[wip-limit] lane full"),
+                             ("review_requested", "ready"), ("completed", "[action-done:merge] y"),
+                             ("blocked", "[needs-attention] z")):
+        # Two hours back: past ``recent_success``'s window, inside the daily cap's.
+        _runs(conn, tid, 10, ago=7200, outcome=outcome, summary=summary, claimed=False)
+    assert not kbrc.hit(conn, tid, int(time.time()))
+    kbd.dispatch_once(conn, spawn_fn=spawn_fn)
+    assert spawns == [tid]
+
+
+def test_a_claim_event_alone_counts_a_run(conn):
+    """The import case's key: a lock-less row with its ``claimed`` event is a real run."""
+    tid = _card(conn)
+    _runs(conn, tid, 12, claimed=False)
+    assert not kbrc.hit(conn, tid, int(time.time()))
+    with kb.write_txn(conn):
+        for (run_id,) in conn.execute("SELECT id FROM task_runs WHERE task_id = ?", (tid,)).fetchall():
+            kb._append_event(conn, tid, "claimed", {"run_id": run_id}, run_id=run_id)
+    assert kbrc.hit(conn, tid, int(time.time()))
+
+
+def test_a_claim_lock_alone_counts_a_run_after_gc_events(conn):
+    """``gc_events`` prunes a done card's events after 30 days while its runs keep their lock: the
+    lock must still count them when the card is reopened."""
+    tid = _card(conn)
+    _runs(conn, tid, 12, ago=3600)
+    with kb.write_txn(conn):
+        conn.execute("DELETE FROM task_events WHERE task_id = ?", (tid,))
+    assert kbrc.hit(conn, tid, int(time.time()))
+
+
+# ---- the park binds to the lane the guard judged (#71 body, pre-existing window) -----------------
+
+
+def test_a_card_claimed_between_guard_and_park_keeps_its_run(conn):
+    """A manual ``hermes kanban claim`` between the guard and the park: ``block_task``'s CAS used
+    to accept ``running`` too, so the park ended the fresh claim's run."""
+    tid = _card(conn)
+    _runs(conn, tid, 12)
+    assert _guard(conn, tid) == "run_cap"
+    claimed = kb.claim_task(conn, tid)
+    assert claimed is not None
+    kbrc.record_guarded(conn, tid, "run_cap", lane="ready")
+    task = kb.get_task(conn, tid)
+    assert (task.status, task.current_run_id) == ("running", claimed.current_run_id)
+    assert not [e for e in kb.list_events(conn, tid) if e.kind == "blocked"]
+    run = conn.execute("SELECT ended_at FROM task_runs WHERE id = ?", (claimed.current_run_id,)).fetchone()
+    assert run[0] is None
+
+
+def test_from_lane_must_be_a_lane_the_caller_may_move(conn):
+    tid = _card(conn)
+    with pytest.raises(ValueError):
+        kb.block_task(conn, tid, kind="needs_input", reason="x", from_lane="review")
+    with pytest.raises(ValueError):
+        kb.block_task(conn, tid, kind="needs_input", reason="x", from_lane="todo", allow_review=True)
+    assert kb.get_task(conn, tid).status == "ready"

@@ -2171,7 +2171,7 @@ def _dispatch_lane_task(
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
         if not dry_run:
-            _kbrc.record_guarded(conn, task_id, guard_reason)
+            _kbrc.record_guarded(conn, task_id, guard_reason, lane=lane)
         return False
     if not _kbpb.take_probe(conn, assignee, task_id, dry_run=dry_run):
         result.respawn_guarded.append((task_id, "provider_paused"))

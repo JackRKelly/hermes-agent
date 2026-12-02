@@ -12,6 +12,17 @@ import sqlite3
 from typing import Optional
 
 
+def block_lanes(allow_review: bool, from_lane: Optional[str]) -> str:
+    """The SQL tuple of lanes :func:`kanban_db.block_task` may move a card from: ``running`` and
+    ``ready``, plus ``review`` for the run-cap park's ``allow_review``. ``from_lane`` narrows it to
+    that one lane: the dispatcher's park passes the lane its guard judged, so a card claimed in
+    between (a manual ``hermes kanban claim``) keeps its run. A lane outside the set is a ValueError."""
+    movable = ("running", "ready", "review") if allow_review else ("running", "ready")
+    if from_lane is not None and from_lane not in movable:
+        raise ValueError(f"from_lane must be one of {list(movable)} or None")
+    return "(" + ", ".join(f"'{lane}'" for lane in ((from_lane,) if from_lane else movable)) + ")"
+
+
 def route_block(
     kind: Optional[str], reason: Optional[str], source_status: str, *,
     prev_kind: Optional[str], prev_recurrences: int, conn: sqlite3.Connection, task_id: str,
