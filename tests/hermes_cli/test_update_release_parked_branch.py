@@ -101,14 +101,37 @@ def test_release_never_detaches_a_branch_with_commits_the_release_lacks(checkout
 
 
 def test_a_detached_checkout_still_lands_on_the_release(checkout, stops, capsys):
+    """Detached is exempt even when HEAD holds a commit the release lacks: no branch runs there,
+    so landing on the release leaves nothing behind that a branch would have kept."""
     repo, first, release = checkout
     _git(repo, "checkout", "-q", "--detach", first)
+    _commit(repo, "detached-only.txt", "not in the release\n")
+    assert _git(repo, "rev-list", "--count", f"{release}..HEAD").stdout.strip() == "1"
 
     _update_to_release(repo, "HEAD", release)
 
     assert _git(repo, "rev-parse", "HEAD").stdout.strip() == release
     assert "CODE UPDATE SKIPPED" not in capsys.readouterr().out
     assert stops == []
+
+
+def test_a_branch_that_cannot_be_compared_with_the_release_is_kept(checkout, stops, capsys):
+    """Fail closed: when ``rev-list --count <release>..HEAD`` cannot answer, nothing moves."""
+    repo, _first, release = checkout
+    patched = _deploy_branch_with_a_patch(repo, release)
+    unknown = "f" * 40  # no such object in the checkout, so the count fails
+
+    with pytest.raises(SystemExit) as exc:
+        _prepare(repo, "deploy", unknown)
+
+    assert exc.value.code == 1
+    assert _git(repo, "branch", "--show-current").stdout.strip() == "deploy"
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == patched
+    assert _git(repo, "stash", "list").stdout.strip() == ""
+    out = capsys.readouterr().out
+    assert "CODE UPDATE SKIPPED" in out
+    assert "could not be compared with" in out
+    assert stops == ["parked_branch_blocked"]
 
 
 def test_a_branch_the_release_contains_still_lands_on_the_release(checkout, stops, capsys):

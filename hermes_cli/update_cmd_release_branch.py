@@ -1,6 +1,6 @@
 """Keep a release update from detaching a named branch the release does not contain.
 
-A release update (the stable channel) lands with ``git checkout --detach <release commit>``. The
+A release update (stable or canary) lands with ``git checkout --detach <release commit>``. The
 branch ref itself survives, but the RUNNING code leaves every commit the release lacks. For a
 checkout deliberately run on its own line (a fork deploy branch: local patches on top of
 upstream) a plain non-interactive ``hermes update --yes`` therefore dropped every local patch

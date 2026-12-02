@@ -144,11 +144,11 @@ def test_source_check_and_apply_land_on_selected_release(releases, monkeypatch, 
 
     # Exercise the real selection/fetch/checkout path, not dependency installation
     # or live service management. No host OS is simulated.
-    opts = update_cmd._UpdateOptions(
-        pre_update_version=None, gw_input_fn=None,
-        assume_yes=True, keep_stash=False, switch_branch=False, discard_local_changes=False,
-    )
-    monkeypatch.setattr(update_cmd, "_resolve_update_options", lambda *_: opts)
+    switch = []
+    monkeypatch.setattr(update_cmd, "_resolve_update_options", lambda *_: update_cmd._UpdateOptions(
+        pre_update_version=None, gw_input_fn=None, assume_yes=True, keep_stash=False,
+        switch_branch=bool(switch), discard_local_changes=False,
+    ))
     monkeypatch.setattr(update_cmd, "_begin_update_receipt_and_plan", lambda *_: None)
     monkeypatch.setattr(main, "_run_pre_update_backup", lambda *_: None)
     monkeypatch.setattr(main, "_pause_windows_gateways_for_update", lambda: None)
@@ -156,6 +156,21 @@ def test_source_check_and_apply_land_on_selected_release(releases, monkeypatch, 
     applied = []
     monkeypatch.setattr(update_cmd, "_complete_source_update", lambda request: applied.append(request))
     args = SimpleNamespace(branch=None, channel=None, force_venv=True)
+    if start != "old":
+        # A release update (stable or canary) never detaches a named branch holding commits the
+        # release lacks: it skips before any stash or move, and leaves the branch running.
+        with pytest.raises(SystemExit) as stopped:
+            update_cmd._cmd_update_impl(args, False)
+        assert stopped.value.code == 1
+        assert "CODE UPDATE SKIPPED" in capsys.readouterr().out
+        assert git(releases.root, "rev-parse", "HEAD") == branch_sha
+        assert git(releases.root, "symbolic-ref", "--short", "HEAD") == "my-work"
+        assert git(releases.root, "rev-parse", "my-work") == branch_sha
+        assert git(releases.root, "stash", "list") == ""
+        if start == "local":
+            assert (releases.root / "notes.txt").read_text(encoding="utf-8") == "uncommitted notes\n"
+        assert applied == []
+        switch.append(True)  # --switch-branch: move onto the release anyway, as before
     update_cmd._cmd_update_impl(args, False)
     expected = releases.commits[1 if channel == "stable" else 2]
     assert len(applied) == 1

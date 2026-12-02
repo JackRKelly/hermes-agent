@@ -64,8 +64,8 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
             "into its history. Use on long-lived feature branches where an "
             "update-driven merge commit would pollute the branch. No effect "
             "under the default strategy (switch), which already switches. "
-            "Still refuses to touch a dirty tree. On a release (stable channel) "
-            "update it also lets a branch with commits the release lacks move "
+            "Still refuses to touch a dirty tree. On a release update (stable or "
+            "canary) it also lets a branch with commits the release lacks move "
             "onto the release for this run; without it the code update is skipped.")
     update_parser.add_argument(
         "--force", action="store_true", default=False,
