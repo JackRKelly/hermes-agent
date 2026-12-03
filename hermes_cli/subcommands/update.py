@@ -57,16 +57,12 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
             "uncommitted changes).")
     update_parser.add_argument(
         "--switch-branch", action="store_true", default=False,
-        help="With updates.parked_branch_strategy: update_in_place configured, "
-            "override it for this run: switch to the update target and update "
-            "THERE instead of merging the target into the checked-out branch. "
-            "The branch is left exactly as it was — no merge commit is written "
-            "into its history. Use on long-lived feature branches where an "
-            "update-driven merge commit would pollute the branch. No effect "
-            "under the default strategy (switch), which already switches. "
-            "Still refuses to touch a dirty tree. On a release update (stable or "
-            "canary) it also lets a branch with commits the release lacks move "
-            "onto the release for this run; without it the code update is skipped.")
+        help="On a branch update, switch to the target for this run instead of "
+            "merging it into the parked branch (updates.parked_branch_strategy: "
+            "update_in_place). The default strategy (switch) already does this; "
+            "neither strategy updates a dirty parked branch. On a stable or canary "
+            "release update, allow the checkout to leave a branch with commits the "
+            "release lacks. Without this flag the code update is skipped.")
     update_parser.add_argument(
         "--force", action="store_true", default=False,
         help="Windows: proceed with the update even when another hermes.exe is detected. The concurrent process will likely cause WinError 32 warnings. Does NOT bypass the venv-process guard (see --force-venv).",

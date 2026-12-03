@@ -2380,13 +2380,13 @@ DEFAULT_CONFIG = {
         # stay in a git stash). discard = stash and drop after the pull (stash-and-drop, not reset
         # --hard + clean -fd, so ignored paths like node_modules/venv are never touched).
         "non_interactive_local_changes": "stash",
-        # If the checkout is parked on a feature branch and the tree is clean, switch to the update
-        # target (commits stay on the branch; a loud notice names it) so non-interactive updates
-        # keep working. A DIRTY tree blocks the switch and the code update is SKIPPED with a loud
-        # warning. False = never auto-switch. A release update (stable or canary) instead skips a
-        # branch holding commits the release lacks; `hermes update --switch-branch` moves it.
+        # False = never switch away from a parked branch, even with --switch-branch. On branch
+        # updates, switch to the target if the tree is clean (commits stay on the named branch);
+        # skip a dirty parked branch with a warning. Stable/canary release updates skip a branch
+        # with commits the release lacks unless --switch-branch is given. When the checkout moves
+        # onto the release, autostash normally carries uncommitted changes across.
         "auto_switch_parked_branch": True,
-        # Clean parked branch with unmerged commits: switch = move to the update target, commits
+        # Branch updates, clean parked branch with unmerged commits: switch = move to the target, commits
         # stay on the branch (never conflicts). update_in_place = for a maintained custom branch:
         # merge origin/<target> INTO it after leaving a pre-update-<stamp> tag; a conflict stops the
         # update cleanly. `hermes update --switch-branch` overrides to switch for one run. A release
