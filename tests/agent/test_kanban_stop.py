@@ -232,3 +232,54 @@ def test_nudge_text_offers_action_item_park(clear_kanban_env):
     clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
     nudge = build_kanban_stop_nudge(messages=[])
     assert nudge is not None and "action_item_add" in nudge
+
+
+# ── Round 2: trailing budget notices and non-``id`` pairing keys ──────
+
+
+def _notices():
+    from agent.conversation_loop import RUN_BUDGET_WRAPUP_NOTICE
+    from agent.turn_iteration_prep import ITERATION_BUDGET_WARNING_TEMPLATE
+
+    return [ITERATION_BUDGET_WARNING_TEMPLATE.format(used=9, maximum=10), RUN_BUDGET_WRAPUP_NOTICE]
+
+
+@pytest.mark.parametrize("idx", [0, 1])
+@pytest.mark.parametrize("as_blocks", [False, True])
+def test_trailing_budget_notice_keeps_successful_park(clear_kanban_env, idx, as_blocks):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    notice = _notices()[idx]
+    if as_blocks:
+        content = [{"type": "text", "text": _PARK_OK}, {"type": "text", "text": notice}]
+    else:
+        content = _PARK_OK + "\n\n" + notice
+    messages = [_call("action_item_add"), _result("action_item_add", content)]
+    assert build_kanban_stop_nudge(messages=messages) is None
+
+
+def test_trailing_budget_notice_keeps_refusal_nudging(clear_kanban_env):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    content = _PARK_REFUSED + "\n\n" + _notices()[0]
+    messages = [_call("action_item_add"), _result("action_item_add", content)]
+    assert build_kanban_stop_nudge(messages=messages) is not None
+
+
+def _call_ids(name, args, tc_id, call_id=None):
+    tc = {"id": tc_id, "type": "function", "function": {"name": name, "arguments": args}}
+    if call_id:
+        tc["call_id"] = call_id
+    return {"role": "assistant", "content": "", "tool_calls": [tc]}
+
+
+@pytest.mark.parametrize(
+    "tc_id, call_id, result_id",
+    [("fc_9", "call_9", "call_9"), ("call_9|fc_9", None, "call_9"), ("call_9|fc_9", None, "call_9|fc_9")],
+    ids=["call_id", "composite", "composite-result"],
+)
+def test_pairing_follows_executor_id_rules(clear_kanban_env, tc_id, call_id, result_id):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    res = _result("action_item_add", _PARK_OK, result_id)
+    own = [_call_ids("action_item_add", "{}", tc_id, call_id), res]
+    other = [_call_ids("action_item_add", '{"card": "t_other"}', tc_id, call_id), res]
+    assert build_kanban_stop_nudge(messages=own) is None
+    assert build_kanban_stop_nudge(messages=other) is not None

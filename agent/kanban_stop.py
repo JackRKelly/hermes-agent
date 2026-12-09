@@ -15,6 +15,8 @@ import re
 from typing import Any, Iterable, Optional
 
 from agent.delegation_context import owned_kanban_task
+from agent.message_sanitization import coalesce_tool_call_id
+from agent.tool_dispatch_helpers import _normalize_tool_call_id
 
 
 # Every tool that ends this worker's responsibility for the card, not just the two that
@@ -91,8 +93,10 @@ def _action_item_succeeded(content: Any) -> bool:
     """True when an Action Item tool result is a JSON object without ``error`` and with ``ok``
     not false. A refusal is ``{"error": "... Nothing was written."}``; anything unparseable
     does not count, so the worker is still nudged."""
+    # Budget notices (``turn_iteration_prep``, ``conversation_loop``) are appended to the last
+    # tool result as trailing text or an extra text block, so decode only the leading object.
     try:
-        body = json.loads(_result_text(content))
+        body, _ = json.JSONDecoder().raw_decode(_result_text(content).lstrip())
     except ValueError:
         return False
     return isinstance(body, dict) and "error" not in body and body.get("ok") is not False
@@ -109,14 +113,22 @@ def session_called_kanban_terminal(messages: Iterable[dict] | None) -> bool:
     successful Action Item park of the worker's own card."""
     msgs = [m for m in (messages or ()) if isinstance(m, dict)]
     # Results by tool_call_id, so a park is judged on what the tool returned, not on the call.
-    results = {str(m["tool_call_id"]): m for m in msgs if m.get("role") == "tool" and m.get("tool_call_id")}
+    # Keyed like the executor pairs them: a ``call|fc`` bridge id reduces to its call half.
+    results = {
+        str(_normalize_tool_call_id(m["tool_call_id"])): m
+        for m in msgs
+        if m.get("role") == "tool" and m.get("tool_call_id")
+    }
     called_ids: set[str] = set()
     for msg in msgs:
         if msg.get("role") != "assistant":
             continue
         for tc in msg.get("tool_calls") or []:
-            call_id = str(_field(tc, "id") or "")
-            called_ids.add(call_id)
+            # The executor's pairing key (``call_id`` first, bridge id cut at ``|``), not ``id``.
+            call_id = coalesce_tool_call_id(tc)
+            # Every id shape of a visible call counts as in view for the fallback pass below,
+            # so a visible call is only ever judged with its arguments.
+            called_ids.update({call_id, str(_field(tc, "id") or ""), str(_field(tc, "call_id") or "")})
             name = _normalize_tool_name(_tool_call_name(tc))
             if name in _TERMINAL_KANBAN_TOOLS:
                 return True
@@ -138,6 +150,7 @@ def session_called_kanban_terminal(messages: Iterable[dict] | None) -> bool:
         # check; a call that is in view was already judged above, with its arguments.
         if (
             name in _ACTION_ITEM_PARK_TOOLS
+            and str(_normalize_tool_call_id(msg.get("tool_call_id") or "")) not in called_ids
             and str(msg.get("tool_call_id") or "") not in called_ids
             and _action_item_succeeded(msg.get("content"))
         ):
