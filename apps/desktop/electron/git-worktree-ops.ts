@@ -119,16 +119,13 @@ async function repoInertGitEnv(gitBin, cwd): Promise<NodeJS.ProcessEnv | null> {
   }
 
   const names: string[] = []
-  const targets = new Set<string>()
-  let toplevel: string | null = null
+  const state: DiscoveryState = { toplevel: null, targets: new Set() }
   const fields = out.split('\0')
 
   for (let i = 0; i + 1 < fields.length; i += 2) {
-    const origin = fields[i]
     const entry = fields[i + 1]
     const nl = entry.indexOf('\n')
     const key = nl < 0 ? entry : entry.slice(0, nl)
-    const value = nl < 0 ? '' : entry.slice(nl + 1)
 
     if (!INCLUDE_IF_KEY.test(key)) {
       names.push(key)
@@ -136,66 +133,84 @@ async function repoInertGitEnv(gitBin, cwd): Promise<NodeJS.ProcessEnv | null> {
       continue
     }
 
-    if (!origin.startsWith('file:')) {
-      return null
-    }
+    const inner = await includeTargetKeys(gitBin, cwd, base, fields[i], nl < 0 ? '' : entry.slice(nl + 1), state)
 
-    let originPath = origin.slice('file:'.length)
-
-    if (!path.isAbsolute(originPath)) {
-      // Repo-local origins are printed relative to the worktree top level; a caller-set GIT_DIR or
-      // GIT_WORK_TREE would change what they are relative to, so refuse.
-      if (process.env.GIT_DIR || process.env.GIT_WORK_TREE) {
-        return null
-      }
-
-      if (toplevel === null) {
-        const top = await discoveryGit(gitBin, ['rev-parse', '--show-toplevel'], cwd, base)
-
-        if (!top) {
-          return null
-        }
-
-        toplevel = top.replace(/\r?\n$/, '')
-      }
-
-      originPath = path.join(toplevel, originPath)
-    }
-
-    const expanded = value === '~' || value.startsWith('~/') ? path.join(os.homedir(), value.slice(1)) : value
-    const target = realKey(path.resolve(path.dirname(originPath), expanded))
-
-    if (targets.has(target) || !fs.existsSync(target)) {
-      continue // already read, or missing (git skips a missing include file)
-    }
-
-    if (!fs.statSync(target).isFile() || targets.size >= MAX_INCLUDE_TARGETS) {
-      return null
-    }
-
-    targets.add(target)
-
-    const found = await discoveryGit(
-      gitBin,
-      ['config', '--file', target, '--name-only', '-z', '--get-regexp', DISCOVERY_KEYS_REGEXP],
-      cwd,
-      base
-    )
-
-    if (found === null) {
-      return null
-    }
-
-    const inner = found.split('\0')
-
-    // An include inside an include target would need the same walk again; refuse instead.
-    if (inner.some(name => INCLUDE_KEY.test(name))) {
+    if (inner === null) {
       return null
     }
 
     names.push(...inner)
   }
 
+  const overrides = filterOverrides(names)
+
+  return overrides && inertGitEnv(overrides)
+}
+
+interface DiscoveryState {
+  toplevel: string | null
+  targets: Set<string>
+}
+
+// Filter driver keys inside the file an `include.path`/`includeIf.*.path` entry points at (an
+// empty list when git would skip a missing or already-read file); null when it cannot be read
+// the way git would, so the caller refuses.
+async function includeTargetKeys(gitBin, cwd, base, origin, value, state: DiscoveryState): Promise<string[] | null> {
+  if (!origin.startsWith('file:')) {
+    return null
+  }
+
+  let originPath = origin.slice('file:'.length)
+
+  if (!path.isAbsolute(originPath)) {
+    // Repo-local origins are printed relative to the worktree top level; a caller-set GIT_DIR or
+    // GIT_WORK_TREE would change what they are relative to, so refuse.
+    if (process.env.GIT_DIR || process.env.GIT_WORK_TREE) {
+      return null
+    }
+
+    if (state.toplevel === null) {
+      const top = await discoveryGit(gitBin, ['rev-parse', '--show-toplevel'], cwd, base)
+
+      if (!top) {
+        return null
+      }
+
+      state.toplevel = top.replace(/\r?\n$/, '')
+    }
+
+    originPath = path.join(state.toplevel, originPath)
+  }
+
+  const expanded = value === '~' || value.startsWith('~/') ? path.join(os.homedir(), value.slice(1)) : value
+  const target = realKey(path.resolve(path.dirname(originPath), expanded))
+
+  if (state.targets.has(target) || !fs.existsSync(target)) {
+    return []
+  }
+
+  if (!fs.statSync(target).isFile() || state.targets.size >= MAX_INCLUDE_TARGETS) {
+    return null
+  }
+
+  state.targets.add(target)
+
+  const found = await discoveryGit(
+    gitBin,
+    ['config', '--file', target, '--name-only', '-z', '--get-regexp', DISCOVERY_KEYS_REGEXP],
+    cwd,
+    base
+  )
+
+  const keys = found === null ? null : found.split('\0')
+
+  // An include inside an include target would need the same walk again; refuse instead.
+  return keys && !keys.some(name => INCLUDE_KEY.test(name)) ? keys : null
+}
+
+// Empty-command overrides plus `required=false` for every distinct filter driver key in `names`;
+// null when there are more than MAX_FILTER_KEYS of them.
+function filterOverrides(names: string[]): Array<readonly [string, string]> | null {
   const keys: string[] = []
   const required: string[] = []
   const seen = new Set<string>()
@@ -222,7 +237,7 @@ async function repoInertGitEnv(gitBin, cwd): Promise<NodeJS.ProcessEnv | null> {
     }
   }
 
-  return inertGitEnv([...keys.map(key => [key, ''] as const), ...required.map(key => [key, 'false'] as const)])
+  return [...keys.map(key => [key, ''] as const), ...required.map(key => [key, 'false'] as const)]
 }
 
 // Fetch `<remote>/<branch>` by explicit refspec; true when the remote has the
