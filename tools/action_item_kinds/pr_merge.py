@@ -11,6 +11,7 @@ job: ``live_check`` lists it under ``unverified``.
 from __future__ import annotations
 
 import re
+import time
 from typing import Optional
 
 from tools.action_item_kinds import legacy
@@ -63,11 +64,30 @@ def is_promotion(pr: dict) -> bool:
     return not pr["cross_repo"] and pr["head_ref"] in LONG_LIVED and pr["base_ref"] in LONG_LIVED
 
 
+def admin_need(review_decision: str, merge_state: str, mergeable: str) -> bool:
+    """``--admin`` is needed only when the sole blocker is the required-human-review rule.
+
+    A pure function of GitHub's merge state; CI checks are deliberately not an input. Required
+    checks are enforced elsewhere (readiness, and the executor refuses ``--admin`` unless required
+    CI is green at the approved head), and a non-required red or re-run check must never flip the
+    bit after a park. The assistant action-items monitor imports this (as
+    ``tools.action_item_kinds.pr_merge.admin_need``) so the add side and the drift check agree.
+    """
+    return review_decision == "REVIEW_REQUIRED" and merge_state == "BLOCKED" and mergeable == "MERGEABLE"
+
+
 def needs_admin(pr: dict) -> bool:
-    """True only when the sole merge blocker is the required-human-review rule."""
-    checks = pr["checks"]
-    return (pr["review_decision"] == "REVIEW_REQUIRED" and pr["merge_state"] == "BLOCKED"
-            and pr["mergeable"] == "MERGEABLE" and checks["red"] == 0 and checks["pending"] == 0)
+    """:func:`admin_need` of a PR read through ``LiveSources.github_pr``."""
+    return admin_need(pr["review_decision"], pr["merge_state"], pr["mergeable"])
+
+
+# GitHub computes mergeability lazily; "UNKNOWN" (or empty) means "not yet", not "no".
+_UNKNOWN = frozenset({"", "UNKNOWN"})
+_RECOMPUTE_WAIT_SECONDS = 3
+
+
+def _mergeability_known(pr: dict) -> bool:
+    return pr["mergeable"] not in _UNKNOWN and pr["merge_state"] not in _UNKNOWN
 
 
 def _read_pr(agent: dict, sources: LiveSources) -> dict:
@@ -84,6 +104,13 @@ def _enrich(agent: dict, sources: LiveSources) -> dict:
     if not isinstance(agent["number"], int) or isinstance(agent["number"], bool):
         raise SchemaError("payload.number: must be integer")
     pr = _read_pr(agent, sources)
+    if pr["state"] == "OPEN" and not _mergeability_known(pr):
+        time.sleep(_RECOMPUTE_WAIT_SECONDS)
+        pr = _read_pr(agent, sources)
+        if pr["state"] == "OPEN" and not _mergeability_known(pr):
+            # Binding a guessed ``admin`` is what drifts later, so refuse instead.
+            raise SchemaError(f"payload: GitHub is still computing mergeability for "
+                              f"{agent['repo']}#{agent['number']}; call again in a minute")
     if pr["state"] != "OPEN":
         raise SchemaError(f"payload: {agent['repo']}#{agent['number']} is {pr['state']}, not OPEN")
     if pr["head_sha"] != agent["head_sha"]:
