@@ -71,13 +71,16 @@ def load_policy() -> Optional[OverridePolicy]:
     from hermes_cli.config_backend import ConfigBackendUnavailable, config_exists
     from hermes_cli.config_effective import load_user_config_effective
     from hermes_constants import get_default_hermes_root
+    from ruamel.yaml import YAMLError
 
     path = get_default_hermes_root() / "config.yaml"
     try:
         # Same read as the dispatcher's caps (kanban_caps._read_dispatch_doc): the backend, managed
         # overlay and ${VAR} expansion the gateway applies; no PyYAML (not a declared dependency).
         raw = load_user_config_effective(path, fail_closed=True) if config_exists(path) else None
-    except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- unreadable config fails closed, never raises into create/handoff/dispatch
+    # Exactly what the read raises: I/O (OSError), bad bytes (UnicodeDecodeError is a ValueError), a
+    # ruamel parse error, an invalid-config RuntimeError, or the SystemExit-based unavailable backend.
+    except (OSError, ValueError, RuntimeError, YAMLError, ConfigBackendUnavailable) as exc:
         return _malformed(f"cannot read {path}: {' '.join(str(exc).split()) or type(exc).__name__}")
     kanban = raw.get("kanban") if isinstance(raw, dict) else None
     if not isinstance(kanban, dict) or "override_policy" not in kanban:
