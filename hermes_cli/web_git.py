@@ -754,7 +754,14 @@ def worktree_add(cwd: str, options: dict) -> dict:
 
 
 def worktree_remove(cwd: str, worktree_path: str, force: bool) -> dict:
-    _git_ok(_main_root(cwd), ["worktree", "remove", *(["--force"] if force else []), worktree_path])
+    # The dashboard's git call runs under a 30 s timeout that would kill a plain `git worktree
+    # remove` mid-delete on a big tree (a v2 checkout with node_modules) and leave it half-deleted
+    # but registered. The shared helper renames first, so the tree is whole or gone.
+    from hermes_cli.worktree_ops import remove_worktree_atomically
+
+    failure = remove_worktree_atomically(_main_root(cwd), worktree_path, force=force)
+    if failure:
+        raise RuntimeError(failure)
     return {"removed": worktree_path}
 
 

@@ -427,10 +427,11 @@ def test_detached_delete_falls_back_to_a_thread_when_it_cannot_spawn(
 def test_no_caller_runs_a_timed_git_worktree_remove() -> None:
     """Every removal of a possibly big tree goes through ``remove_worktree_atomically``: a
     ``git worktree remove`` under a subprocess timeout is what half-deleted v2 trees.
-    ``web_git`` (a user's explicit UI action, no timeout) and the subagent's own tiny scratch
-    tree are the only direct callers left."""
+    The dashboard's ``web_git.worktree_remove`` runs under a 30 s git timeout, so it goes
+    through the helper too. Only the subagent's own tiny scratch tree (no node_modules) is
+    left as a direct caller."""
     root = Path(__file__).resolve().parents[2]
-    allowed = {"hermes_cli/web_git.py", "tools/subagent_worktree.py"}
+    allowed = {"tools/subagent_worktree.py"}
     offenders = []
     for path in [root / "cli.py", *(root / "hermes_cli").glob("*.py"), *(root / "tools").glob("*.py")]:
         rel = path.relative_to(root).as_posix()
@@ -438,6 +439,40 @@ def test_no_caller_runs_a_timed_git_worktree_remove() -> None:
         if rel not in allowed and re.search(r'"worktree",\s*"remove"', text):
             offenders.append(rel)
     assert offenders == []
+
+
+def test_web_git_worktree_remove_is_atomic_and_keeps_dirty_trees(repo: Path) -> None:
+    """The dashboard removal (30 s git timeout) renames first; a dirty tree is refused
+    with the failure string unless forced, as ``git worktree remove`` did."""
+    from hermes_cli import web_git
+
+    wt = _make_worktree(repo, "t_webgit01")
+    (wt / "wip.txt").write_text("uncommitted\n", encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        web_git.worktree_remove(str(repo), str(wt), False)
+    assert (wt / "wip.txt").exists()
+
+    assert web_git.worktree_remove(str(repo), str(wt), True) == {"removed": str(wt)}
+    assert not wt.exists()
+    assert str(wt) not in _git("-C", str(repo), "worktree", "list", "--porcelain")
+
+
+def test_web_git_worktree_remove_never_runs_timed_git_remove(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails on the old code: a timed ``git worktree remove`` through ``_git`` is the half-delete."""
+    from hermes_cli import web_git
+
+    wt = _make_worktree(repo, "t_webgit02")
+    real_git = web_git._git
+
+    def guard(cwd, args, *a, **k):
+        assert args[:2] != ["worktree", "remove"], "timed git worktree remove"
+        return real_git(cwd, args, *a, **k)
+
+    monkeypatch.setattr(web_git, "_git", guard)
+    web_git.worktree_remove(str(repo), str(wt), False)
+    assert not wt.exists()
 
 
 def test_dirty_worktree_preserved(repo: Path) -> None:
