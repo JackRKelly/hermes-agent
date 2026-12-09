@@ -70,28 +70,28 @@ pulling to refresh the hook). `# noqa` does not waive a ratchet finding:
 
 ## Project Structure
 
-Counts shift constantly; the filesystem is canonical. Load-bearing entry points:
+The filesystem is canonical. Entry points:
 
 ```
 hermes-agent/
 ├── run_agent.py          # AIAgent facade; the turn loop lives in agent/turn_*.py
-├── model_tools.py        # Tool orchestration, discover_builtin_tools(), handle_function_call()
+├── model_tools.py        # Tool orchestration, discover_builtin_tools()
 ├── toolsets.py           # TOOLSETS dict, _HERMES_CORE_TOOLS
 ├── cli.py                # HermesCLI (REPL, slash dispatch) + hermes_cli/cli_*_mixin.py
 ├── hermes_state.py       # SessionDB facade; hermes_state_*.py siblings
 ├── hermes_constants.py   # get_hermes_home(), display_hermes_home() — profile-aware paths
-├── agent/                # turn loop phases, providers, memory, compression, prompt builder
-├── hermes_cli/           # CLI subcommands, setup, config, plugins loader, updater, web_routers/
+├── agent/                # turn phases, providers, memory, compression, prompts
+├── hermes_cli/           # CLI subcommands, setup, config, updater, web_routers/
 ├── tools/                # Tool implementations (tools/registry.py) + environments/ backends
 ├── gateway/              # run.py facade + run_*.py phases + session*.py + platforms/
 ├── plugins/              # memory/, context_engine/, model-providers/, kanban/, image_gen/, ...
-├── skills/               # Built-in skills (by category)   optional-skills/: shipped, not active
-├── ui-tui/, tui_gateway/ # Ink terminal UI + its Python JSON-RPC backend (also serves Desktop)
+├── skills/               # Built-in skills   optional-skills/: shipped, not active
+├── ui-tui/, tui_gateway/ # Ink TUI + its Python JSON-RPC backend (serves Desktop)
 ├── apps/desktop/         # Electron desktop app (+ apps/shared)   web/: dashboard SPA
-├── cron/                 # jobs.py + scheduler.py (+ scheduler_*.py)
+├── cron/                 # jobs.py + scheduler.py
 ├── pm/, hermes_platform/ # dependency/environment manager; machine facts + executable lookup
 ├── scripts/              # check, run_tests.sh, code_health/, ci/
-├── website/              # Docusaurus docs (developer-guide/ holds the long-form area docs)
+├── website/              # Docusaurus docs (developer-guide/: long form)
 └── tests/                # Pytest suite, mirrors the source tree
 ```
 
@@ -138,6 +138,7 @@ Every former god file is a **facade** (public entry points + the names other pac
   roots, narrow hooks and colocated action modules, `interface` for props and shared shapes,
   table-driven dispatch over condition ladders; `src/app` routes, `src/store` atoms, `src/lib` pure
   helpers.
+- **Non-crew agents** (ChatGPT/Codex, Gemini) never install into `~/.hermes` or the live checkout and never merge: push a branch, open the PR, stop. Card model overrides: `cron/AGENTS.md`.
 - **Commits and PRs:** rebase onto `main` before merging (a squash from a stale branch silently
   reverts newer fixes); 1–2 invariant tests per fix, proven red on the base.
 - **Tests:** always `scripts/run_tests.sh`, never bare `pytest`; behaviour contracts, never
