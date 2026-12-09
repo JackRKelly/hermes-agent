@@ -5,6 +5,7 @@ The installed assistant script is never run: ``subprocess.run`` is replaced, so 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 
@@ -67,6 +68,18 @@ def test_argv_is_exact_and_sender_comes_from_the_session(script, runs):
                            "--title=Your tap is waiting", "--body=Merge window closes in 40 min.",
                            "--dedupe-key=t_1a2b3c4d-merge", "--json"]
     assert run.get("shell") is not True and run["timeout"] == notify.RUN_TIMEOUT
+
+
+def test_the_script_runs_with_a_sanitized_env(script, runs, monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-provider-secret")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-bot-token")
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "kanban"))
+    call()
+    (run,) = runs.calls
+    env = run["env"]
+    assert "OPENAI_API_KEY" not in env and "TELEGRAM_BOT_TOKEN" not in env
+    assert env["HERMES_KANBAN_HOME"] == str(tmp_path / "kanban")
+    assert env.get("HOME") == os.environ.get("HOME")
 
 
 def test_urgent_adds_the_flag_and_an_action_item_id_is_accepted(script, runs):

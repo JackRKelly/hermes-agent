@@ -30,8 +30,8 @@ NOTIFY_JACK_SCHEMA = {
     "name": "notify_jack",
     "description": (
         "Push Jack's phone (the installed Action Items app) about an Action Item or card that is already "
-        "waiting for him, e.g. \"your tap is waiting and the window closes in 40 min\". It never asks a "
-        "question: a decision goes in action_item_add, and a title or body with a question mark is refused. "
+        "waiting for him (never for routine status), e.g. \"your tap is waiting and the window closes in 40 min\". "
+        "It never asks a question: a decision goes in action_item_add, and a title or body with a question mark is refused. "
         "Rate limited per sender, deduplicated by dedupe_key, held during his quiet hours; urgent is only for "
         "a release or a deadline within 2 hours. A refusal comes back as an error with the reason."),
     "parameters": {
@@ -105,9 +105,13 @@ def notify_jack(args: dict) -> str:
                           "not been done on this machine yet, so nothing was sent.")
     # The sender is the session's profile, never an argument: the script rate limits per sender.
     sender = kt._persisted_identity()
+    from tools.environments.local import hermes_subprocess_env
+
     try:
+        # The script needs HOME and the kanban home to find the boards, never a provider key or bot token:
+        # run it with the sanitized child env, not the gateway's whole environment.
         done = subprocess.run(build_argv(script, sender, clean), capture_output=True, text=True,
-                              timeout=RUN_TIMEOUT, check=False)
+                              timeout=RUN_TIMEOUT, check=False, env=hermes_subprocess_env())
     except subprocess.TimeoutExpired:
         return tool_error(f"notify_jack: the sender did not finish within {RUN_TIMEOUT}s; it may or may not "
                           "have been delivered.")
