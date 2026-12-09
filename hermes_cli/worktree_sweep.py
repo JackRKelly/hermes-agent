@@ -362,7 +362,7 @@ def archive_then_remove(repo_root: str, path: str, *, reason: str, max_untracked
     otherwise the archive ref anchors its commits and the local branch is deleted.
     """
     from hermes_cli.worktree_archive import snapshot_worktree
-    from hermes_cli.worktree_ops import _git, _git_quiet, release_lsp_clients
+    from hermes_cli.worktree_ops import _git, _git_quiet, release_lsp_clients, remove_worktree_atomically
     from hermes_cli.worktree_retention import removal_blocker
     from hermes_cli._subprocess_compat import noninteractive_git_env
     started = time.time()
@@ -376,10 +376,13 @@ def archive_then_remove(repo_root: str, path: str, *, reason: str, max_untracked
     release_lsp_clients(path)
     if unlock:
         _git_quiet(["worktree", "unlock", path], repo_root, log=f"unlock {path}")
-    removed = _git(["worktree", "remove", "--force", path], repo_root, timeout=60)
-    if removed.returncode != 0:
-        logger.warning("Archived %s to %s but could not remove it: %s", path, arc.ref, removed.stderr.strip())
-        return arc.ref, None, False, removed.stderr.strip() or "git worktree remove failed"
+    # Atomic rename, never a timed ``git worktree remove --force``: that killed mid-delete on a
+    # v2 tree left it registered with turbo.json/.husky/... gone (the archive is already safe,
+    # so force only waives the dirty recheck).
+    failure = remove_worktree_atomically(repo_root, path, force=True)
+    if failure is not None:
+        logger.warning("Archived %s to %s but could not remove it: %s", path, arc.ref, failure)
+        return arc.ref, None, False, failure
     branch = arc.meta.get("branch")
     if not branch or keep_branch or branch in _PROTECTED_BRANCHES:
         return arc.ref, branch, True, None

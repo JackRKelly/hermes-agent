@@ -18,7 +18,7 @@ from typing import Optional
 from typing import TYPE_CHECKING
 import contextlib
 
-from hermes_cli.worktree_ops import release_lsp_clients
+from hermes_cli.worktree_ops import release_lsp_clients, remove_worktree_atomically
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -473,19 +473,17 @@ def _cleanup_worktree_workspace(
                     task_id, cwd or "<deleted cwd>", repo_root, exc,
                 )
                 return
-        # No --force: git's own dirty guard re-verifies at removal time, so if
-        # the tree became dirty since our check (TOCTOU) removal fails safe.
+        # Never ``git worktree remove`` here: it deletes file by file, and the 60 s
+        # timeout of ``_git`` killed it mid-delete on trees with a big node_modules,
+        # leaving a REGISTERED worktree missing tracked files (turbo.json, .husky/,
+        # .railway/, ...) that the next card reused as is. See
+        # ``remove_worktree_atomically``: the tree is whole at its path or gone, and its
+        # delete runs detached, so this completion path never waits on it.
         release_lsp_clients(str(worktree_path))
-        result = _git(repo_root, "worktree", "remove", str(wp), timeout=60)
-        if result.returncode != 0:
-            # Windows can retain a directory handle briefly after cwd changes.
-            # Retry once without --force; Git still enforces its dirty guard.
-            time.sleep(0.1)
-            result = _git(repo_root, "worktree", "remove", str(wp), timeout=60)
-        if result.returncode != 0:
+        failure = remove_worktree_atomically(str(repo_root), wp, check_in_use=True)
+        if failure is not None:
             _kb._log.warning(
-                "git worktree remove failed for task %s at %s: %s",
-                task_id, wp, (result.stderr or result.stdout or "").strip(),
+                "worktree removal failed for task %s at %s: %s", task_id, wp, failure,
             )
             return
         _kb._log.debug("Removed worktree workspace: %s", wp)

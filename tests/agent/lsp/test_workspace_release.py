@@ -92,6 +92,10 @@ def _linked_worktree(project: Path, tmp_path: Path) -> Path:
 # Production removal paths; each returns (root that goes away, sibling root that stays, remove()).
 def _kanban_worktree(project, tmp_path, monkeypatch):
     from hermes_cli import kanban_db_workspace as kbw
+    from hermes_cli import worktree_sweep
+    # The in-use scan reads every host process's cwd; a live Hermes in the real home trips the
+    # suite's home-I/O guard and `_cleanup_worktree_workspace` then silently keeps the tree.
+    monkeypatch.setattr(worktree_sweep, "live_process_pids", lambda *_a, **_k: {})
     wt = _linked_worktree(project, tmp_path)
     return wt, project, lambda: kbw._cleanup_worktree_workspace("t1", str(wt), "wt/t1")
 

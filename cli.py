@@ -538,6 +538,7 @@ from hermes_cli.worktree_ops import (
     _prune_stale_worktrees,
     _repo_is_shallow,
     _setup_worktree,
+    remove_worktree_atomically,
     _worktree_has_unpushed_commits,
     _worktree_is_dirty,
     release_lsp_clients,
@@ -588,7 +589,7 @@ def _cleanup_worktree(info: dict[str, str] | None = None) -> None:
     # isn't blocked by the lock placed at creation. Fail-soft.
     release_lsp_clients(wt_path)
     _git_quiet(["worktree", "unlock", wt_path], repo_root, log="git worktree unlock failed (non-fatal)")
-    _git_quiet(["worktree", "remove", wt_path, "--force"], repo_root, timeout=15, log="Failed to remove worktree")
+    remove_worktree_atomically(repo_root, wt_path, force=True)
     _git_quiet(["branch", "-D", branch], repo_root, log=f"Failed to delete branch {branch}")
     _cprint(f"\033[32m{_t('cli.worktree.cleaned_up', path=wt_path)}\033[0m")
 

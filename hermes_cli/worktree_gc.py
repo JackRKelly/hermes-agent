@@ -321,9 +321,10 @@ def reclaim_worktrees(
         with contextlib.suppress(Exception):
             _git(["worktree", "unlock", record.path], cwd=repo_root, timeout=10)
         try:
-            remove_result = _git(["worktree", "remove", record.path, "--force"], cwd=repo_root, timeout=30)
-            if remove_result.returncode != 0:
-                actions.append(f"failed to remove {record.name}: {remove_result.stderr.strip()}")
+            from hermes_cli.worktree_ops import remove_worktree_atomically  # lazy: avoids an import cycle
+            failure = remove_worktree_atomically(repo_root, record.path, force=True)
+            if failure is not None:
+                actions.append(f"failed to remove {record.name}: {failure}")
                 continue
             if record.verdict == "reap-keep-branch":
                 actions.append(f"removed {record.name} (branch {record.branch} kept — pushed open-PR lane)")
