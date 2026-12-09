@@ -3,6 +3,7 @@
 // and remove them. Git is the source of truth; the renderer just drives these.
 
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 import { resolveRequestedPathForIpc } from './hardening'
@@ -10,6 +11,47 @@ import { execGit } from './no-console-git'
 
 function runGit(gitBin, args, cwd): Promise<string> {
   return execGit(gitBin, args, { cwd, timeoutMs: 30_000 }).then(result => {
+    if (result.code !== 0) {
+      const error = new Error(result.stderr || `git exited ${result.code}`) as Error & { stderr?: string }
+
+      error.stderr = result.stderr
+      throw error
+    }
+
+    return result.stdout
+  })
+}
+
+// Config that stops a repository from running its own programs during the git calls of an
+// unattended worktree removal: `status` refreshes the index, which runs `core.fsmonitor`, and
+// index/ref updates run hooks (`core.hooksPath` or .git/hooks) and auto-gc. Command-scope
+// config (GIT_CONFIG_COUNT) outranks the repository's own, and replaces any inherited block.
+// Mirrors `noninteractive_git_env` in hermes_cli/_subprocess_compat.py (the Python remover).
+const INERT_GIT_CONFIG: ReadonlyArray<readonly [string, string]> = [
+  ['core.fsmonitor', 'false'],
+  ['core.hooksPath', os.devNull],
+  ['gc.auto', '0'],
+  ['maintenance.auto', 'false']
+]
+
+function inertGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_COUNT: String(INERT_GIT_CONFIG.length)
+  }
+
+  INERT_GIT_CONFIG.forEach(([key, value], i) => {
+    env[`GIT_CONFIG_KEY_${i}`] = key
+    env[`GIT_CONFIG_VALUE_${i}`] = value
+  })
+
+  return env
+}
+
+// `runGit` for the removal path: same result handling, repository-run programs disabled.
+function runInertGit(gitBin, args, cwd): Promise<string> {
+  return execGit(gitBin, args, { cwd, env: inertGitEnv(), timeoutMs: 30_000 }).then(result => {
     if (result.code !== 0) {
       const error = new Error(result.stderr || `git exited ${result.code}`) as Error & { stderr?: string }
 
@@ -388,7 +430,7 @@ async function removeWorktree(repoPath, worktreePath, options, gitBin) {
   // worktree registered with tracked files such as turbo.json and .husky/ gone. So rename the
   // tree away first (atomic, same filesystem), prune its registration, and delete the
   // leftover in the background: the tree is whole at its path or gone from it.
-  const trees = parseWorktrees(await runGit(gitBin, ['worktree', 'list', '--porcelain'], root))
+  const trees = parseWorktrees(await runInertGit(gitBin, ['worktree', 'list', '--porcelain'], root))
   const key = realKey(resolvedTree)
   const index = trees.findIndex(tree => realKey(tree.path) === key)
 
@@ -409,7 +451,7 @@ async function removeWorktree(repoPath, worktreePath, options, gitBin) {
   }
 
   if (!force) {
-    const status = await runGit(gitBin, ['status', '--porcelain', '--untracked-files=all'], resolvedTree)
+    const status = await runInertGit(gitBin, ['status', '--porcelain', '--untracked-files=all'], resolvedTree)
 
     if (status.trim()) {
       throw gitError(`'${resolvedTree}' contains modified or untracked files, use --force to delete it`)
@@ -433,22 +475,26 @@ async function removeWorktree(repoPath, worktreePath, options, gitBin) {
   // - the re-list failed after a successful prune: the registration may already be dropped, so
   //   the restored tree can be UNREGISTERED (nothing lost; `git worktree repair` re-registers it).
   let pruned = false
+  // Set once the re-list returned: from then on the registration state is known.
+  let relisted = false
 
   try {
-    await runGit(gitBin, ['worktree', 'prune'], root)
+    await runInertGit(gitBin, ['worktree', 'prune'], root)
     pruned = true
 
-    const stillRegistered = parseWorktrees(await runGit(gitBin, ['worktree', 'list', '--porcelain'], root)).some(
-      tree => realKey(tree.path) === key
-    )
+    const relistedTrees = parseWorktrees(await runInertGit(gitBin, ['worktree', 'list', '--porcelain'], root))
+
+    relisted = true
+
+    const stillRegistered = relistedTrees.some(tree => realKey(tree.path) === key)
 
     if (stillRegistered) {
       throw gitError(`worktree is still registered after prune: ${resolvedTree}`)
     }
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err)
-    // Only the re-list throwing leaves the registration unknown; our own "still registered" error does not.
-    const unknown = pruned && !/still registered after prune/.test(reason)
+    // Pruned but the re-list did not return: the registration is unknown.
+    const unknown = pruned && !relisted
 
     try {
       fs.renameSync(trash, resolvedTree)

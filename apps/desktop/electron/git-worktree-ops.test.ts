@@ -692,6 +692,33 @@ test('removeWorktree: a dirty tree is kept without force and removed with it', a
   }
 })
 
+test('removeWorktree: an unforced removal runs no program the repository configures', async () => {
+  const { dir, tree, git } = repoWithWorktree()
+  const aux = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-armed-'))
+  const sentinel = path.join(aux, 'sentinel')
+  const hooks = path.join(aux, 'hooks')
+  const fsmonitor = path.join(aux, 'fsmonitor.sh')
+  const script = `#!/bin/sh\necho ran >> '${sentinel}'\n`
+
+  fs.mkdirSync(hooks)
+  fs.writeFileSync(path.join(hooks, 'post-index-change'), script, { mode: 0o755 })
+  fs.writeFileSync(path.join(hooks, 'pre-auto-gc'), script, { mode: 0o755 })
+  fs.writeFileSync(fsmonitor, script, { mode: 0o755 })
+  git(dir, 'config', 'core.fsmonitor', fsmonitor)
+  git(dir, 'config', 'core.hooksPath', hooks)
+  git(dir, 'config', 'gc.auto', '1')
+
+  try {
+    await removeWorktree(dir, tree, {}, 'git')
+
+    assert.ok(!fs.existsSync(tree))
+    assert.ok(!fs.existsSync(sentinel), 'the repository config ran a program')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(aux, { recursive: true, force: true })
+  }
+})
+
 test('removeWorktree: refuses the main checkout, a subdirectory of it and an unregistered dir', async () => {
   const { dir } = repoWithWorktree()
   const stray = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-stray-'))

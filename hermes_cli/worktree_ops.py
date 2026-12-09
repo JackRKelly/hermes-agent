@@ -119,7 +119,9 @@ def _worktree_registry(repo_root: str) -> Optional[tuple]:
     of the main working tree (git lists it first). None when git cannot say (callers then
     keep the tree)."""
     try:
-        listed = _git(["worktree", "list", "--porcelain"], repo_root, timeout=30)
+        # Hardened like the module's other internal git calls (no repo hooks/fsmonitor, no prompts).
+        listed = _git(["worktree", "list", "--porcelain"], repo_root, timeout=30,
+                      stdin=subprocess.DEVNULL, env=noninteractive_git_env())
     except (OSError, subprocess.SubprocessError):
         return None
     if listed.returncode != 0:
@@ -237,7 +239,15 @@ def remove_worktree_atomically(repo_root: str, wt_path, *, force: bool = False,
         if pids:
             return f"in use by pid {', '.join(map(str, pids[:5]))}"
     if not force:
-        status = _git(["status", "--porcelain", "--untracked-files=all"], wp, timeout=60)
+        # status reads the index, so a repo's core.fsmonitor / hooks / clean filters would run
+        # here: use the per-repo hardened env and keep the tree when it cannot be trusted
+        # (the same fail-safe as _worktree_is_dirty).
+        from hermes_cli._subprocess_compat import noninteractive_repo_git_env
+        status_env = noninteractive_repo_git_env(wp)
+        if status_env is None:
+            return "could not harden git for the dirty recheck; keeping the tree"
+        status = _git(["status", "--porcelain", "--untracked-files=all"], wp, timeout=60,
+                      stdin=subprocess.DEVNULL, env=status_env)
         if status.returncode != 0:
             return (status.stderr or status.stdout or "git status failed").strip()
         if status.stdout.strip():
@@ -258,7 +268,8 @@ def remove_worktree_atomically(repo_root: str, wt_path, *, force: bool = False,
             _rename_path(wp, trash)
     except OSError as exc:
         return f"rename failed: {exc}"
-    _git_quiet(["worktree", "prune"], root, timeout=60, log="worktree prune after rename")
+    _git_quiet(["worktree", "prune"], root, timeout=60, log="worktree prune after rename",
+               stdin=subprocess.DEVNULL, env=noninteractive_git_env())
     after = _worktree_registry(root)
     if after is None or key in after[0]:
         # Put the tree back untouched. Two different states hide behind this branch:
