@@ -12,7 +12,7 @@ import sys
 import pytest
 
 import tools.action_item_notify as notify
-import tools.action_item_tools  # noqa: F401  (registers the tools)
+import tools.action_item_tools  # registers the tools
 from tools.registry import invalidate_check_fn_cache, registry
 
 GOOD = {"link": "t_1a2b3c4d", "title": "Your tap is waiting", "body": "Merge window closes in 40 min.",
