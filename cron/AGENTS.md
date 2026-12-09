@@ -167,6 +167,14 @@ recycled PID gets killed on reclaim.
   (`agent/delegation_context.py::DELEGATED_CHILD_ENV_MARKER`) carries the fenced board ROOT;
   `kanban_path_is_fenced(path)` denies mutations only on the dispatcher-pinned `HERMES_KANBAN_DB`
   or under that root, so a child working against a scratch `HERMES_HOME` keeps a writable board.
+- **Card model-override policy** (`hermes_cli/kanban_override_policy.py`; default off). The optional
+  root `config.yaml` block `kanban.override_policy` (`allowed_providers`, config-only
+  `per_assignee: {profile: {provider: model}}`) makes every assignee Claude only except its listed
+  exact pairs (builders). One decision point, `check_override`: refused at create/set-model, dropped
+  (with a `model_override_refused` event) on every handoff (review, changes, reopen, reassign,
+  specify, decompose, default assignee) and again at dispatch. A pair belongs to its assignee and
+  never travels with the card. A malformed block fails closed (Claude providers only); the read goes
+  through `config_backend`, never PyYAML.
 
 ## Tests
 

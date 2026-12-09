@@ -2187,13 +2187,7 @@ def _dispatch_lane_task(
         result.spawned.append((task_id, assignee, ""))
         _count_spawn(assignee)
         return True
-    # Policy backstop: a disallowed override is never passed to the worker. Clear it
-    # (same txn as the event) so the worker spawns on the profile default.
-    has_override = conn.execute(
-        "SELECT 1 FROM tasks WHERE id = ? AND model_override IS NOT NULL", (task_id,)).fetchone()
-    if has_override:
-        with _kb.write_txn(conn):
-            _kb.drop_stale_override(conn, task_id, assignee, source="dispatch")
+    _kbop.backstop_override(conn, task_id, assignee)
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task
     claimed = claim(conn, task_id, ttl_seconds=ttl_seconds)
     if claimed is None:
@@ -2262,13 +2256,7 @@ def _apply_default_assignee(
         return True
     try:
         with _kb.write_txn(conn):
-            cur = conn.execute(
-                "UPDATE tasks SET assignee = ? WHERE id = ? "
-                "AND (assignee IS NULL OR assignee = '')",
-                (assignee, task_id),
-            )
-            if cur.rowcount == 1:
-                _kb.drop_stale_override(conn, task_id, assignee, source="default_assignee")
+            _kbop.assign_default(conn, task_id, assignee)
             _kb._append_event(
                 conn, task_id, "assigned",
                 {"assignee": assignee, "source": "kanban.default_assignee"},
@@ -2956,6 +2944,7 @@ from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_dispatch_caps as _kbcaps
 from hermes_cli import kanban_db_health as _kbh
 from hermes_cli import kanban_db_idle as _kbi
+from hermes_cli import kanban_override_policy as _kbop
 from hermes_cli import kanban_db_provider_breaker as _kbpb
 from hermes_cli import kanban_db_respawn_pr as _kbpr
 from hermes_cli import kanban_db_run_cap as _kbrc

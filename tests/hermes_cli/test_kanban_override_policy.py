@@ -266,3 +266,21 @@ def test_default_assignee_drops_pin(home):
         _policy(home, POLICY)
         assert kbd._apply_default_assignee(conn, tid, "reviewer", dry_run=False)
         _assert_dropped(conn, tid, "default_assignee")
+
+
+def test_policy_loads_and_fails_closed_without_pyyaml(home, monkeypatch):
+    """PyYAML is not a declared dependency: the read must not import it, and a bad config
+    must still fail closed instead of raising into create/handoff/dispatch."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "yaml", None)  # `import yaml` now raises ImportError
+    assert pol.load_policy() is None  # no config at all: default off
+    _policy(home, POLICY)
+    loaded = pol.load_policy()
+    assert loaded and not loaded.malformed and loaded.per_assignee["builder"]
+    assert pol.check_override("reviewer", "gpt-6.2-astra", "openai-codex")
+    _policy(home, "kanban: [unclosed\n  override_policy: {")
+    bad = pol.load_policy()
+    assert bad is not None and bad.malformed
+    assert pol.check_override("builder", "gpt-6.2-astra", "openai-codex")  # refused
+    assert pol.check_override("builder", "m", CLAUDE) is None

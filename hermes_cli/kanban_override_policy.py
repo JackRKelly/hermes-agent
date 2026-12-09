@@ -34,7 +34,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    import sqlite3
 
 _log = logging.getLogger(__name__)
 
@@ -65,15 +68,17 @@ def _norm(value: Any) -> str:
 
 def load_policy() -> Optional[OverridePolicy]:
     """Return the policy from the root ``config.yaml``; ``None`` when unset (default off)."""
-    import yaml
-
+    from hermes_cli.config_backend import ConfigBackendUnavailable, config_exists
+    from hermes_cli.config_effective import load_user_config_effective
     from hermes_constants import get_default_hermes_root
 
     path = get_default_hermes_root() / "config.yaml"
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else None
-    except Exception as exc:  # unreadable config: cannot prove the block is absent
-        return _malformed(f"cannot read {path}: {exc}")
+        # Same read as the dispatcher's caps (kanban_caps._read_dispatch_doc): the backend, managed
+        # overlay and ${VAR} expansion the gateway applies; no PyYAML (not a declared dependency).
+        raw = load_user_config_effective(path, fail_closed=True) if config_exists(path) else None
+    except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- unreadable config fails closed, never raises into create/handoff/dispatch
+        return _malformed(f"cannot read {path}: {' '.join(str(exc).split()) or type(exc).__name__}")
     kanban = raw.get("kanban") if isinstance(raw, dict) else None
     if not isinstance(kanban, dict) or "override_policy" not in kanban:
         return None
@@ -139,3 +144,67 @@ def require_override(assignee: Optional[str], model: Optional[str], provider: Op
     reason = check_override(assignee, model, provider)
     if reason:
         raise OverrideRefused(reason)
+
+
+def drop_stale_override(
+    conn: "sqlite3.Connection", task_id: str, assignee: Optional[str], *, source: str = "reassign",
+) -> bool:
+    """Clear the card's override and record ``model_override_refused`` when the policy
+    refuses it for ``assignee``. Caller holds the write txn. Returns True when cleared."""
+    from hermes_cli import kanban_db as _kb  # late: kanban_db imports this module at top
+
+    row = conn.execute(
+        "SELECT model_override, provider_override FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if not row or not row["model_override"]:
+        return False
+    if check_override(assignee, row["model_override"], row["provider_override"]) is None:
+        return False
+    conn.execute("UPDATE tasks SET model_override = NULL, provider_override = NULL WHERE id = ?", (task_id,))
+    _kb._append_event(conn, task_id, "model_override_refused", {
+        "assignee": assignee, "provider": row["provider_override"],
+        "model": row["model_override"], "source": source,
+    })
+    return True
+
+
+def backstop_override(conn: "sqlite3.Connection", task_id: str, assignee: Optional[str]) -> None:
+    """Dispatch backstop: a disallowed override is never passed to the worker. Clear it (same txn
+    as the event) so the worker spawns on the profile default."""
+    from hermes_cli import kanban_db as _kb
+
+    if conn.execute(
+        "SELECT 1 FROM tasks WHERE id = ? AND model_override IS NOT NULL", (task_id,)
+    ).fetchone():
+        with _kb.write_txn(conn):
+            drop_stale_override(conn, task_id, assignee, source="dispatch")
+
+
+def assign_default(conn: "sqlite3.Connection", task_id: str, assignee: str) -> None:
+    """Set ``kanban.default_assignee`` on a still-unassigned row; when it took, drop an override
+    the policy refuses for that assignee (same txn as the caller)."""
+    cur = conn.execute(
+        "UPDATE tasks SET assignee = ? WHERE id = ? AND (assignee IS NULL OR assignee = '')",
+        (assignee, task_id),
+    )
+    if cur.rowcount == 1:
+        drop_stale_override(conn, task_id, assignee, source="default_assignee")
+
+
+def validate_model_override(model: Optional[str], provider: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """Strip both; a provider without a model is rejected (a bare ``--provider``
+    would re-resolve the profile's model against another backend — exactly
+    the mismatch the override exists to kill)."""
+    model = (model or "").strip() or None
+    provider = (provider or "").strip() or None
+    if provider and not model:
+        raise ValueError("provider_override requires a model_override")
+    return model, provider
+
+
+def require_task_override(
+    conn: "sqlite3.Connection", task_id: str, model: Optional[str], provider: Optional[str],
+) -> None:
+    """:func:`require_override` against the card's current assignee (set-model path)."""
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    require_override(row["assignee"] if row else None, model, provider)

@@ -167,7 +167,7 @@ def decompose_triage_task(
         params.append(task_id)
         conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", tuple(params))
         if root_assignee is not None:
-            from hermes_cli.kanban_db import drop_stale_override
+            from hermes_cli.kanban_override_policy import drop_stale_override
             drop_stale_override(conn, task_id, root_assignee, source="decompose")
         if author and author.strip():
             _insert_comment(
