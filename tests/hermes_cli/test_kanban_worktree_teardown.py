@@ -98,16 +98,14 @@ def test_cleanup_leaves_a_worktree_cwd_before_removal(
 ) -> None:
     """Windows cannot remove a worktree that is the process's current directory."""
     wt = _make_worktree(repo, "t_cwd112425")
-    real_git = kbw._git
+    real_rename = kbw._rename_path
 
-    def windows_git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProcess:
-        if args[:2] == ("worktree", "remove") and Path.cwd().is_relative_to(wt):
-            return subprocess.CompletedProcess(
-                ["git", *args], 1, stderr="Permission denied: current directory"
-            )
-        return real_git(repo_root, *args, timeout=timeout)
+    def windows_rename(src: Path, dst: Path) -> None:
+        if Path.cwd().is_relative_to(wt):
+            raise PermissionError("Permission denied: current directory")
+        real_rename(src, dst)
 
-    monkeypatch.setattr(kbw, "_git", windows_git)
+    monkeypatch.setattr(kbw, "_rename_path", windows_rename)
     monkeypatch.chdir(wt)
     kbw._cleanup_worktree_workspace("t_cwd112425", str(wt))
 
@@ -137,25 +135,77 @@ def test_cleanup_retries_worktree_removal_once(
 ) -> None:
     """A brief Windows directory-handle delay gets one safe retry."""
     wt = _make_worktree(repo, "t_retry112425")
-    real_git = kbw._git
+    real_rename = kbw._rename_path
     attempts = 0
 
-    def delayed_remove(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProcess:
+    def delayed_rename(src: Path, dst: Path) -> None:
         nonlocal attempts
-        if args[:2] == ("worktree", "remove"):
-            attempts += 1
-            if attempts == 1:
-                return subprocess.CompletedProcess(
-                    ["git", *args], 1, stderr="Permission denied: handle pending"
-                )
-        return real_git(repo_root, *args, timeout=timeout)
+        attempts += 1
+        if attempts == 1:
+            raise PermissionError("Permission denied: handle pending")
+        real_rename(src, dst)
 
-    monkeypatch.setattr(kbw, "_git", delayed_remove)
+    monkeypatch.setattr(kbw, "_rename_path", delayed_rename)
     monkeypatch.setattr(kbw.time, "sleep", lambda _delay: None)
     kbw._cleanup_worktree_workspace("t_retry112425", str(wt))
 
     assert attempts == 2
     assert not wt.exists()
+
+
+def _registered(repo: Path, wt: Path) -> bool:
+    out = _git("-C", str(repo), "worktree", "list", "--porcelain")
+    return any(Path(line[len("worktree "):]).resolve() == wt.resolve()
+               for line in out.splitlines() if line.startswith("worktree "))
+
+
+def test_removal_interrupted_before_the_delete_never_leaves_a_partial_tree(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: ``git worktree remove`` killed by its 60 s timeout left a registered
+    worktree missing tracked files (turbo.json, .husky/, ...) that the next card reused.
+
+    The worktree is renamed away before anything is deleted, so even when the delete
+    never runs (killed process) the path is free and nothing is half-deleted at it.
+    """
+    wt = _make_worktree(repo, "t_atomic0001")
+    (wt / ".husky").mkdir()
+    (wt / ".husky" / "pre-commit").write_text("hook\n", encoding="utf-8")
+    _git("-C", str(wt), "add", ".husky/pre-commit")
+    _git("-C", str(wt), "-c", "user.email=t@example.com", "-c", "user.name=t",
+         "commit", "-m", "hooks")
+    _git("-C", str(wt), "push", "origin", "HEAD:refs/heads/hooks")
+    real_git = kbw._git
+    git_calls: list[tuple[str, ...]] = []
+
+    def spy(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProcess:
+        git_calls.append(args)
+        return real_git(repo_root, *args, timeout=timeout)
+
+    monkeypatch.setattr(kbw, "_git", spy)
+    monkeypatch.setattr(kbw.shutil, "rmtree", lambda *_a, **_k: None)  # the process died here
+    kbw._cleanup_worktree_workspace("t_atomic0001", str(wt))
+
+    assert ("worktree", "remove") not in [call[:2] for call in git_calls]
+    assert not wt.exists() and not _registered(repo, wt)
+    [trash] = list((repo / ".worktrees").glob(".reaper-trash-t_atomic0001-*"))
+    assert (trash / ".husky" / "pre-commit").read_text(encoding="utf-8") == "hook\n"
+    assert (trash / "README.md").exists()
+
+
+def test_removal_deletes_the_renamed_tree(repo: Path) -> None:
+    wt = _make_worktree(repo, "t_atomic0002")
+    kbw._cleanup_worktree_workspace("t_atomic0002", str(wt))
+    assert not wt.exists() and not _registered(repo, wt)
+    assert list((repo / ".worktrees").glob(".reaper-trash-*")) == []
+
+
+def test_locked_worktree_is_kept_whole_and_registered(repo: Path) -> None:
+    wt = _make_worktree(repo, "t_atomic0003")
+    _git("-C", str(repo), "worktree", "lock", str(wt))
+    kbw._cleanup_worktree_workspace("t_atomic0003", str(wt))
+    assert (wt / "README.md").exists() and _registered(repo, wt)
+    assert list((repo / ".worktrees").glob(".reaper-trash-*")) == []
 
 
 def test_dirty_worktree_preserved(repo: Path) -> None:
