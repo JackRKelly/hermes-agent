@@ -411,28 +411,45 @@ async function removeWorktree(repoPath, worktreePath, options, gitBin) {
 
   const trash = freeTrashPath(resolvedTree)
 
-  fs.renameSync(resolvedTree, trash)
-  await runGit(gitBin, ['worktree', 'prune'], root)
-
-  const stillRegistered = parseWorktrees(await runGit(gitBin, ['worktree', 'list', '--porcelain'], root)).some(
-    tree => realKey(tree.path) === key
-  )
-
-  if (stillRegistered) {
-    // Registration survived the prune: put the tree back untouched.
-    fs.renameSync(trash, resolvedTree)
-    throw gitError(`worktree is still registered after prune: ${resolvedTree}`)
+  try {
+    fs.renameSync(resolvedTree, trash)
+  } catch {
+    // A transient handle (Windows antivirus/indexer) can fail the first rename: retry once.
+    await new Promise(resolve => setTimeout(resolve, 100))
+    fs.renameSync(resolvedTree, trash)
   }
 
-  // Nobody waits on the delete; a failure leaves an unregistered `.reaper-trash-*` sibling
-  // that the host reaper removes.
-  void fs.promises.rm(trash, { recursive: true, force: true }).catch(() => undefined)
+  // Any failure after the rename (prune or the re-list throwing, or the registration surviving
+  // the prune) must put the tree back, or it is stranded under a trash name with a dangling
+  // registration.
+  try {
+    await runGit(gitBin, ['worktree', 'prune'], root)
+
+    const stillRegistered = parseWorktrees(await runGit(gitBin, ['worktree', 'list', '--porcelain'], root)).some(
+      tree => realKey(tree.path) === key
+    )
+
+    if (stillRegistered) {
+      throw gitError(`worktree is still registered after prune: ${resolvedTree}`)
+    }
+  } catch (err) {
+    fs.renameSync(trash, resolvedTree)
+    throw err
+  }
+
+  // Nobody waits on the delete. A failure is logged and leaves an unregistered
+  // `.reaper-trash-*` sibling; the host reaper removes it only under the v2, assistant and
+  // hermes-agent `.worktrees` dirs it sweeps, so elsewhere it stays until deleted by hand.
+  void fs.promises.rm(trash, { recursive: true, force: true }).catch(error => {
+    console.warn(`worktree trash delete failed, leftover kept at ${trash}:`, error)
+  })
 
   return { removed: resolvedTree }
 }
 
-// Sibling-name prefix of a worktree renamed away and awaiting its delete; the host reaper
-// (`worktree_sweep.retry_trash`) and the Python `remove_worktree_atomically` use the same one.
+// Sibling-name prefix of a worktree renamed away and awaiting its delete; the Python
+// `remove_worktree_atomically` and the host reaper (`worktree_sweep.retry_trash`, which only
+// sweeps the v2, assistant and hermes-agent `.worktrees` dirs) use the same one.
 const TRASH_PREFIX = '.reaper-trash-'
 
 function gitError(message: string) {

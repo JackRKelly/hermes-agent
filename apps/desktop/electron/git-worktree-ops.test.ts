@@ -744,3 +744,82 @@ test('removeWorktree: never runs a timed `git worktree remove`', async () => {
     fs.rmSync(bin, { recursive: true, force: true })
   }
 })
+
+test('removeWorktree: a failing prune renames the tree back instead of stranding it', async () => {
+  const { dir, tree } = repoWithWorktree()
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-gitbin-'))
+  const guard = path.join(bin, 'git')
+  const realGit = execFileSync('which', ['git']).toString().trim()
+
+  // `worktree prune` fails like a git killed by runGit's timeout would.
+  fs.writeFileSync(
+    guard,
+    `#!/bin/sh\nif [ "$1" = worktree ] && [ "$2" = prune ]; then echo "prune failed" >&2; exit 1; fi\nexec ${realGit} "$@"\n`,
+    { mode: 0o755 }
+  )
+
+  try {
+    await assert.rejects(() => removeWorktree(dir, tree, {}, guard))
+    assert.ok(fs.existsSync(path.join(tree, 'sub', 'f.txt')))
+    assert.deepEqual(
+      fs.readdirSync(path.join(dir, '.worktrees')).filter(name => name.startsWith('.reaper-trash-')),
+      []
+    )
+    assert.ok(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: dir }).toString().includes(tree))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(bin, { recursive: true, force: true })
+  }
+})
+
+test('removeWorktree: refuses a linked worktree that belongs to another repository', async () => {
+  const { dir } = repoWithWorktree()
+  const other = repoWithWorktree()
+
+  try {
+    for (const force of [false, true]) {
+      await assert.rejects(() => removeWorktree(dir, other.tree, { force }, 'git'), /not a working tree/)
+    }
+
+    assert.ok(fs.existsSync(path.join(other.tree, 'sub', 'f.txt')))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(other.dir, { recursive: true, force: true })
+  }
+})
+
+test('removeWorktree: a trailing-slash path to a linked worktree removes that tree only', async () => {
+  const { dir, tree } = repoWithWorktree()
+
+  try {
+    await removeWorktree(dir, `${tree}/`, {}, 'git')
+    assert.ok(!fs.existsSync(tree))
+    assert.ok(fs.existsSync(path.join(dir, 'sub', 'f.txt')))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('removeWorktree: a symlink to a linked worktree never loses the tree half-removed', async () => {
+  const { dir, tree } = repoWithWorktree()
+  const link = path.join(os.tmpdir(), `hermes-link-${process.pid}-${Date.now()}`)
+
+  fs.symlinkSync(tree, link)
+
+  try {
+    await removeWorktree(dir, link, {}, 'git').catch(() => undefined)
+
+    // Either the real tree is gone and unregistered, or it is whole and still registered.
+    const registered = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: dir })
+      .toString()
+      .includes(fs.existsSync(tree) ? tree : '\u0000')
+
+    if (fs.existsSync(tree)) {
+      assert.ok(registered)
+      assert.ok(fs.existsSync(path.join(tree, 'sub', 'f.txt')))
+    }
+  } finally {
+    fs.rmSync(link, { force: true })
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

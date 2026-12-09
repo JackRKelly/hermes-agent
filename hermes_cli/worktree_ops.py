@@ -100,8 +100,10 @@ def release_lsp_clients(wt_path: str) -> None:
 
 
 # Sibling-name prefix of a worktree that was renamed away and awaits its delete. The
-# assistant's host reaper (``worktree_sweep.retry_trash``) finishes any left behind, so the
-# prefix must match its ``.reaper-trash-`` name.
+# assistant's host reaper (``worktree_sweep.retry_trash``) finishes any left behind, but only
+# under the v2, assistant and hermes-agent ``.worktrees`` dirs it sweeps; a leftover anywhere
+# else (another repo, a user checkout) stays until someone deletes it. The prefix must match
+# the reaper's ``.reaper-trash-`` name.
 _TRASH_PREFIX = ".reaper-trash-"
 
 # Indirection so a test can make the rename fail like Windows does under a held handle.
@@ -158,7 +160,8 @@ def _delete_trash_detached(trash: Path) -> None:
     ``kanban_complete``, ``archive_task`` and the serial ``kanban gc`` loop. A detached
     interpreter child outlives this process (a worker exits right after completing); when it
     cannot start, a daemon thread does the delete. Anything either leaves behind is an
-    unregistered ``.reaper-trash-*`` sibling the host reaper removes. The path itself is
+    unregistered ``.reaper-trash-*`` sibling (the host reaper removes it only under the
+    v2/assistant/hermes-agent ``.worktrees`` dirs it sweeps). The path itself is
     already free, so no failure here can leave a half-deleted worktree at it.
     """
     kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
