@@ -145,6 +145,13 @@ Every former god file is a **facade** (public entry points + the names other pac
   `@pytest.mark.platforms(...)`, never by faking `sys.platform`; tests never write to `~/.hermes/`.
   Everything else: `tests/AGENTS.md`.
 
+## Agents outside the Hermes crew
+
+ChatGPT/Codex app, Gemini and other non-crew agents never install into `~/.hermes` or the live
+checkout and never merge. Push a branch, open the PR and stop: `crew-pilot-claude-reviewer` reviews
+it and a Merge + install card lands it. Card model overrides are policed by the optional
+`kanban.override_policy` in the root `config.yaml` (`hermes_cli/kanban_override_policy.py`).
+
 ## Routing Table — working in X → read X/AGENTS.md
 
 | Area | Read | Covers |

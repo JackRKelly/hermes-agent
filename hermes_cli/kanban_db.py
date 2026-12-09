@@ -1192,6 +1192,9 @@ def create_task(
     model_override, provider_override = _validate_model_override(model_override, provider_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
+    # Policy gate (default off): refuse a disallowed provider/model for this assignee.
+    from hermes_cli.kanban_override_policy import require_override
+    require_override(assignee, model_override, provider_override)
     if not title or not title.strip():
         raise ValueError("title is required")
     if initial_status not in VALID_INITIAL_STATUSES:
@@ -1466,6 +1469,9 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
                 f"cannot reassign {task_id}: currently running (claimed). "
                 "Wait for completion or reclaim the stale lock first."
             )
+        # A kept override must stay legal for the NEW assignee: a builder's codex pin
+        # must not follow the card to its reviewer. Drop it (not raise) so handoffs work.
+        drop_stale_override(conn, task_id, profile)
         if row["assignee"] != profile:
             # The failure streak is per task/profile; a new profile starts fresh.
             conn.execute(
@@ -1484,6 +1490,29 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
     return True
 
 
+def drop_stale_override(
+    conn: sqlite3.Connection, task_id: str, assignee: Optional[str], *, source: str = "reassign",
+) -> bool:
+    """Clear the card's override and record ``model_override_refused`` when the policy
+    refuses it for ``assignee``. Caller holds the write txn. Returns True when cleared."""
+    from hermes_cli.kanban_override_policy import check_override
+    row = conn.execute(
+        "SELECT model_override, provider_override FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if not row or not row["model_override"]:
+        return False
+    if check_override(assignee, row["model_override"], row["provider_override"]) is None:
+        return False
+    conn.execute(
+        "UPDATE tasks SET model_override = NULL, provider_override = NULL WHERE id = ?", (task_id,)
+    )
+    _append_event(conn, task_id, "model_override_refused", {
+        "assignee": assignee, "provider": row["provider_override"],
+        "model": row["model_override"], "source": source,
+    })
+    return True
+
+
 def set_model_override(
     conn: sqlite3.Connection, task_id: str, model: Optional[str], provider: Optional[str] = None,
 ) -> bool:
@@ -1491,6 +1520,9 @@ def set_model_override(
     Allowed while ``running``: it applies on the NEXT dispatch, which is the
     rate-limit-recovery flow (set, then reclaim/retry)."""
     model, provider = _validate_model_override(model, provider)
+    from hermes_cli.kanban_override_policy import require_override
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    require_override(row["assignee"] if row else None, model, provider)
     return _set_task_override(
         conn, task_id,
         "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?", (model, provider),

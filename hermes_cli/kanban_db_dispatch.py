@@ -2187,6 +2187,13 @@ def _dispatch_lane_task(
         result.spawned.append((task_id, assignee, ""))
         _count_spawn(assignee)
         return True
+    # Policy backstop: a disallowed override is never passed to the worker. Clear it
+    # (same txn as the event) so the worker spawns on the profile default.
+    has_override = conn.execute(
+        "SELECT 1 FROM tasks WHERE id = ? AND model_override IS NOT NULL", (task_id,)).fetchone()
+    if has_override:
+        with _kb.write_txn(conn):
+            _kb.drop_stale_override(conn, task_id, assignee, source="dispatch")
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task
     claimed = claim(conn, task_id, ttl_seconds=ttl_seconds)
     if claimed is None:
