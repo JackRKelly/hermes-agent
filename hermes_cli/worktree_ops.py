@@ -196,7 +196,8 @@ def remove_worktree_atomically(repo_root: str, wt_path, *, force: bool = False,
     ``git worktree remove`` of a tree that may be big goes through here. Order:
 
     0. refuse a path that is not a registered linked worktree (a subdirectory, the main
-       checkout, an unregistered dir), as plain ``git worktree remove`` did;
+       checkout, an unregistered dir), as plain ``git worktree remove`` did, and a symlink to
+       one (the rename would move the link, not the tree);
     1. refuse a locked tree (read BEFORE the rename, so it never sits under a trash name the
        reaper deletes on sight; callers that may remove a locked tree unlock it first) and, with
        *check_in_use*, a tree some other live process works in;
@@ -207,7 +208,8 @@ def remove_worktree_atomically(repo_root: str, wt_path, *, force: bool = False,
        transient Windows handle; a name already taken is never reused (``rename`` onto an empty
        dir would silently succeed);
     4. ``git worktree prune`` drops the registration; a tree still registered after that is
-       renamed back and kept;
+       renamed back and kept, as is one whose registration cannot be re-listed (then the
+       restored tree may be unregistered: the prune may have dropped it);
     5. delete the trash detached (``_delete_trash_detached``), never inline.
     """
     wp = Path(wt_path)
@@ -221,6 +223,12 @@ def remove_worktree_atomically(repo_root: str, wt_path, *, force: bool = False,
     # path (the dashboard route) could rename away a subdirectory or the main checkout itself.
     if key not in registry[0] or key == registry[2]:
         return "not a linked worktree of this repository"
+    # *key* is the realpath, so a symlink to a linked worktree passes the check above, yet the
+    # rename would move the LINK (not the tree), prune would not drop the registration and the
+    # caller would get a misleading "still registered after prune". Refuse it by name; the
+    # caller can pass the real path.
+    if wp.is_symlink():
+        return f"worktree path is a symlink, pass its real path ({os.path.realpath(wp)})"
     if key in registry[1]:
         return "worktree is locked"
     if check_in_use:
@@ -252,13 +260,23 @@ def remove_worktree_atomically(repo_root: str, wt_path, *, force: bool = False,
         return f"rename failed: {exc}"
     _git_quiet(["worktree", "prune"], root, timeout=60, log="worktree prune after rename")
     after = _worktree_registry(root)
-    if after is None or key in after[0]:  # unknown counts as still registered
-        # Registration survived the prune: put the tree back untouched.
+    if after is None or key in after[0]:
+        # Put the tree back untouched. Two different states hide behind this branch:
+        # - registered (``after`` is a registry): the prune did not drop it, so the restored
+        #   tree is exactly as it was, still registered;
+        # - unknown (the re-list failed): the prune may well have dropped the registration, so
+        #   the restored tree can be UNREGISTERED. Nothing is lost; ``git worktree repair``
+        #   re-registers it. The message says so rather than claiming it is still registered.
+        registered = after is not None
         try:
             _rename_path(trash, wp)
         except OSError as exc:
-            return f"still registered and could not be restored from {trash}: {exc}"
-        return "worktree is still registered after prune"
+            state = "still registered" if registered else "registration unknown"
+            return f"{state} and could not be restored from {trash}: {exc}"
+        if registered:
+            return "worktree is still registered after prune"
+        return (f"could not confirm the registration after prune; the tree is back at {wp} but "
+                f"may no longer be registered (`git worktree repair {wp}` re-registers it)")
     _delete_trash_detached(trash)
     return None
 

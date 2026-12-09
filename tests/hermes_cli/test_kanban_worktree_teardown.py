@@ -306,6 +306,47 @@ def test_rename_back_failing_reports_where_the_tree_is(
     assert (trash / "README.md").exists()  # nothing deleted: the reaper/operator can recover it
 
 
+def test_relist_failing_after_the_prune_says_the_tree_may_be_unregistered(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The prune succeeded but the re-list failed: the tree is restored, yet its registration
+    may be gone. The result must not claim it is still registered, and must name the repair."""
+    wt = _make_worktree(repo, "t_atomic0010")
+    real_registry = worktree_ops._worktree_registry
+    calls = 0
+
+    def second_list_fails(root: str):
+        nonlocal calls
+        calls += 1
+        return real_registry(root) if calls == 1 else None
+
+    monkeypatch.setattr(worktree_ops, "_worktree_registry", second_list_fails)
+    why = worktree_ops.remove_worktree_atomically(str(repo), wt)
+    assert why is not None and "could not confirm the registration" in why
+    assert "may no longer be registered" in why and f"git worktree repair {wt}" in why
+    assert "still registered" not in why
+    assert (wt / "README.md").exists()  # restored whole
+    assert not _registered(repo, wt)  # the prune really did drop it
+    assert list((repo / ".worktrees").glob(".reaper-trash-*")) == []
+
+
+def test_symlink_to_a_linked_worktree_is_refused_before_any_rename(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The realpath of a symlink IS a registered worktree, but a rename would move the link,
+    not the tree. Refuse it by name, touching nothing."""
+    wt = _make_worktree(repo, "t_atomic0011")
+    link = tmp_path / "link-to-wt"
+    link.symlink_to(wt, target_is_directory=True)
+    renames: list[Path] = []
+    monkeypatch.setattr(worktree_ops, "_rename_path", lambda src, dst: renames.append(src))
+    for force in (False, True):
+        why = worktree_ops.remove_worktree_atomically(str(repo), link, force=force)
+        assert why == f"worktree path is a symlink, pass its real path ({os.path.realpath(wt)})"
+    assert renames == []
+    assert link.is_symlink() and (wt / "README.md").exists() and _registered(repo, wt)
+
+
 def test_trash_name_collision_never_reuses_an_existing_dir(
     repo: Path, _delete_trash_synchronously: list[Path]
 ) -> None:
@@ -428,10 +469,10 @@ def test_no_caller_runs_a_timed_git_worktree_remove() -> None:
     """Every removal of a possibly big tree goes through ``remove_worktree_atomically``: a
     ``git worktree remove`` under a subprocess timeout is what half-deleted v2 trees.
     The dashboard's ``web_git.worktree_remove`` runs under a 30 s git timeout, so it goes
-    through the helper too. Only the subagent's own tiny scratch tree (no node_modules) is
-    left as a direct caller."""
+    through the helper too, as does the subagent's own scratch tree (a v2 parent's carries
+    a big node_modules). No caller is exempt."""
     root = Path(__file__).resolve().parents[2]
-    allowed = {"tools/subagent_worktree.py"}
+    allowed: set[str] = set()
     offenders = []
     # The desktop app's local removal (apps/desktop/electron) runs git under a 30 s timeout too.
     desktop = [p for p in (root / "apps" / "desktop" / "electron").glob("*.ts") if ".test." not in p.name]

@@ -193,19 +193,25 @@ def finalize_subagent_worktree(info: dict[str, str], *, prune: bool = True) -> d
     if prune and payload["commits"] == 0 and not payload["dirty"]:
         cwd = info.get("repo_root", "") or path
         try:
-            from hermes_cli.worktree_ops import release_lsp_clients, removal_blocked
+            from hermes_cli.worktree_ops import (
+                release_lsp_clients,
+                removal_blocked,
+                remove_worktree_atomically,
+            )
             blocked = removal_blocked(path)  # an embedded repo / private ref dies with the tree
             if blocked:
                 payload["note"] = f"Worktree kept at {path}: {blocked[1]}."
                 return payload
             release_lsp_clients(path)  # the child ran in-process: its language servers are ours
-            removed = _run_git(["worktree", "remove", "--force", path], cwd=cwd)
-            if removed.returncode == 0:
+            # Rename-first: a timed `git worktree remove` killed mid-delete (a v2 parent's tree
+            # carries a big node_modules) leaves a registered, half-deleted tree.
+            failure = remove_worktree_atomically(cwd, path, force=True)
+            if failure is None:
                 _run_git(["branch", "-D", branch], cwd=cwd)
                 payload["pruned"] = True
                 logger.info("subagent worktree pruned (no work): %s", path)
             else:
-                logger.debug("subagent worktree: prune failed: %s", removed.stderr.strip())
+                logger.debug("subagent worktree: prune failed: %s", failure)
         except Exception as exc:
             logger.debug("subagent worktree: prune failed: %s", exc)
     return payload

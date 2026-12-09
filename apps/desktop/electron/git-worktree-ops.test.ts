@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 
 import {
   addWorktree,
@@ -800,26 +800,180 @@ test('removeWorktree: a trailing-slash path to a linked worktree removes that tr
   }
 })
 
-test('removeWorktree: a symlink to a linked worktree never loses the tree half-removed', async () => {
+test('removeWorktree: a symlink to a linked worktree is refused by name and nothing moves', async () => {
   const { dir, tree } = repoWithWorktree()
   const link = path.join(os.tmpdir(), `hermes-link-${process.pid}-${Date.now()}`)
 
   fs.symlinkSync(tree, link)
 
   try {
-    await removeWorktree(dir, link, {}, 'git').catch(() => undefined)
+    for (const force of [false, true]) {
+      await assert.rejects(
+        () => removeWorktree(dir, link, { force }, 'git'),
+        err => {
+          assert.match(String(err.message), /worktree path is a symlink, pass its real path/)
+          assert.ok(String(err.message).includes(tree))
 
-    // Either the real tree is gone and unregistered, or it is whole and still registered.
-    const registered = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: dir })
-      .toString()
-      .includes(fs.existsSync(tree) ? tree : '\u0000')
-
-    if (fs.existsSync(tree)) {
-      assert.ok(registered)
-      assert.ok(fs.existsSync(path.join(tree, 'sub', 'f.txt')))
+          return true
+        }
+      )
     }
+
+    assert.ok(fs.lstatSync(link).isSymbolicLink())
+    assert.ok(fs.existsSync(path.join(tree, 'sub', 'f.txt')))
+    assert.ok(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: dir }).toString().includes(tree))
+    assert.deepEqual(
+      fs.readdirSync(path.join(dir, '.worktrees')).filter(name => name.startsWith('.reaper-trash-')),
+      []
+    )
   } finally {
     fs.rmSync(link, { force: true })
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// A `git` wrapper that fails `worktree prune` (like a git killed by runGit's timeout).
+function pruneFailingGit(message) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-gitbin-'))
+  const guard = path.join(bin, 'git')
+  const realGit = execFileSync('which', ['git']).toString().trim()
+
+  fs.writeFileSync(
+    guard,
+    `#!/bin/sh\nif [ "$1" = worktree ] && [ "$2" = prune ]; then echo "${message}" >&2; exit 1; fi\nexec ${realGit} "$@"\n`,
+    { mode: 0o755 }
+  )
+
+  return { bin, guard }
+}
+
+test('removeWorktree: a restore rename that fails names both paths and the original error, and deletes nothing', async () => {
+  const { dir, tree } = repoWithWorktree()
+  const { bin, guard } = pruneFailingGit('prune exploded')
+  const realRename = fs.renameSync
+
+  // The restore (trash -> tree) fails ENOTEMPTY because something occupies the original path.
+  const spy = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+    if (String(from).includes('.reaper-trash-')) {
+      fs.mkdirSync(tree)
+      fs.writeFileSync(path.join(tree, 'squatter.txt'), 'x\n')
+    }
+
+    realRename(from, to)
+  })
+
+  try {
+    let message = ''
+
+    await assert.rejects(
+      () => removeWorktree(dir, tree, {}, guard),
+      err => {
+        message = String(err.message)
+
+        return true
+      }
+    )
+
+    spy.mockRestore()
+
+    const [trash] = fs.readdirSync(path.join(dir, '.worktrees')).filter(name => name.startsWith('.reaper-trash-'))
+    const trashPath = path.join(dir, '.worktrees', trash)
+
+    assert.match(message, /still registered and could not be restored from/)
+    assert.ok(message.includes(trashPath))
+    assert.ok(message.includes('prune exploded'), 'keeps the original prune error')
+    assert.ok(/ENOTEMPTY|EEXIST/.test(message), message)
+    // Nothing deleted: the files are still under the trash name, the registration remains.
+    assert.ok(fs.existsSync(path.join(trashPath, 'sub', 'f.txt')))
+    assert.ok(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: dir }).toString().includes(tree))
+  } finally {
+    spy.mockRestore()
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(bin, { recursive: true, force: true })
+  }
+})
+
+test('removeWorktree: a re-list failing after a successful prune says the tree may be unregistered', async () => {
+  const { dir, tree } = repoWithWorktree()
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-gitbin-'))
+  const guard = path.join(bin, 'git')
+  const realGit = execFileSync('which', ['git']).toString().trim()
+  const marker = path.join(bin, 'pruned')
+
+  // Prune really runs and leaves a marker; every `worktree list` after it fails.
+  fs.writeFileSync(
+    guard,
+    `#!/bin/sh\nif [ "$1" = worktree ] && [ "$2" = list ] && [ -e "${marker}" ]; then echo "list exploded" >&2; exit 1; fi\n${realGit} "$@"; rc=$?\nif [ "$1" = worktree ] && [ "$2" = prune ]; then : > "${marker}"; fi\nexit $rc\n`,
+    { mode: 0o755 }
+  )
+
+  try {
+    await assert.rejects(
+      () => removeWorktree(dir, tree, {}, guard),
+      err => {
+        const message = String(err.message)
+
+        assert.match(message, /could not confirm the registration after prune/)
+        assert.ok(message.includes('list exploded'))
+        assert.ok(message.includes(`git worktree repair ${tree}`))
+        assert.ok(!/still registered/.test(message))
+
+        return true
+      }
+    )
+
+    // Restored whole, and (the prune having run) no longer registered.
+    assert.ok(fs.existsSync(path.join(tree, 'sub', 'f.txt')))
+    assert.ok(!execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: dir }).toString().includes(tree))
+    assert.deepEqual(
+      fs.readdirSync(path.join(dir, '.worktrees')).filter(name => name.startsWith('.reaper-trash-')),
+      []
+    )
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(bin, { recursive: true, force: true })
+  }
+})
+
+test('removeWorktree: one failed rename is retried once, and a second failure keeps the tree whole', async () => {
+  const { dir, tree } = repoWithWorktree()
+  const realRename = fs.renameSync
+
+  try {
+    // First attempt busy, retry succeeds.
+    let calls = 0
+    let spy = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      calls += 1
+
+      if (calls === 1) {
+        throw Object.assign(new Error('EBUSY: handle held'), { code: 'EBUSY' })
+      }
+
+      realRename(from, to)
+    })
+
+    await removeWorktree(dir, tree, {}, 'git')
+    spy.mockRestore()
+    assert.equal(calls, 2)
+    assert.ok(!fs.existsSync(tree))
+
+    // Both attempts busy: the error surfaces and the tree stays whole and registered.
+    const second = path.join(dir, '.worktrees', 'wt2')
+
+    execFileSync('git', ['worktree', 'add', '-b', 'wt2', second], { cwd: dir })
+    calls = 0
+    spy = vi.spyOn(fs, 'renameSync').mockImplementation(() => {
+      calls += 1
+      throw Object.assign(new Error('EBUSY: handle held'), { code: 'EBUSY' })
+    })
+
+    await assert.rejects(() => removeWorktree(dir, second, {}, 'git'), /EBUSY/)
+    spy.mockRestore()
+    assert.equal(calls, 2)
+    assert.ok(fs.existsSync(path.join(second, 'sub', 'f.txt')))
+    assert.ok(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: dir }).toString().includes(second))
+  } finally {
+    vi.restoreAllMocks()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
