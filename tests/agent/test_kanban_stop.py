@@ -160,3 +160,75 @@ def test_nudge_still_fires_for_non_terminal_kanban_tool(clear_kanban_env):
     # The nudge offers every worker exit, not just close-out; a card that must go
     # through review must never be steered to ``kanban_complete`` alone.
     assert "kanban_request_review" in nudge and "kanban_block" in nudge
+
+
+# ── Action Item park counts as the handoff ───────────────────────────
+# ``action_item_add`` / ``action_item_update`` park the worker's own card for Jack; a nudge
+# afterwards steers the worker to ``kanban_block`` / ``kanban_complete``, which breaks the park.
+
+_PARK_OK = '{"ok": true, "id": "default:t_abc@1", "binding_hash": "h"}'
+_PARK_REFUSED = '{"error": "action_item_add refused: bad payload. Nothing was written."}'
+
+
+def _call(name, args="{}", call_id="1"):
+    """An assistant turn with one tool call."""
+    return {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": call_id, "type": "function", "function": {"name": name, "arguments": args}}],
+    }
+
+
+def _result(name, content, call_id="1"):
+    return {"role": "tool", "name": name, "tool_call_id": call_id, "content": content}
+
+
+@pytest.mark.parametrize("tool", ["action_item_add", "action_item_update"])
+def test_no_nudge_after_successful_action_item_park(clear_kanban_env, tool):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    messages = [_call(tool), _result(tool, _PARK_OK)]
+    assert session_called_kanban_terminal(messages) is True
+    assert build_kanban_stop_nudge(messages=messages) is None
+
+
+def test_nudge_after_refused_action_item_add(clear_kanban_env):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    messages = [_call("action_item_add"), _result("action_item_add", _PARK_REFUSED)]
+    assert session_called_kanban_terminal(messages) is False
+    assert build_kanban_stop_nudge(messages=messages) is not None
+
+
+def test_nudge_when_action_item_add_has_no_result(clear_kanban_env):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    assert build_kanban_stop_nudge(messages=[_call("action_item_add")]) is not None
+
+
+def test_action_item_add_for_another_card_still_nudges(clear_kanban_env):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    other = [_call("action_item_add", '{"card": "t_other"}'), _result("action_item_add", _PARK_OK)]
+    own = [_call("action_item_add", '{"card": "t_abc"}'), _result("action_item_add", _PARK_OK)]
+    assert build_kanban_stop_nudge(messages=other) is not None
+    assert build_kanban_stop_nudge(messages=own) is None
+
+
+@pytest.mark.parametrize("tool", ["kanban_complete", "action_item_add"])
+def test_mcp_prefixed_names_count(clear_kanban_env, tool):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    name = f"mcp__hermes__{tool}"
+    content = _PARK_OK if tool == "action_item_add" else "done"
+    # assistant tool_calls form
+    assert build_kanban_stop_nudge(messages=[_call(name), _result(name, content)]) is None
+    # role=tool ``name`` form, no assistant call in view
+    assert build_kanban_stop_nudge(messages=[_result(name, content)]) is None
+
+
+@pytest.mark.parametrize("name", ["my_kanban_complete", "kanban_complete_x", "mcp__hermes__kanban_complete_x"])
+def test_lookalike_names_do_not_count(clear_kanban_env, name):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    assert build_kanban_stop_nudge(messages=[_call(name), _result(name, "ok")]) is not None
+
+
+def test_nudge_text_offers_action_item_park(clear_kanban_env):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    nudge = build_kanban_stop_nudge(messages=[])
+    assert nudge is not None and "action_item_add" in nudge
