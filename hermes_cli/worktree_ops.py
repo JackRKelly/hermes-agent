@@ -99,6 +99,149 @@ def release_lsp_clients(wt_path: str) -> None:
         logger.debug("LSP release for worktree %s failed: %s", wt_path, e)
 
 
+# Sibling-name prefix of a worktree that was renamed away and awaits its delete. The
+# assistant's host reaper (``worktree_sweep.retry_trash``) finishes any left behind, so the
+# prefix must match its ``.reaper-trash-`` name.
+_TRASH_PREFIX = ".reaper-trash-"
+
+# Indirection so a test can make the rename fail like Windows does under a held handle.
+_rename_path = os.rename
+
+# Run by the detached delete child: ``argv[1]`` is the renamed-away trash dir.
+_RMTREE_SNIPPET = "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)"
+
+
+def _worktree_registry(repo_root: str) -> Optional[tuple]:
+    """``(registered, locked)`` resolved path sets from ``git worktree list --porcelain`` of
+    *repo_root*, or None when git cannot say (callers then keep the tree)."""
+    try:
+        listed = _git(["worktree", "list", "--porcelain"], repo_root, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if listed.returncode != 0:
+        return None
+    registered: set = set()
+    locked: set = set()
+    current: Optional[str] = None
+    for line in listed.stdout.splitlines():
+        if line.startswith("worktree "):
+            current = os.path.normcase(os.path.realpath(line[len("worktree "):]))
+            registered.add(current)
+        elif line.startswith("locked") and current is not None:
+            locked.add(current)
+    return registered, locked
+
+
+def _related_pids() -> tuple:
+    """This process plus its ancestors and descendants: a worker's own shell may sit in the
+    tree being removed and must not count as "someone else uses it"."""
+    pids = {os.getpid()}
+    try:
+        import psutil
+        me = psutil.Process()
+        pids.update(p.pid for p in me.parents())
+        pids.update(p.pid for p in me.children(recursive=True))
+    except Exception:
+        pass  # psutil missing/denied: only our own pid is excluded
+    return tuple(pids)
+
+
+def _delete_trash_detached(trash: Path) -> None:
+    """Delete the renamed-away *trash* tree OFF the caller's path.
+
+    A v2 tree with a multi-GB ``node_modules`` takes minutes to delete; doing it inline blocked
+    ``kanban_complete``, ``archive_task`` and the serial ``kanban gc`` loop. A detached
+    interpreter child outlives this process (a worker exits right after completing); when it
+    cannot start, a daemon thread does the delete. Anything either leaves behind is an
+    unregistered ``.reaper-trash-*`` sibling the host reaper removes. The path itself is
+    already free, so no failure here can leave a half-deleted worktree at it.
+    """
+    kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL, "close_fds": True}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen([sys.executable, "-I", "-c", _RMTREE_SNIPPET, str(trash)], **kwargs)
+        return
+    except (OSError, ValueError) as exc:
+        logger.debug("detached delete of %s unavailable (%s); using a thread", trash, exc)
+    threading.Thread(target=shutil.rmtree, args=(trash,), kwargs={"ignore_errors": True},
+                     daemon=True, name="worktree-trash-delete").start()
+
+
+def remove_worktree_atomically(repo_root: str, wt_path, *, force: bool = False,
+                               check_in_use: bool = False) -> Optional[str]:
+    """Remove the linked worktree *wt_path* so it is never left half-deleted -> None, or why it stayed.
+
+    ``git worktree remove`` deletes file by file; killed by its caller's timeout mid-delete (a
+    v2 tree with a big ``node_modules``) it left the worktree REGISTERED with tracked files such
+    as ``turbo.json`` and ``.husky/`` gone, shown as unstaged `` D`` and reused by the next card.
+    A rename is atomic: the tree is whole at its path or gone from it. Every
+    ``git worktree remove`` of a tree that may be big goes through here. Order:
+
+    1. refuse a locked tree (read BEFORE the rename, so it never sits under a trash name the
+       reaper deletes on sight; callers that may remove a locked tree unlock it first) and, with
+       *check_in_use*, a tree some other live process works in;
+    2. unless *force*, ``git status`` recheck (untracked counts), the dirty guard plain
+       ``worktree remove`` used to re-run, so a tree dirtied after the caller's check is kept;
+       *force* is for callers that archived the work or accept its loss, as ``--force`` did;
+    3. rename to a unique sibling (same filesystem), once more after a short pause for a
+       transient Windows handle; a name already taken is never reused (``rename`` onto an empty
+       dir would silently succeed);
+    4. ``git worktree prune`` drops the registration; a tree still registered after that is
+       renamed back and kept;
+    5. delete the trash detached (``_delete_trash_detached``), never inline.
+    """
+    wp = Path(wt_path)
+    root = str(repo_root)
+    key = os.path.normcase(os.path.realpath(wp))
+    registry = _worktree_registry(root)
+    if registry is None:
+        return "git worktree list failed"
+    if key in registry[1]:
+        return "worktree is locked"
+    if check_in_use:
+        from hermes_cli.worktree_sweep import live_process_pids
+        pids = live_process_pids([str(wp)], exclude=_related_pids()).get(str(wp))
+        if pids:
+            return f"in use by pid {', '.join(map(str, pids[:5]))}"
+    if not force:
+        status = _git(["status", "--porcelain", "--untracked-files=all"], wp, timeout=60)
+        if status.returncode != 0:
+            return (status.stderr or status.stdout or "git status failed").strip()
+        if status.stdout.strip():
+            return "tree became dirty before removal"
+    stamp = int(time.time())
+    trash = wp.with_name(f"{_TRASH_PREFIX}{wp.name}-{stamp}")
+    suffix = 0
+    while os.path.lexists(trash):
+        suffix += 1
+        trash = wp.with_name(f"{_TRASH_PREFIX}{wp.name}-{stamp}-{suffix}")
+        if suffix > 100:
+            return "no free trash name"
+    try:
+        try:
+            _rename_path(wp, trash)
+        except OSError:
+            time.sleep(0.1)
+            _rename_path(wp, trash)
+    except OSError as exc:
+        return f"rename failed: {exc}"
+    _git_quiet(["worktree", "prune"], root, timeout=60, log="worktree prune after rename")
+    after = _worktree_registry(root)
+    if after is None or key in after[0]:  # unknown counts as still registered
+        # Registration survived the prune: put the tree back untouched.
+        try:
+            _rename_path(trash, wp)
+        except OSError as exc:
+            return f"still registered and could not be restored from {trash}: {exc}"
+        return "worktree is still registered after prune"
+    _delete_trash_detached(trash)
+    return None
+
+
 def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: str) -> None:
     """Sweep the leftovers of a failed/timed-out ``git worktree add`` (fail-soft).
 
@@ -109,7 +252,7 @@ def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: str
     try:
         # Unlock first: `worktree remove --force` refuses a locked tree.
         _git_quiet(["worktree", "unlock", str(wt_path)], repo_root, timeout=15)
-        _git_quiet(["worktree", "remove", "--force", str(wt_path)], repo_root, timeout=15)
+        remove_worktree_atomically(repo_root, wt_path, force=True)
         if wt_path.exists():
             shutil.rmtree(wt_path, ignore_errors=True)
         # `remove` needs the dir; `prune` drops the admin entry when it is already gone.
@@ -1092,9 +1235,9 @@ def _reap_prune_verdicts(repo_root: str, verdicts: list, stale_work_cutoff: floa
 
         try:
             branch = _git(["branch", "--show-current"], str(entry), timeout=5).stdout.strip()
-            remove_result = _git(["worktree", "remove", str(entry), "--force"], repo_root, timeout=15)
-            if remove_result.returncode != 0:
-                logger.debug("Failed to remove worktree %s: %s", entry.name, remove_result.stderr.strip())
+            failure = remove_worktree_atomically(repo_root, entry, force=True)
+            if failure is not None:
+                logger.debug("Failed to remove worktree %s: %s", entry.name, failure)
                 continue
             if branch and verdict == "reap-keep-branch":
                 kept_branches.add(branch)

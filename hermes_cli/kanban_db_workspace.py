@@ -18,7 +18,7 @@ from typing import Optional
 from typing import TYPE_CHECKING
 import contextlib
 
-from hermes_cli.worktree_ops import release_lsp_clients
+from hermes_cli.worktree_ops import release_lsp_clients, remove_worktree_atomically
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -423,63 +423,6 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
         pass  # best-effort — never block completion
 
 
-# Sibling-name prefix of a worktree that was renamed away and awaits its delete. The
-# assistant's host reaper (worktree_sweep.retry_trash) finishes any left behind, so the
-# prefix must match its ``.reaper-trash-`` name.
-_TRASH_PREFIX = ".reaper-trash-"
-
-# Indirection so a test can make the rename fail like Windows does under a held handle.
-_rename_path = os.rename
-
-
-def _remove_worktree_atomically(repo_root: Path, wp: Path) -> Optional[str]:
-    """Remove the linked worktree ``wp`` so it is never left half-deleted -> None, or why it stayed.
-
-    ``git worktree remove`` deletes file by file; killed by a timeout mid-delete (a v2 tree
-    with a big node_modules, 60 s) it left the worktree registered with tracked files such as
-    ``turbo.json`` and ``.husky/`` gone, which showed as unstaged `` D`` and was reused by the
-    next card. A rename is atomic: the tree is whole at its path or gone from it. Order:
-
-    1. ``git status`` recheck (untracked counts), the dirty guard ``worktree remove`` used to
-       re-run at removal time, so a tree dirtied after the caller's check is kept;
-    2. rename to a sibling trash dir (same filesystem), once more after a short pause for a
-       transient Windows handle;
-    3. ``git worktree prune`` drops the registration; a worktree still registered after that
-       (locked) is renamed back and kept;
-    4. delete the trash with no timeout. A failed delete leaves only an unregistered sibling
-       that the host reaper removes; the path itself is already free.
-    """
-    status = _git(wp, "status", "--porcelain", "--untracked-files=all", timeout=60)
-    if status.returncode != 0:
-        return (status.stderr or status.stdout or "git status failed").strip()
-    if status.stdout.strip():
-        return "tree became dirty before removal"
-    trash = wp.with_name(f"{_TRASH_PREFIX}{wp.name}-{int(time.time())}")
-    try:
-        try:
-            _rename_path(wp, trash)
-        except OSError:
-            time.sleep(0.1)
-            _rename_path(wp, trash)
-    except OSError as exc:
-        return f"rename failed: {exc}"
-    _git(repo_root, "worktree", "prune", timeout=60)
-    listed = _git(repo_root, "worktree", "list", "--porcelain", timeout=60)
-    if listed.returncode != 0 or any(
-        _path_key(Path(line[len("worktree "):])) == _path_key(wp)
-        for line in listed.stdout.splitlines()
-        if line.startswith("worktree ")
-    ):
-        # Still registered (a locked worktree is never pruned): put it back untouched.
-        try:
-            _rename_path(trash, wp)
-        except OSError as exc:
-            return f"still registered and could not be restored from {trash}: {exc}"
-        return "worktree is still registered after prune (locked?)"
-    shutil.rmtree(trash, ignore_errors=True)
-    return None
-
-
 def _cleanup_worktree_workspace(
     task_id: str, path: str, branch_name: Optional[str] = None
 ) -> None:
@@ -534,9 +477,10 @@ def _cleanup_worktree_workspace(
         # timeout of ``_git`` killed it mid-delete on trees with a big node_modules,
         # leaving a REGISTERED worktree missing tracked files (turbo.json, .husky/,
         # .railway/, ...) that the next card reused as is. See
-        # ``_remove_worktree_atomically``: the tree is whole at its path or gone.
+        # ``remove_worktree_atomically``: the tree is whole at its path or gone, and its
+        # delete runs detached, so this completion path never waits on it.
         release_lsp_clients(str(worktree_path))
-        failure = _remove_worktree_atomically(repo_root, wp)
+        failure = remove_worktree_atomically(str(repo_root), wp, check_in_use=True)
         if failure is not None:
             _kb._log.warning(
                 "worktree removal failed for task %s at %s: %s", task_id, wp, failure,

@@ -11,7 +11,11 @@ remote-tracking ref. Any doubt preserves the worktree.
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -19,6 +23,29 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import worktree_ops
+
+# The real detached delete, kept before the autouse fixture below swaps it for a synchronous one.
+_REAL_DELETE_DETACHED = worktree_ops._delete_trash_detached
+
+
+@pytest.fixture(autouse=True)
+def _delete_trash_synchronously(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Run the trash delete inline so a test can assert the tree is gone; returns the paths
+    it was asked to delete. The detach itself has its own tests."""
+    deleted: list[Path] = []
+
+    def inline(trash: Path) -> None:
+        deleted.append(Path(trash))
+        shutil.rmtree(trash, ignore_errors=True)
+
+    monkeypatch.setattr(worktree_ops, "_delete_trash_detached", inline)
+    # The real scan reads every process's cwd, which the suite's home-I/O guard refuses
+    # (another process may sit in the real hermes home); the guard has its own test below.
+    from hermes_cli import worktree_sweep
+
+    monkeypatch.setattr(worktree_sweep, "live_process_pids", lambda *_a, **_k: {})
+    return deleted
 
 
 def _git(*args: str, cwd: str | None = None) -> str:
@@ -98,14 +125,14 @@ def test_cleanup_leaves_a_worktree_cwd_before_removal(
 ) -> None:
     """Windows cannot remove a worktree that is the process's current directory."""
     wt = _make_worktree(repo, "t_cwd112425")
-    real_rename = kbw._rename_path
+    real_rename = worktree_ops._rename_path
 
     def windows_rename(src: Path, dst: Path) -> None:
         if Path.cwd().is_relative_to(wt):
             raise PermissionError("Permission denied: current directory")
         real_rename(src, dst)
 
-    monkeypatch.setattr(kbw, "_rename_path", windows_rename)
+    monkeypatch.setattr(worktree_ops, "_rename_path", windows_rename)
     monkeypatch.chdir(wt)
     kbw._cleanup_worktree_workspace("t_cwd112425", str(wt))
 
@@ -135,7 +162,7 @@ def test_cleanup_retries_worktree_removal_once(
 ) -> None:
     """A brief Windows directory-handle delay gets one safe retry."""
     wt = _make_worktree(repo, "t_retry112425")
-    real_rename = kbw._rename_path
+    real_rename = worktree_ops._rename_path
     attempts = 0
 
     def delayed_rename(src: Path, dst: Path) -> None:
@@ -145,7 +172,7 @@ def test_cleanup_retries_worktree_removal_once(
             raise PermissionError("Permission denied: handle pending")
         real_rename(src, dst)
 
-    monkeypatch.setattr(kbw, "_rename_path", delayed_rename)
+    monkeypatch.setattr(worktree_ops, "_rename_path", delayed_rename)
     monkeypatch.setattr(kbw.time, "sleep", lambda _delay: None)
     kbw._cleanup_worktree_workspace("t_retry112425", str(wt))
 
@@ -175,15 +202,15 @@ def test_removal_interrupted_before_the_delete_never_leaves_a_partial_tree(
     _git("-C", str(wt), "-c", "user.email=t@example.com", "-c", "user.name=t",
          "commit", "-m", "hooks")
     _git("-C", str(wt), "push", "origin", "HEAD:refs/heads/hooks")
-    real_git = kbw._git
+    real_git = worktree_ops._git
     git_calls: list[tuple[str, ...]] = []
 
-    def spy(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProcess:
-        git_calls.append(args)
-        return real_git(repo_root, *args, timeout=timeout)
+    def spy(args, cwd, timeout=10, **kwargs):
+        git_calls.append(tuple(args))
+        return real_git(args, cwd, timeout=timeout, **kwargs)
 
-    monkeypatch.setattr(kbw, "_git", spy)
-    monkeypatch.setattr(kbw.shutil, "rmtree", lambda *_a, **_k: None)  # the process died here
+    monkeypatch.setattr(worktree_ops, "_git", spy)
+    monkeypatch.setattr(worktree_ops, "_delete_trash_detached", lambda _t: None)  # the process died here
     kbw._cleanup_worktree_workspace("t_atomic0001", str(wt))
 
     assert ("worktree", "remove") not in [call[:2] for call in git_calls]
@@ -200,12 +227,217 @@ def test_removal_deletes_the_renamed_tree(repo: Path) -> None:
     assert list((repo / ".worktrees").glob(".reaper-trash-*")) == []
 
 
-def test_locked_worktree_is_kept_whole_and_registered(repo: Path) -> None:
+def test_locked_worktree_is_kept_whole_and_never_renamed(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lock is read BEFORE the rename: a locked tree must never sit under a trash name
+    the reaper deletes on sight, not even briefly."""
     wt = _make_worktree(repo, "t_atomic0003")
     _git("-C", str(repo), "worktree", "lock", str(wt))
+    renames: list[Path] = []
+    monkeypatch.setattr(worktree_ops, "_rename_path", lambda src, dst: renames.append(src))
     kbw._cleanup_worktree_workspace("t_atomic0003", str(wt))
+    assert renames == []
     assert (wt / "README.md").exists() and _registered(repo, wt)
     assert list((repo / ".worktrees").glob(".reaper-trash-*")) == []
+
+
+def test_rename_failing_twice_keeps_the_tree_whole(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt = _make_worktree(repo, "t_atomic0004")
+    attempts: list[Path] = []
+
+    def always_busy(src: Path, dst: Path) -> None:
+        attempts.append(src)
+        raise PermissionError("Permission denied: handle held")
+
+    monkeypatch.setattr(worktree_ops, "_rename_path", always_busy)
+    monkeypatch.setattr(worktree_ops.time, "sleep", lambda _d: None)
+    why = worktree_ops.remove_worktree_atomically(str(repo), wt)
+    assert why is not None and why.startswith("rename failed")
+    assert len(attempts) == 2
+    assert (wt / "README.md").exists() and _registered(repo, wt)
+    assert list((repo / ".worktrees").glob(".reaper-trash-*")) == []
+
+
+def _keep_registration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``git worktree prune`` a no-op so the renamed tree stays registered."""
+    real_quiet = worktree_ops._git_quiet
+
+    def no_prune(args, cwd, *a, **k):
+        if list(args[:2]) == ["worktree", "prune"]:
+            return None
+        return real_quiet(args, cwd, *a, **k)
+
+    monkeypatch.setattr(worktree_ops, "_git_quiet", no_prune)
+
+
+def test_registration_surviving_prune_renames_the_tree_back(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt = _make_worktree(repo, "t_atomic0005")
+    _keep_registration(monkeypatch)
+    why = worktree_ops.remove_worktree_atomically(str(repo), wt)
+    assert why == "worktree is still registered after prune"
+    assert (wt / "README.md").exists() and _registered(repo, wt)
+    assert list((repo / ".worktrees").glob(".reaper-trash-*")) == []
+
+
+def test_rename_back_failing_reports_where_the_tree_is(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt = _make_worktree(repo, "t_atomic0006")
+    _keep_registration(monkeypatch)
+    real_rename = worktree_ops._rename_path
+    calls = 0
+
+    def second_fails(src: Path, dst: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise PermissionError("Permission denied")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(worktree_ops, "_rename_path", second_fails)
+    why = worktree_ops.remove_worktree_atomically(str(repo), wt)
+    [trash] = list((repo / ".worktrees").glob(".reaper-trash-t_atomic0006-*"))
+    assert why is not None and "could not be restored" in why and str(trash) in why
+    assert (trash / "README.md").exists()  # nothing deleted: the reaper/operator can recover it
+
+
+def test_trash_name_collision_never_reuses_an_existing_dir(
+    repo: Path, _delete_trash_synchronously: list[Path]
+) -> None:
+    """``rename`` onto an EMPTY dir silently succeeds on POSIX; a taken name must be skipped."""
+    wt = _make_worktree(repo, "t_atomic0007")
+    now = int(time.time())
+    decoys = []
+    for stamp in range(now - 1, now + 5):  # every second the helper could stamp
+        decoy = repo / ".worktrees" / f".reaper-trash-t_atomic0007-{stamp}"
+        decoy.mkdir()
+        (decoy / "keep.txt").write_text("someone else's trash\n", encoding="utf-8")
+        decoys.append(decoy)
+    assert worktree_ops.remove_worktree_atomically(str(repo), wt) is None
+    assert not wt.exists() and not _registered(repo, wt)
+    assert all((d / "keep.txt").exists() for d in decoys)
+    [deleted] = _delete_trash_synchronously
+    assert deleted not in decoys and deleted.name.startswith(".reaper-trash-t_atomic0007-")
+
+
+def test_live_process_in_the_tree_keeps_it(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    wt = _make_worktree(repo, "t_atomic0008")
+    from hermes_cli import worktree_sweep
+
+    seen: dict = {}
+
+    def fake_pids(paths, exclude=()):
+        seen["exclude"] = tuple(exclude)
+        return {str(wt): [424242]}
+
+    monkeypatch.setattr(worktree_sweep, "live_process_pids", fake_pids)
+    kbw._cleanup_worktree_workspace("t_atomic0008", str(wt))
+    assert (wt / "README.md").exists() and _registered(repo, wt)
+    assert os.getpid() in seen["exclude"]  # our own worker process never counts as a user
+
+    # Callers that already guarded (the sweep) skip the scan.
+    assert worktree_ops.remove_worktree_atomically(str(repo), wt) is None
+    assert not wt.exists()
+
+
+def test_force_removes_a_dirty_tree_but_the_default_refuses(repo: Path) -> None:
+    dirty = _make_worktree(repo, "t_atomic0009")
+    (dirty / "wip.txt").write_text("unsaved\n", encoding="utf-8")
+    assert worktree_ops.remove_worktree_atomically(str(repo), dirty) == "tree became dirty before removal"
+    assert (dirty / "wip.txt").exists()
+    # --force semantics (the sweep archived the work first): the dirty guard is waived.
+    assert worktree_ops.remove_worktree_atomically(str(repo), dirty, force=True) is None
+    assert not dirty.exists() and not _registered(repo, dirty)
+
+
+def test_sweep_archive_then_remove_uses_the_atomic_rename(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, _delete_trash_synchronously: list[Path]
+) -> None:
+    """The host sweep broke fo-submit-non-api-service-resync on 12-09 through its own timed
+    ``git worktree remove --force``; it now renames, and the dirty tree is archived first."""
+    from hermes_cli.worktree_sweep import archive_then_remove
+
+    wt = _make_worktree(repo, "lane-sweep0001")
+    (wt / "wip.txt").write_text("archived, then removed\n", encoding="utf-8")
+    real_git = worktree_ops._git
+    calls: list[tuple[str, ...]] = []
+
+    def spy(args, cwd, timeout=10, **kwargs):
+        calls.append(tuple(args))
+        return real_git(args, cwd, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(worktree_ops, "_git", spy)
+    ref, _kept, removed, why = archive_then_remove(
+        str(repo), str(wt), reason="test", max_untracked_mb=1, unlock=False, keep_branch=True)
+    assert removed and why is None and ref.startswith("refs/hermes/archive/")
+    assert not wt.exists() and not _registered(repo, wt)
+    assert ("worktree", "remove") not in [call[:2] for call in calls]
+    assert [d.name.startswith(".reaper-trash-lane-sweep0001-") for d in _delete_trash_synchronously] == [True]
+
+
+def test_complete_task_returns_before_the_delete_finishes(
+    kanban_home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The unbounded delete runs detached: ``kanban_complete`` only pays for the rename."""
+    delete_started: list[Path] = []
+    monkeypatch.setattr(worktree_ops, "_delete_trash_detached", delete_started.append)
+    with kbc.connect_closing() as conn:
+        tid, wt = _worktree_task(conn, repo)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
+        assert kb.claim_task(conn, tid, claimer="worker") is not None
+        assert kb.complete_task(conn, tid, summary="done")
+    assert not wt.exists() and not _registered(repo, wt)
+    [trash] = delete_started
+    assert (trash / "README.md").exists()  # complete_task returned with the delete still pending
+
+
+def test_detached_delete_removes_the_tree_off_the_callers_path(tmp_path: Path) -> None:
+    trash = tmp_path / ".reaper-trash-big-1"
+    (trash / "node_modules" / "dep").mkdir(parents=True)
+    (trash / "node_modules" / "dep" / "index.js").write_text("x\n", encoding="utf-8")
+    _REAL_DELETE_DETACHED(trash)
+    deadline = time.monotonic() + 30
+    while trash.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not trash.exists()
+
+
+def test_detached_delete_falls_back_to_a_thread_when_it_cannot_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_spawn(*_a, **_k):
+        raise OSError("cannot fork")
+
+    monkeypatch.setattr(worktree_ops.subprocess, "Popen", no_spawn)
+    trash = tmp_path / ".reaper-trash-big-2"
+    (trash / "a").mkdir(parents=True)
+    _REAL_DELETE_DETACHED(trash)
+    deadline = time.monotonic() + 30
+    while trash.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not trash.exists()
+
+
+def test_no_caller_runs_a_timed_git_worktree_remove() -> None:
+    """Every removal of a possibly big tree goes through ``remove_worktree_atomically``: a
+    ``git worktree remove`` under a subprocess timeout is what half-deleted v2 trees.
+    ``web_git`` (a user's explicit UI action, no timeout) and the subagent's own tiny scratch
+    tree are the only direct callers left."""
+    root = Path(__file__).resolve().parents[2]
+    allowed = {"hermes_cli/web_git.py", "tools/subagent_worktree.py"}
+    offenders = []
+    for path in [root / "cli.py", *(root / "hermes_cli").glob("*.py"), *(root / "tools").glob("*.py")]:
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if rel not in allowed and re.search(r'"worktree",\s*"remove"', text):
+            offenders.append(rel)
+    assert offenders == []
 
 
 def test_dirty_worktree_preserved(repo: Path) -> None:
