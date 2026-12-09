@@ -97,3 +97,6 @@ def test_all_head_checks_policy_blocks_a_skip_beside_a_failure(gh):
     gh(runs=_docs_only_runs(lint="failure"))
     receipt = collect_acceptance("acme/repo", PR)
     assert not receipt["ok"]
+    # The failed lint blocks on its own; pin the skip rule too: build must stay `infra`.
+    by_name = {c["name"]: c["classification"] for c in receipt["checks"]}
+    assert by_name["build"] == "infra" and by_name["lint"] == "failure"
