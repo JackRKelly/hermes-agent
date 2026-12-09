@@ -94,6 +94,7 @@ def test_free_plan_repo_without_rulesets_accepts_green_exact_head_checks(gh):
 @pytest.mark.parametrize("conclusion,expected", [
     ("failure", "failure"), ("pending", "pending"), ("cancelled", "infra"), ("skipped", "infra")])
 def test_without_required_checks_every_head_check_must_pass(gh, conclusion, expected):
+    # `skipped` here has no check_suite, so it fails closed as infra.
     gh(runs=[_run("success", "lint", rid=1), _run(conclusion, "test", rid=2)])
     receipt = collect_acceptance("acme/repo", PR)
     assert not receipt["ok"] and receipt["classification"] == expected
