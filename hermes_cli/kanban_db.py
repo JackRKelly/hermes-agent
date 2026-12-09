@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
+# Imported at module top (not lazily) so OverrideRefused keeps one class identity per kanban_db load.
+from hermes_cli.kanban_override_policy import check_override, require_override
 from toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
@@ -1193,7 +1195,6 @@ def create_task(
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
     # Policy gate (default off): refuse a disallowed provider/model for this assignee.
-    from hermes_cli.kanban_override_policy import require_override
     require_override(assignee, model_override, provider_override)
     if not title or not title.strip():
         raise ValueError("title is required")
@@ -1495,7 +1496,6 @@ def drop_stale_override(
 ) -> bool:
     """Clear the card's override and record ``model_override_refused`` when the policy
     refuses it for ``assignee``. Caller holds the write txn. Returns True when cleared."""
-    from hermes_cli.kanban_override_policy import check_override
     row = conn.execute(
         "SELECT model_override, provider_override FROM tasks WHERE id = ?", (task_id,)
     ).fetchone()
@@ -1520,7 +1520,6 @@ def set_model_override(
     Allowed while ``running``: it applies on the NEXT dispatch, which is the
     rate-limit-recovery flow (set, then reclaim/retry)."""
     model, provider = _validate_model_override(model, provider)
-    from hermes_cli.kanban_override_policy import require_override
     row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
     require_override(row["assignee"] if row else None, model, provider)
     return _set_task_override(
