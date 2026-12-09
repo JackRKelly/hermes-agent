@@ -397,6 +397,13 @@ async function removeWorktree(repoPath, worktreePath, options, gitBin) {
     throw gitError(`'${resolvedTree}' is not a working tree`)
   }
 
+  // `realKey` resolves a symlink to the tree it points at, so a link to a linked worktree passes
+  // the check above, but the rename would move the LINK and the registration would survive the
+  // prune. Refuse it by name; the caller can pass the real path.
+  if (fs.lstatSync(resolvedTree).isSymbolicLink()) {
+    throw gitError(`worktree path is a symlink, pass its real path (${key}): ${resolvedTree}`)
+  }
+
   if (trees[index].locked) {
     throw gitError(`cannot remove a locked working tree: ${resolvedTree}`)
   }
@@ -419,11 +426,17 @@ async function removeWorktree(repoPath, worktreePath, options, gitBin) {
     fs.renameSync(resolvedTree, trash)
   }
 
-  // Any failure after the rename (prune or the re-list throwing, or the registration surviving
-  // the prune) must put the tree back, or it is stranded under a trash name with a dangling
-  // registration.
+  // Any failure after the rename must put the tree back. What the registration looks like then
+  // depends on how far we got:
+  // - the prune failed, or the registration survived it: the tree is restored whole and still
+  //   registered;
+  // - the re-list failed after a successful prune: the registration may already be dropped, so
+  //   the restored tree can be UNREGISTERED (nothing lost; `git worktree repair` re-registers it).
+  let pruned = false
+
   try {
     await runGit(gitBin, ['worktree', 'prune'], root)
+    pruned = true
 
     const stillRegistered = parseWorktrees(await runGit(gitBin, ['worktree', 'list', '--porcelain'], root)).some(
       tree => realKey(tree.path) === key
@@ -433,7 +446,26 @@ async function removeWorktree(repoPath, worktreePath, options, gitBin) {
       throw gitError(`worktree is still registered after prune: ${resolvedTree}`)
     }
   } catch (err) {
-    fs.renameSync(trash, resolvedTree)
+    const reason = err instanceof Error ? err.message : String(err)
+    // Only the re-list throwing leaves the registration unknown; our own "still registered" error does not.
+    const unknown = pruned && !/still registered after prune/.test(reason)
+
+    try {
+      fs.renameSync(trash, resolvedTree)
+    } catch (restoreErr) {
+      const why = restoreErr instanceof Error ? restoreErr.message : String(restoreErr)
+
+      throw gitError(
+        `${unknown ? 'registration unknown' : 'still registered'} and could not be restored from ${trash}: ${why} (original error: ${reason})`
+      )
+    }
+
+    if (unknown) {
+      throw gitError(
+        `could not confirm the registration after prune (${reason}); the tree is back at ${resolvedTree} but may no longer be registered (\`git worktree repair ${resolvedTree}\` re-registers it)`
+      )
+    }
+
     throw err
   }
 
