@@ -149,8 +149,13 @@ Every former god file is a **facade** (public entry points + the names other pac
 
 ChatGPT/Codex app, Gemini and other non-crew agents never install into `~/.hermes` or the live
 checkout and never merge. Push a branch, open the PR and stop: `crew-pilot-claude-reviewer` reviews
-it and a Merge + install card lands it. Card model overrides are policed by the optional
-`kanban.override_policy` in the root `config.yaml` (`hermes_cli/kanban_override_policy.py`).
+it and a Merge + install card lands it. Intent: Claude only, no GPT, Codex or Gemini, for every
+assignee (builders and reviewers). Set the optional `kanban.override_policy.allowed_providers` in the
+root `config.yaml` (default off; the config-only `per_assignee` pairs are empty by default, so no
+assignee is exempt) and a card model override on any other provider is refused at
+create/set-model, dropped on every handoff (review, changes, reopen, reassign, specify, decompose,
+default assignee) and again at dispatch with a `model_override_refused` event
+(`hermes_cli/kanban_override_policy.py`).
 
 ## Routing Table — working in X → read X/AGENTS.md
 

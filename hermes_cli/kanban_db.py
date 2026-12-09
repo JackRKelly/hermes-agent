@@ -3377,6 +3377,9 @@ def request_review(
                 return _ret(
                     False, "task is not in running/ready (or expected_run_id did not match the current run)",
                 )
+            if reviewer is not None:
+                # The incident path: a builder's non-Claude pin must not follow the card to the reviewer.
+                drop_stale_override(conn, task_id, reviewer, source="request_review")
             if isinstance(metadata, dict):
                 staged_copies = _stage_completion_artifacts(
                     conn, task_id, metadata, now, uploaded_by="kanban_request_review",
@@ -3474,6 +3477,7 @@ def request_changes(
         )
         if cur.rowcount != 1:
             return False, "task changed during review handoff"
+        drop_stale_override(conn, task_id, implementer, source="request_changes")
         run_id = _end_run(
             conn, task_id, outcome="changes_requested", status=new_status, summary=reason,
         )
@@ -3635,6 +3639,8 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
+        if implementer:
+            drop_stale_override(conn, task_id, implementer, source="reopen_review")
         payload: dict[str, Any] = {"status": new_status}
         if implementer:
             payload["implementer"] = implementer
@@ -3779,6 +3785,8 @@ def specify_triage_task(
         )
         if cur.rowcount != 1:
             return False
+        if "assignee" in changed_fields:
+            drop_stale_override(conn, task_id, assignee, source="specify")
         if changed_fields and author and author.strip():
             # Not add_comment (own txn + 'commented' event); 'specified' below records it.
             _insert_comment(

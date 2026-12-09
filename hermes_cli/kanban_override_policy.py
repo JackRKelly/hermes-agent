@@ -11,11 +11,17 @@ spawned the reviewer on it. The policy lives in the ROOT home ``config.yaml``
     kanban:
       override_policy:
         allowed_providers: [claude-subscription-directsdk-experimental]  # any model
-        per_assignee:                       # extra exact provider -> model pairs
-          crew-pilot-claude-builder: {openai-codex: gpt-6.2-astra}
+        per_assignee:                       # optional, config-only: exact provider -> model pairs
+          some-profile: {some-provider: some-model}
+
+Claude only by default, for EVERY assignee (builders included): nothing in code
+exempts a pool. With ``per_assignee`` empty or absent every assignee is refused any
+non-Claude override; which pairs (if any) are listed is a config decision. A pair
+belongs to ITS assignee only: it is checked against the NEW assignee on every
+handoff, so it never travels with the card.
 
 One function, :func:`check_override`, is the single decision point; the create,
-set-model, reassign and dispatch entry points all call it.
+set-model, every handoff/reassign writer and dispatch all call it.
 
 A model-only override (no provider) keeps the assignee profile's own provider, so
 it cannot switch vendor and is allowed.
@@ -44,6 +50,7 @@ class OverridePolicy:
     """Parsed ``kanban.override_policy``. ``malformed`` means fail closed."""
 
     allowed_providers: frozenset[str] = frozenset()
+    # assignee -> {provider -> model}, all lowercased (matching is case-insensitive).
     per_assignee: dict[str, dict[str, str]] = field(default_factory=dict)
     malformed: bool = False
 
@@ -74,9 +81,9 @@ def load_policy() -> Optional[OverridePolicy]:
     if not isinstance(block, dict):
         return _malformed("kanban.override_policy must be a mapping")
     allowed = block.get("allowed_providers", [])
-    per = block.get("per_assignee", {})
     if not isinstance(allowed, list) or not all(isinstance(p, str) and p.strip() for p in allowed):
         return _malformed("allowed_providers must be a list of provider names")
+    per = block.get("per_assignee") or {}
     if not isinstance(per, dict):
         return _malformed("per_assignee must be a mapping")
     parsed: dict[str, dict[str, str]] = {}
@@ -85,7 +92,7 @@ def load_policy() -> Optional[OverridePolicy]:
             isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip() for k, v in pairs.items()
         ):
             return _malformed(f"per_assignee[{assignee!r}] must map provider -> model")
-        parsed[_norm(assignee)] = {_norm(k): v.strip() for k, v in pairs.items()}
+        parsed[_norm(assignee)] = {_norm(k): _norm(v) for k, v in pairs.items()}
     return OverridePolicy(frozenset(_norm(p) for p in allowed), parsed)
 
 
@@ -121,7 +128,7 @@ def check_override(
     if policy.malformed:
         if prov.startswith(_CLAUDE_PREFIX):
             return None
-    elif prov in policy.allowed_providers or policy.per_assignee.get(who, {}).get(prov) == model.strip():
+    elif prov in policy.allowed_providers or policy.per_assignee.get(who, {}).get(prov) == _norm(model):
         return None
     return (f"model override {provider}:{model} is not allowed for assignee "
             f"{assignee or '(unassigned)'}: allowed {_allowed_text(policy, who)}")
