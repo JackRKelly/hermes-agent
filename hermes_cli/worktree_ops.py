@@ -145,11 +145,14 @@ def _related_pids() -> tuple:
     pids = {os.getpid()}
     try:
         import psutil
+    except ImportError:
+        return tuple(pids)  # no psutil on this platform: only our own pid is excluded
+    try:
         me = psutil.Process()
         pids.update(p.pid for p in me.parents())
         pids.update(p.pid for p in me.children(recursive=True))
-    except Exception:
-        pass  # psutil missing/denied: only our own pid is excluded
+    except (psutil.Error, OSError) as exc:  # denied or raced away: keep what we have
+        logger.debug("related-pid scan incomplete (%s)", exc)
     return tuple(pids)
 
 
@@ -169,14 +172,17 @@ def _delete_trash_detached(trash: Path) -> None:
     if sys.platform == "win32":
         kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | NEW_PROCESS_GROUP
     else:
+        # detached-spawn: ok — must outlive its owner: a worker exits right after kanban_complete, and the child only deletes one renamed, already-unregistered trash dir, then exits
         kwargs["start_new_session"] = True
     try:
         subprocess.Popen([sys.executable, "-I", "-c", _RMTREE_SNIPPET, str(trash)], **kwargs)
         return
     except (OSError, ValueError) as exc:
         logger.debug("detached delete of %s unavailable (%s); using a thread", trash, exc)
-    threading.Thread(target=shutil.rmtree, args=(trash,), kwargs={"ignore_errors": True},
-                     daemon=True, name="worktree-trash-delete").start()
+    from agent.memory_provider import spawn_context_thread
+
+    spawn_context_thread(shutil.rmtree, name="worktree-trash-delete", args=(trash,),
+                         kwargs={"ignore_errors": True}).start()
 
 
 def remove_worktree_atomically(repo_root: str, wt_path, *, force: bool = False,
