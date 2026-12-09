@@ -62,6 +62,8 @@ def test_older_failure_still_blocks_beside_a_newer_pass_in_another_suite(gh):
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("only", ["skipped", "cancelled"])
 def test_lone_skipped_or_cancelled_required_check_blocks(gh, only):
+    # These runs carry no check_suite, so a lone skip fails closed (a skip inside a clean
+    # suite passes: test_kanban_pr_acceptance_filter_skip.py); cancelled always blocks.
     gh(protection=REQUIRED, runs=[_run(only, "lint", rid=1), _run("success", "build", rid=2)])
     receipt = collect_acceptance("acme/repo", PR)
     assert not receipt["ok"] and receipt["classification"] == "infra"

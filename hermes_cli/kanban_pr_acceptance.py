@@ -225,23 +225,56 @@ def _ruleset_required_checks(repo: str, branch: str, profile_home: str | None) -
 # workflow) reports every job name again, and GitHub's ``filter=latest`` keeps the
 # newest run per check suite, so both copies arrive. The duplicate's jobs are usually
 # conditioned off and conclude skipped/neutral. Such a twin never undoes a pass of the
-# same name at the exact head; alone, it still blocks (nothing actually passed).
+# same name at the exact head.
 # Only conclusions that mean "did not run" belong here: cancelled, timed_out,
 # action_required and failure mean a run started and did not pass, so a pass in
 # another suite never excuses them (a concurrency cancel-in-progress twin included).
 _DUPLICATE_SAFE = frozenset({"skipped", "neutral"})
+# A lone ``skipped`` check (no passing same-name twin) is a job a workflow ``if:`` or
+# path filter turned off, e.g. ``build`` on a docs-only PR. GitHub counts a skipped
+# required check as passing, so it passes here too (classification ``skipped``) unless
+# its own check suite holds a sibling run that did not finish cleanly: a job skipped
+# because a ``needs:`` job failed or was cancelled sits beside that failure, so the
+# skip was for a bad reason and keeps blocking. Fail closed without a suite id.
+# ``neutral`` gets no such pass; it only has the same-name upgrade above.
+_CLEAN_SIBLING = frozenset({"success", "skipped", "neutral"})
 # Per-check classifications that let the card complete; anything else blocks.
-_PASSING = frozenset({"success", "superseded"})
+_PASSING = frozenset({"success", "superseded", "skipped"})
 
 
-def _record_group(receipt: dict, name: str, checks: list[dict], sha: str) -> list[str]:
+def _suite_index(runs: list) -> dict:
+    """check_suite id -> [(run id, state)] for every head run; state is the conclusion,
+    or ``pending`` while the run has not completed."""
+    suites: dict = {}
+    for run in runs:
+        suite_id = (run.get("check_suite") or {}).get("id")
+        if suite_id is not None:
+            state = run.get("conclusion") if run.get("status") == "completed" else "pending"
+            suites.setdefault(suite_id, []).append((run["id"], state))
+    return suites
+
+
+def _skipped_by_filter(check: dict, suites: dict) -> bool:
+    """True for a skipped check run whose check suite has no unclean sibling."""
+    suite_id = (check.get("check_suite") or {}).get("id")
+    if suite_id is None:
+        return False
+    return all(state in _CLEAN_SIBLING for rid, state in suites.get(suite_id, ()) if rid != check["id"])
+
+
+def _record_group(receipt: dict, name: str, checks: list[dict], sha: str, suites: dict) -> list[str]:
     """Record every check reported under ``name`` and return their classifications.
 
-    ``checks`` are check runs (they carry ``conclusion``) or legacy statuses (``state``).
-    The only upgrade is ``infra`` -> ``superseded`` for a skipped/neutral check when
-    another check of the same name passed at ``sha``. Every other classification
-    stands as is, whatever the run order: a failure, cancelled, timed_out or
-    action_required check blocks even when an older or newer same-name run passed
+    ``checks`` are check runs (they carry ``conclusion``) or legacy statuses (``state``);
+    ``suites`` is :func:`_suite_index` of all runs at ``sha``. Two upgrades exist, both
+    only from ``infra`` and only for a completed ``skipped``/``neutral`` check:
+    ``superseded`` when another check of the same name passed at ``sha``, and (``skipped``
+    runs only) ``skipped`` when a workflow filter turned it off, i.e. its check suite has
+    no sibling that is anything but success/skipped/neutral (failure, cancelled, timed_out,
+    action_required, stale or still running). GitHub treats a skipped required check as
+    passing; a bad sibling means it was skipped for a bad reason. Every other
+    classification stands as is, whatever the run order: a failure, cancelled, timed_out
+    or action_required check blocks even when an older or newer same-name run passed
     (fail closed; re-running the failed job replaces it in its own suite, which
     ``filter=latest`` then reports instead). Stale and pending checks never upgrade.
     """
@@ -253,8 +286,11 @@ def _record_group(receipt: dict, name: str, checks: list[dict], sha: str) -> lis
     passed = any(c == "success" for _, _, c in classified)
     result = []
     for check, outcome, classification in classified:
-        if passed and classification == "infra" and outcome in _DUPLICATE_SAFE:
-            classification = "superseded"
+        if classification == "infra" and outcome in _DUPLICATE_SAFE:
+            if passed:
+                classification = "superseded"
+            elif outcome == "skipped" and "conclusion" in check and _skipped_by_filter(check, suites):
+                classification = "skipped"
         receipt["checks"].append({"name": name, "id": check["id"],
             "url": check.get("html_url") or check.get("target_url"),
             "head_sha": check.get("head_sha", check.get("sha")),
@@ -265,6 +301,7 @@ def _record_group(receipt: dict, name: str, checks: list[dict], sha: str) -> lis
 
 def _required_outcomes(required: set, runs: list, statuses: list, sha: str, receipt: dict) -> list:
     outcomes = []
+    suites = _suite_index(runs)
     for context, app_id in sorted(required, key=str):
         matching = [r for r in runs if r["name"] == context and
                     (app_id in (None, -1) or r["app"]["id"] == app_id)]
@@ -274,7 +311,7 @@ def _required_outcomes(required: set, runs: list, statuses: list, sha: str, rece
         if not selected:
             outcomes.append("missing")
             receipt["checks"].append({"name": context, "classification": "missing", "head_sha": sha})
-        outcomes += _record_group(receipt, context, selected, sha)
+        outcomes += _record_group(receipt, context, selected, sha, suites)
     return outcomes
 
 
@@ -287,9 +324,10 @@ def _all_head_outcomes(runs: list, statuses: list, sha: str, receipt: dict) -> l
     by_name: dict = {}
     for run in runs:
         by_name.setdefault(run["name"], []).append(run)
-    outcomes = [x for name, group in by_name.items() for x in _record_group(receipt, name, group, sha)]
+    suites = _suite_index(runs)
+    outcomes = [x for name, group in by_name.items() for x in _record_group(receipt, name, group, sha, suites)]
     for context, status in sorted(latest.items()):
-        outcomes += _record_group(receipt, context, [status], sha)
+        outcomes += _record_group(receipt, context, [status], sha, suites)
     return outcomes
 
 
