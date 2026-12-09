@@ -112,8 +112,10 @@ _RMTREE_SNIPPET = "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=
 
 
 def _worktree_registry(repo_root: str) -> Optional[tuple]:
-    """``(registered, locked)`` resolved path sets from ``git worktree list --porcelain`` of
-    *repo_root*, or None when git cannot say (callers then keep the tree)."""
+    """``(registered, locked, main)`` from ``git worktree list --porcelain`` of *repo_root*:
+    resolved path sets of every registered tree and of the locked ones, and the resolved path
+    of the main working tree (git lists it first). None when git cannot say (callers then
+    keep the tree)."""
     try:
         listed = _git(["worktree", "list", "--porcelain"], repo_root, timeout=30)
     except (OSError, subprocess.SubprocessError):
@@ -122,14 +124,17 @@ def _worktree_registry(repo_root: str) -> Optional[tuple]:
         return None
     registered: set = set()
     locked: set = set()
+    main: Optional[str] = None
     current: Optional[str] = None
     for line in listed.stdout.splitlines():
         if line.startswith("worktree "):
             current = os.path.normcase(os.path.realpath(line[len("worktree "):]))
             registered.add(current)
+            if main is None:
+                main = current
         elif line.startswith("locked") and current is not None:
             locked.add(current)
-    return registered, locked
+    return registered, locked, main
 
 
 def _related_pids() -> tuple:
@@ -181,6 +186,8 @@ def remove_worktree_atomically(repo_root: str, wt_path, *, force: bool = False,
     A rename is atomic: the tree is whole at its path or gone from it. Every
     ``git worktree remove`` of a tree that may be big goes through here. Order:
 
+    0. refuse a path that is not a registered linked worktree (a subdirectory, the main
+       checkout, an unregistered dir), as plain ``git worktree remove`` did;
     1. refuse a locked tree (read BEFORE the rename, so it never sits under a trash name the
        reaper deletes on sight; callers that may remove a locked tree unlock it first) and, with
        *check_in_use*, a tree some other live process works in;
@@ -200,6 +207,11 @@ def remove_worktree_atomically(repo_root: str, wt_path, *, force: bool = False,
     registry = _worktree_registry(root)
     if registry is None:
         return "git worktree list failed"
+    # Plain `git worktree remove` refused a path that is not a linked worktree ("is not a
+    # working tree"); a rename-first removal must too, or a caller handing in a user-supplied
+    # path (the dashboard route) could rename away a subdirectory or the main checkout itself.
+    if key not in registry[0] or key == registry[2]:
+        return "not a linked worktree of this repository"
     if key in registry[1]:
         return "worktree is locked"
     if check_in_use:

@@ -433,10 +433,12 @@ def test_no_caller_runs_a_timed_git_worktree_remove() -> None:
     root = Path(__file__).resolve().parents[2]
     allowed = {"tools/subagent_worktree.py"}
     offenders = []
-    for path in [root / "cli.py", *(root / "hermes_cli").glob("*.py"), *(root / "tools").glob("*.py")]:
+    # The desktop app's local removal (apps/desktop/electron) runs git under a 30 s timeout too.
+    desktop = [p for p in (root / "apps" / "desktop" / "electron").glob("*.ts") if ".test." not in p.name]
+    for path in [root / "cli.py", *(root / "hermes_cli").glob("*.py"), *(root / "tools").glob("*.py"), *desktop]:
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
-        if rel not in allowed and re.search(r'"worktree",\s*"remove"', text):
+        if rel not in allowed and re.search(r"""["']worktree["'],\s*["']remove["']""", text):
             offenders.append(rel)
     assert offenders == []
 
@@ -473,6 +475,34 @@ def test_web_git_worktree_remove_never_runs_timed_git_remove(
     monkeypatch.setattr(web_git, "_git", guard)
     web_git.worktree_remove(str(repo), str(wt), False)
     assert not wt.exists()
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_helper_refuses_paths_that_are_not_linked_worktrees(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force: bool
+) -> None:
+    """The dashboard hands in a user-supplied path. Plain ``git worktree remove`` refused a
+    subdirectory of the main checkout, the main checkout and an unregistered dir ("is not a
+    working tree"); the rename-first helper must too, never even renaming them."""
+    from hermes_cli import web_git
+
+    (repo / "sub").mkdir()
+    (repo / "sub" / "f.txt").write_text("tracked\n", encoding="utf-8")
+    _git("-C", str(repo), "add", "sub/f.txt")
+    _git("-C", str(repo), "commit", "-m", "sub")
+    stray = tmp_path / "stray"
+    stray.mkdir()
+    renames: list[Path] = []
+    monkeypatch.setattr(worktree_ops, "_rename_path", lambda src, dst: renames.append(src))
+
+    for path in (repo / "sub", repo, stray):
+        failure = worktree_ops.remove_worktree_atomically(str(repo), path, force=force)
+        assert failure and "not a linked worktree" in failure
+        with pytest.raises(RuntimeError):
+            web_git.worktree_remove(str(repo), str(path), force)
+    assert renames == []
+    assert (repo / "sub" / "f.txt").exists() and (repo / "README.md").exists() and stray.exists()
+    assert _git("-C", str(repo), "status", "--porcelain").strip() == ""
 
 
 def test_dirty_worktree_preserved(repo: Path) -> None:

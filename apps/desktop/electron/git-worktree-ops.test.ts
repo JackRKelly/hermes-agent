@@ -12,6 +12,7 @@ import {
   listBaseBranches,
   listBranches,
   parseWorktrees,
+  removeWorktree,
   sanitizeBranch,
   switchBranch
 } from './git-worktree-ops'
@@ -627,5 +628,119 @@ test('switchBranch: repo dir still validates the branch name and switches', asyn
     assert.deepEqual(result, { branch: 'main' })
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// A throwaway repo with one linked worktree; `git` runs in the main checkout.
+function repoWithWorktree() {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-rm-')))
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd }).toString().trim()
+
+  git(dir, 'init', '-b', 'main')
+  git(dir, 'config', 'user.email', 't@example.com')
+  git(dir, 'config', 'user.name', 'test')
+  fs.mkdirSync(path.join(dir, 'sub'))
+  fs.writeFileSync(path.join(dir, 'sub', 'f.txt'), 'tracked\n')
+  fs.writeFileSync(path.join(dir, '.gitignore'), 'node_modules\n')
+  git(dir, 'add', '.')
+  git(dir, 'commit', '-m', 'root')
+
+  const tree = path.join(dir, '.worktrees', 'wt')
+
+  git(dir, 'worktree', 'add', '-b', 'wt', tree)
+
+  return { dir, tree, git }
+}
+
+test('removeWorktree: renames first, unregisters, and deletes the leftover in the background', async () => {
+  const { dir, tree, git } = repoWithWorktree()
+
+  try {
+    fs.mkdirSync(path.join(tree, 'node_modules', 'dep'), { recursive: true })
+    fs.writeFileSync(path.join(tree, 'node_modules', 'dep', 'index.js'), 'x\n')
+
+    const result = await removeWorktree(dir, tree, {}, 'git')
+
+    assert.equal(result.removed, tree)
+    assert.ok(!fs.existsSync(tree))
+    assert.ok(!git(dir, 'worktree', 'list', '--porcelain').includes(tree))
+
+    const trashDir = path.join(dir, '.worktrees')
+
+    for (let i = 0; i < 100 && fs.readdirSync(trashDir).length > 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+
+    assert.deepEqual(fs.readdirSync(trashDir), [])
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('removeWorktree: a dirty tree is kept without force and removed with it', async () => {
+  const { dir, tree } = repoWithWorktree()
+
+  try {
+    fs.writeFileSync(path.join(tree, 'wip.txt'), 'uncommitted\n')
+    await assert.rejects(() => removeWorktree(dir, tree, {}, 'git'), /use --force/)
+    assert.ok(fs.existsSync(path.join(tree, 'wip.txt')))
+
+    await removeWorktree(dir, tree, { force: true }, 'git')
+    assert.ok(!fs.existsSync(tree))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('removeWorktree: refuses the main checkout, a subdirectory of it and an unregistered dir', async () => {
+  const { dir } = repoWithWorktree()
+  const stray = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-stray-'))
+
+  try {
+    for (const target of [dir, path.join(dir, 'sub'), stray]) {
+      for (const force of [false, true]) {
+        await assert.rejects(() => removeWorktree(dir, target, { force }, 'git'), /not a working tree/)
+      }
+    }
+
+    assert.ok(fs.existsSync(path.join(dir, 'sub', 'f.txt')))
+    assert.ok(fs.existsSync(stray))
+    assert.equal(fs.readdirSync(dir).filter(name => name.startsWith('.reaper-trash-')).length, 0)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(stray, { recursive: true, force: true })
+  }
+})
+
+test('removeWorktree: a locked tree is kept whole and never renamed', async () => {
+  const { dir, tree, git } = repoWithWorktree()
+
+  try {
+    git(dir, 'worktree', 'lock', tree)
+    await assert.rejects(() => removeWorktree(dir, tree, { force: true }, 'git'), /locked/)
+    assert.ok(fs.existsSync(path.join(tree, 'sub', 'f.txt')))
+    assert.deepEqual(
+      fs.readdirSync(path.join(dir, '.worktrees')).filter(name => name.startsWith('.reaper-trash-')),
+      []
+    )
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('removeWorktree: never runs a timed `git worktree remove`', async () => {
+  const { dir, tree } = repoWithWorktree()
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-gitbin-'))
+  const guard = path.join(bin, 'git')
+
+  // Any `worktree remove` call (killed by runGit's 30 s timeout it half-deletes a big tree) fails.
+  fs.writeFileSync(guard, '#!/bin/sh\nif [ "$1" = worktree ] && [ "$2" = remove ]; then echo "timed remove" >&2; exit 1; fi\nexec git "$@"\n'.replace('exec git', `exec ${execFileSync('which', ['git']).toString().trim()}`), { mode: 0o755 })
+
+  try {
+    await removeWorktree(dir, tree, {}, guard)
+    assert.ok(!fs.existsSync(tree))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(bin, { recursive: true, force: true })
   }
 })

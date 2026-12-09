@@ -381,16 +381,92 @@ async function removeWorktree(repoPath, worktreePath, options, gitBin) {
   const resolvedRepo = resolveRequestedPathForIpc(repoPath, { purpose: 'Worktree remove (repo)' })
   const resolvedTree = resolveRequestedPathForIpc(worktreePath, { purpose: 'Worktree remove (tree)' })
   const root = await mainRoot(gitBin, resolvedRepo)
-  const args = ['worktree', 'remove']
+  const force = Boolean(options && options.force)
 
-  if (options && options.force) {
-    args.push('--force')
+  // A plain `git worktree remove` runs under runGit's 30 s timeout. On a big tree (a
+  // checkout with a multi-GB node_modules) the timeout kills git mid-delete and leaves the
+  // worktree registered with tracked files such as turbo.json and .husky/ gone. So rename the
+  // tree away first (atomic, same filesystem), prune its registration, and delete the
+  // leftover in the background: the tree is whole at its path or gone from it.
+  const trees = parseWorktrees(await runGit(gitBin, ['worktree', 'list', '--porcelain'], root))
+  const key = realKey(resolvedTree)
+  const index = trees.findIndex(tree => realKey(tree.path) === key)
+
+  // Plain `git worktree remove` refused these, so the rename must too.
+  if (index < 1) {
+    throw gitError(`'${resolvedTree}' is not a working tree`)
   }
 
-  args.push(resolvedTree)
-  await runGit(gitBin, args, root)
+  if (trees[index].locked) {
+    throw gitError(`cannot remove a locked working tree: ${resolvedTree}`)
+  }
+
+  if (!force) {
+    const status = await runGit(gitBin, ['status', '--porcelain', '--untracked-files=all'], resolvedTree)
+
+    if (status.trim()) {
+      throw gitError(`'${resolvedTree}' contains modified or untracked files, use --force to delete it`)
+    }
+  }
+
+  const trash = freeTrashPath(resolvedTree)
+
+  fs.renameSync(resolvedTree, trash)
+  await runGit(gitBin, ['worktree', 'prune'], root)
+
+  const stillRegistered = parseWorktrees(await runGit(gitBin, ['worktree', 'list', '--porcelain'], root)).some(
+    tree => realKey(tree.path) === key
+  )
+
+  if (stillRegistered) {
+    // Registration survived the prune: put the tree back untouched.
+    fs.renameSync(trash, resolvedTree)
+    throw gitError(`worktree is still registered after prune: ${resolvedTree}`)
+  }
+
+  // Nobody waits on the delete; a failure leaves an unregistered `.reaper-trash-*` sibling
+  // that the host reaper removes.
+  void fs.promises.rm(trash, { recursive: true, force: true }).catch(() => undefined)
 
   return { removed: resolvedTree }
+}
+
+// Sibling-name prefix of a worktree renamed away and awaiting its delete; the host reaper
+// (`worktree_sweep.retry_trash`) and the Python `remove_worktree_atomically` use the same one.
+const TRASH_PREFIX = '.reaper-trash-'
+
+function gitError(message: string) {
+  const error = new Error(message) as Error & { stderr?: string }
+
+  error.stderr = message
+
+  return error
+}
+
+function realKey(p: string) {
+  try {
+    return fs.realpathSync(p)
+  } catch {
+    return path.resolve(p)
+  }
+}
+
+// A sibling of the tree that does not exist yet: renaming onto an empty dir would succeed
+// silently, so a taken name is skipped.
+function freeTrashPath(tree: string) {
+  const stamp = Math.floor(Date.now() / 1000)
+  const base = path.join(path.dirname(tree), `${TRASH_PREFIX}${path.basename(tree)}-${stamp}`)
+  let candidate = base
+
+  for (let n = 1; fs.existsSync(candidate); n += 1) {
+    if (n > 100) {
+      throw gitError('no free trash name')
+    }
+
+    candidate = `${base}-${n}`
+  }
+
+  return candidate
 }
 
 // List the branches for the "convert a branch into a worktree" picker, most
