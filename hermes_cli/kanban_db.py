@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
-from hermes_cli.kanban_override_policy import drop_stale_override, require_override, require_task_override, validate_model_override as _validate_model_override  # noqa: E501,F401 -- top-level: one OverrideRefused identity
+from hermes_cli.kanban_override_policy import drop_stale_override, require_override, require_task_override, validate_model_override as _validate_model_override  # top-level: one OverrideRefused identity
 from toolsets import get_toolset_names
 from utils import unlink_files_older_than
 

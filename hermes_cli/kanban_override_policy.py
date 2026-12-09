@@ -150,7 +150,7 @@ def require_override(assignee: Optional[str], model: Optional[str], provider: Op
 
 
 def drop_stale_override(
-    conn: "sqlite3.Connection", task_id: str, assignee: Optional[str], *, source: str = "reassign",
+    conn: sqlite3.Connection, task_id: str, assignee: Optional[str], *, source: str = "reassign",
 ) -> bool:
     """Clear the card's override and record ``model_override_refused`` when the policy
     refuses it for ``assignee``. Caller holds the write txn. Returns True when cleared."""
@@ -171,7 +171,7 @@ def drop_stale_override(
     return True
 
 
-def backstop_override(conn: "sqlite3.Connection", task_id: str, assignee: Optional[str]) -> None:
+def backstop_override(conn: sqlite3.Connection, task_id: str, assignee: Optional[str]) -> None:
     """Dispatch backstop: a disallowed override is never passed to the worker. Clear it (same txn
     as the event) so the worker spawns on the profile default."""
     from hermes_cli import kanban_db as _kb
@@ -183,7 +183,7 @@ def backstop_override(conn: "sqlite3.Connection", task_id: str, assignee: Option
             drop_stale_override(conn, task_id, assignee, source="dispatch")
 
 
-def assign_default(conn: "sqlite3.Connection", task_id: str, assignee: str) -> None:
+def assign_default(conn: sqlite3.Connection, task_id: str, assignee: str) -> None:
     """Set ``kanban.default_assignee`` on a still-unassigned row; when it took, drop an override
     the policy refuses for that assignee (same txn as the caller)."""
     cur = conn.execute(
@@ -206,7 +206,7 @@ def validate_model_override(model: Optional[str], provider: Optional[str]) -> tu
 
 
 def require_task_override(
-    conn: "sqlite3.Connection", task_id: str, model: Optional[str], provider: Optional[str],
+    conn: sqlite3.Connection, task_id: str, model: Optional[str], provider: Optional[str],
 ) -> None:
     """:func:`require_override` against the card's current assignee (set-model path)."""
     row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
