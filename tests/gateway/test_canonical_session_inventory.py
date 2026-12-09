@@ -73,7 +73,41 @@ async def test_created_session_snapshot_carries_inventory_for_frozen_toolsets(tm
         assert {'file', 'terminal'} <= set(info['enabled_toolsets'])
 
     narrowed = await call('session.create', request_id='narrow', source='cli', cwd=str(repo), toolsets=['terminal'])
-    assert set(narrowed['info']['tools']) - {'other'} == {'terminal'}, narrowed['info']['tools']
+    # fork: the fork keeps ``action_item`` on in every non-delegate session (fork #11, platform-native on
+    # every profile); ``agent.disabled_toolsets`` is the off-switch (next test).
+    assert set(narrowed['info']['tools']) - {'other'} == {'terminal', 'action_item'}, narrowed['info']['tools']
+
+
+@pytest.mark.asyncio
+async def test_narrowed_session_drops_action_item_when_disabled_toolsets_names_it(tmp_path, monkeypatch, repo):
+    """fork: ``agent.disabled_toolsets: [action_item]`` is the off-switch for the always-on toolset."""
+    from gateway import run
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_controls import AuthorityConnection
+    from hermes_cli import banner
+
+    home = tmp_path / 'home'
+    home.mkdir()
+    (home / 'config.yaml').write_text(
+        'model: {default: gpt-5.4, provider: custom, base_url: \"http://127.0.0.1:9/v1\"}\n'
+        'agent: {disabled_toolsets: [action_item]}\n')
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setattr(run, '_hermes_home', home)
+    monkeypatch.setattr(banner, '_available_skills_cache', None)
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    runner = SimpleNamespace(session_store=store, _session_db=store._db, adapters={}, _draining=False,
+                             _cached_agent_for=lambda route: None)
+    runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
+    authority = await initialize_session_authority(runner, profile_id=str(home), instance_id='first')
+    connection = AuthorityConnection(authority, object(), {'user_id': 'human'})
+
+    reply = await connection.dispatch({'id': 1, 'method': 'session.create', 'params': {
+        'request_id': 'off', 'source': 'cli', 'cwd': str(repo), 'toolsets': ['terminal']}})
+    assert 'result' in reply, reply
+    tools = reply['result']['info']['tools']
+    assert set(tools) - {'other'} == {'terminal'}, tools
 
 
 @pytest.mark.asyncio
