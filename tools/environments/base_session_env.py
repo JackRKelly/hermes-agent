@@ -73,9 +73,7 @@ def _can_capture_pipestatus(command: str) -> bool:
 
     Unchanged also means unrepaired: macOS bash 3.2's ``eval`` reports a parse error as 1
     (bash 4+ says 2), and only the capture line lets ``_wrap_command_script`` tell a parse
-    error from a command that ran, so these commands keep 3.2's 1. Likewise a user ``set -e``
-    followed by a parse error on a later line exits 1 on 3.2, since errexit fires on the
-    ``eval`` line before the restore runs."""
+    error from a command that ran, so these commands keep 3.2's 1."""
     return "<<" not in command and not command.endswith("\\")
 
 
@@ -194,6 +192,10 @@ def _wrap_command_script(
         'export GIT_PAGER="${GIT_PAGER:-cat}" PAGER="${PAGER:-cat}"',
         # ``--`` keeps hyphen-prefixed directory names from being parsed as options.
         f"builtin cd -- {quoted_cwd} || exit 126",
+        # A user ``set -a`` exports ``__hermes_rc``; the env re-dump then persists it and the
+        # snapshot ``source`` above brings it back, which would fake the "eval got past
+        # parsing" proof tested below. Clear it so only this command's capture can set it.
+        *(["unset __hermes_rc"] if capture else []),
         _eval_capturing_pipestatus(escaped) if capture else f"eval '{escaped}'",
         "__hermes_ec=$?"]
     if capture:
