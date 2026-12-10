@@ -694,6 +694,111 @@ def test_active_pr_guard_same_second_mention_fails_closed(kanban_home: Path) -> 
         assert kbd.check_respawn_guard(conn, tid) == "active_pr"
 
 
+_PARK_URL = "https://github.com/JackRKelly/assistant/pull/907"
+
+
+def _unguarded_dispatch(conn, tid, monkeypatch) -> None:
+    """The card has no respawn guard and the next dispatch tick would spawn it."""
+    import hermes_cli.config as cfgmod
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    monkeypatch.setattr(cfgmod, "load_config", lambda *a, **k: {})
+    assert kbd.check_respawn_guard(conn, tid) is None
+    res = kbd.dispatch_once(conn, dry_run=True)
+    assert tid in [s[0] for s in res.spawned]
+    assert tid not in dict(res.respawn_guarded)
+
+
+def test_active_pr_guard_ignores_park_envelope_after_jack_approves(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A card whose only PR link is in its own ``[action-item:v1]`` park is respawned once Jack
+    approves: the link is for Jack to read, not proof the card opened the PR."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="restart dashboard", assignee="dev")
+        park = json.dumps({"ask": "Restart?", "links": [{"label": "PR #907", "url": _PARK_URL}]})
+        _comment_at(conn, tid, f"[action-item:v1] {park}", 600)
+        assert kb.block_task(conn, tid, reason="[awaiting-approval:merge] parked")
+        _comment_at(conn, tid, "[jack-approved:abc] approved", 60)
+        assert kb.unblock_task(conn, tid)
+        _unguarded_dispatch(conn, tid, monkeypatch)
+
+
+@pytest.mark.parametrize("body", [
+    f"[jack-rejected:abc] no, see {_PARK_URL}",
+    f"[jack-done:abc] did it {_PARK_URL}",
+    f"[jack-answer:abc] option a {_PARK_URL}",
+    f"[action-done:merge] merged {_PARK_URL}",
+    f"[action-failed:merge] failed {_PARK_URL}",
+    f"[not-ready] {_PARK_URL}",
+    f"[merge-gate] evidence for {_PARK_URL}",
+    f"BLOCKED: [awaiting-approval:merge] {_PARK_URL}",
+    f"BLOCKED: [needs-jack:decision] {_PARK_URL}",
+    f"UNBLOCK: [autopilot] continue {_PARK_URL}",
+    f"[decision] {_PARK_URL}",
+])
+def test_active_pr_guard_ignores_each_envelope_form(kanban_home: Path, body: str) -> None:
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="envelope only", assignee="dev")
+        _comment_at(conn, tid, body, 60)
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_active_pr_guard_still_holds_own_pr_note_beside_a_park(kanban_home: Path) -> None:
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="builder", assignee="dev")
+        _comment_at(conn, tid, "PR https://github.com/o/r/pull/5 at head abc", 600)
+        park = json.dumps({"links": [{"url": "https://github.com/o/r/pull/5"}]})
+        _comment_at(conn, tid, f"[action-item:v1] {park}", 300)
+        assert kb.block_task(conn, tid, reason="[awaiting-approval:merge] parked")
+        assert kb.unblock_task(conn, tid)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_active_pr_guard_other_cards_park_does_not_make_own_pr_foreign(kanban_home: Path) -> None:
+    """A merge-gate card's earlier park link must not make the builder's later own PR note foreign."""
+    with kbc.connect() as conn:
+        gate = kb.create_task(conn, title="merge gate", assignee="dev")
+        tid = kb.create_task(conn, title="builder", assignee="dev")
+        park = json.dumps({"links": [{"url": "https://github.com/o/r/pull/8"}]})
+        _comment_at(conn, gate, f"[action-item:v1] {park}", 3600)
+        _comment_at(conn, tid, "PR https://github.com/o/r/pull/8 at head abc", 60)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+@pytest.mark.parametrize("body", [
+    "BLOCKED: [captain:ci] https://github.com/o/r/pull/9",
+    "[action-item:v2] https://github.com/o/r/pull/9",
+])
+def test_active_pr_guard_still_holds_non_envelope_tags(kanban_home: Path, body: str) -> None:
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="tagged", assignee="dev")
+        _comment_at(conn, tid, body, 60)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("[action-item:v1] {}", True),
+    ("\n  [jack-approved:x] ok", True),
+    ("BLOCKED: [awaiting-approval:merge] u", True),
+    ("BLOCKED:[needs-jack:decision] u", True),
+    ("UNBLOCK: [autopilot] u", True),
+    ("CHANGES REQUESTED: [decision] u", True),
+    ("[decision:x] u", True),
+    ("[decisionX] u", False),
+    ("[action-item:v2] u", False),
+    ("BLOCKED: [captain:ci] u", False),
+    ("PR https://github.com/o/r/pull/5 [jack-approved:x]", False),
+    ("State at park: [merge-gate] u", False),
+    ("[PR #5082](https://github.com/o/r/pull/5082)", False),
+])
+def test_is_envelope(body: str, expected: bool) -> None:
+    from hermes_cli import kanban_db_respawn_pr as kbpr
+
+    assert kbpr.is_envelope(body) is expected
+
+
 def test_dispatch_json_exposes_suppression_reasons(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
