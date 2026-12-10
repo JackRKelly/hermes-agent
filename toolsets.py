@@ -70,6 +70,10 @@ _CODING_TOOLS = _core_without("image_generate", "text_to_speech", "cronjob_manag
 # config: another surface lacking them made no configuration choice.
 CLIENT_SURFACE_TOOLSETS = frozenset({"project", "desktop_ui", "catalog"})
 
+# fork: toolsets that stay on for an explicitly saved empty selection (`platform_toolsets.<p>: []`),
+# so an "empty" list resolves to exactly these and nothing else (action_item: fork #11 / #91).
+FORK_ALWAYS_ON_TOOLSETS = frozenset({"action_item"})
+
 # Core toolset definitions: individual tools or references to other toolsets.
 TOOLSETS = {
     # Basic toolsets - individual tool categories
@@ -164,6 +168,8 @@ TOOLSETS = {
         "files, and (for orchestrators) list, unblock, and fan out tasks.",
         [t for t in _HERMES_CORE_TOOLS if t.startswith("kanban_")],
     ),
+    # fork: action_item is on in every non-delegate session whatever the saved toolset list says;
+    # `agent.disabled_toolsets: [action_item]` is its off-switch (fork #11, pinned by #91).
     "action_item": _ts(
         "Action Items: park a typed, schema-checked ask for Jack on a Kanban card (merge a PR, send "
         "an email or message, pick an option, do a task) and read his verified decision. Agents "

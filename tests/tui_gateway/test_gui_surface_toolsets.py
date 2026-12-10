@@ -137,6 +137,22 @@ class TestExplicitEmptySelection:
     def test_explicit_empty_list_yields_no_toolsets(self, no_desktop_env):
         self._config(no_desktop_env, {"cli": []})
 
+        # fork: action_item is always on (fork #11), so the zero-tool state is exactly that one
+        # toolset and the client-surface fold-in must not add anything beside it.
+        assert server._load_enabled_toolsets("desktop") == ["action_item"]
+        assert server._load_enabled_toolsets("tui") == ["action_item"]
+
+    def test_explicit_empty_list_with_action_item_disabled_yields_nothing(self, no_desktop_env):
+        import agent.coding_context as cc
+        import hermes_cli.config as config_mod
+
+        no_desktop_env.setattr(cc, "coding_selection", lambda **_: None)
+        no_desktop_env.setattr(
+            config_mod,
+            "load_config",
+            lambda: {"platform_toolsets": {"cli": []}, "agent": {"disabled_toolsets": ["action_item"]}},
+        )
+
         assert server._load_enabled_toolsets("desktop") == []
         assert server._load_enabled_toolsets("tui") == []
 

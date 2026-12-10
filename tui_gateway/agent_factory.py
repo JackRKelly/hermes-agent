@@ -428,6 +428,11 @@ def _load_enabled_toolsets(platform: str | None = None) -> list[str] | None:
         if fallback_notice is not None:
             _tui_notice(fallback_notice)
         if enabled:
+            # fork: an explicitly saved list holding only the always-on toolsets (action_item, recovered
+            # as platform-native) is still the zero-tool state: no surface fold-in (#82010).
+            from toolsets import FORK_ALWAYS_ON_TOOLSETS
+            if set(enabled) <= FORK_ALWAYS_ON_TOOLSETS and _platform_toolsets_explicitly_saved(cfg, "cli"):
+                return sorted(enabled)
             return sorted(_with_session_toolsets(enabled, session_platform))
         # An explicitly saved list that resolves to nothing (``platform_toolsets.cli: []`` with no
         # enabled MCP servers) is an explicit zero-tool state, not "no filter": fail closed with []
