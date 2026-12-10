@@ -18,6 +18,7 @@ from hermes_constants import reset_hermes_home_override, set_hermes_home_overrid
 from hermes_cli.active_sessions import active_session_registry_snapshot
 from hermes_cli.browser_connect import ChromeDebugLaunch
 from tools import async_delegation as ad
+from toolsets import FORK_ALWAYS_ON_TOOLSETS
 from tui_gateway import server
 from tui_gateway.transport import bind_transport, reset_transport
 
@@ -2521,19 +2522,16 @@ def test_load_enabled_toolsets_rejects_disabled_mcp_env(monkeypatch, capsys):
         config_mod, "load_config", lambda: {"platform_toolsets": {"cli": ["memory"]}}
     )
 
-    # Sorted: ["memory", "project"]. `kanban` is a configurable opt-in and is
-    # never recovered onto a saved list; `project` is GUI-only, folded in by
-    # _load_enabled_toolsets. Toolsets inside their first release
-    # (_RECENTLY_SHIPPED_TOOLSETS) are back-filled onto saved lists that never
-    # offered them — allow those too.
+    # Sorted: ["memory", "project"]. `kanban` is a configurable opt-in and is never
+    # recovered onto a saved list; `project` is GUI-only, folded in by _load_enabled_toolsets.
+    # Toolsets in their first release (_RECENTLY_SHIPPED_TOOLSETS) are back-filled onto saved
+    # lists that never offered them; fork: action_item is always on (fork #11), so allow both.
     from hermes_cli.tools_config import _RECENTLY_SHIPPED_TOOLSETS
-    from toolsets import FORK_ALWAYS_ON_TOOLSETS
 
     result = server._load_enabled_toolsets()
     assert result is not None
     assert {"memory", "project"} <= set(result)
     assert "kanban" not in result
-    # fork: action_item is always on (fork #11), recovered onto every saved list.
     assert set(result) - {"memory", "project"} <= _RECENTLY_SHIPPED_TOOLSETS | FORK_ALWAYS_ON_TOOLSETS
     err = capsys.readouterr().err
     assert "mcp-off" in err
@@ -2554,13 +2552,11 @@ def test_load_enabled_toolsets_falls_back_when_tui_env_invalid(monkeypatch, caps
     )
 
     from hermes_cli.tools_config import _RECENTLY_SHIPPED_TOOLSETS
-    from toolsets import FORK_ALWAYS_ON_TOOLSETS
 
     result = server._load_enabled_toolsets()
     assert result is not None
     assert {"memory", "project"} <= set(result)
     assert "kanban" not in result
-    # fork: action_item is always on (fork #11), recovered onto every saved list.
     assert set(result) - {"memory", "project"} <= _RECENTLY_SHIPPED_TOOLSETS | FORK_ALWAYS_ON_TOOLSETS
     assert capsys.readouterr().err.strip()  # a fallback warning is printed
 

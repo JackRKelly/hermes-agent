@@ -322,9 +322,7 @@ class TestDelegateTask(unittest.TestCase):
                 self.assertIsInstance(child_db, SessionDB)
                 self.assertIsNot(child_db, parent_db)
                 # The registry resolves the path (macOS /var -> /private/var): compare files, not strings.
-                self.assertEqual(
-                    Path(child_db.db_path).resolve(), Path(parent_db.db_path).resolve()
-                )
+                self.assertEqual(Path(child_db.db_path).resolve(), Path(parent_db.db_path).resolve())
             finally:
                 if child_db is not None:
                     child_db.close()
