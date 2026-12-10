@@ -13,7 +13,7 @@ from tools.process_registry import ProcessRegistry
 def _nohup_can_detach() -> bool:
     """Apple's nohup exits 127 ("can't detach from console") in a session with no console."""
     try:
-        return subprocess.run(["nohup", "true"], stdin=subprocess.DEVNULL, capture_output=True).returncode == 0
+        return subprocess.run(["nohup", "true"], stdin=subprocess.DEVNULL, capture_output=True, check=False).returncode == 0
     except OSError:
         return False
 

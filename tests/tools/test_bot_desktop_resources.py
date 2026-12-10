@@ -38,6 +38,7 @@ def test_unknown_or_sufficient_memory_never_blocks(monkeypatch, info):
 def test_running_screen_is_not_reported_blocked_by_later_pressure(tmp_path, monkeypatch):
     """The gate guards the allocation; once the desktop is up, memory pressure is the browser's problem,
     not a reason to tell the pane its running screen is blocked."""
+    monkeypatch.setattr(runtime, "is_supported_host", lambda: True)  # the memory gate is Linux-only
     monkeypatch.setattr(runtime, "state_dir", lambda: tmp_path / "bd")
     monkeypatch.setattr(runtime, "missing_binaries", list)
     monkeypatch.setattr(runtime, "_launcher_pid", lambda: 4242)
