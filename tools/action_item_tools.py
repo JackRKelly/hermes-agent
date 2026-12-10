@@ -16,6 +16,7 @@ from typing import Callable
 from tools.action_item_kinds import readability as rd
 from tools.action_item_kinds.core import STATIC_LINK_HOSTS, SchemaError
 from tools.action_item_kinds.registry import KINDS
+from tools.action_item_notify import NOTIFY_JACK_SCHEMA
 from tools.action_item_view import ItemRefused
 from tools.registry import no_cache_check_fn, registry, tool_error
 
@@ -212,3 +213,15 @@ _TOOLS = (
 for _name, _schema, _op, _emoji in _TOOLS:
     registry.register(name=_name, toolset="action_item", schema=_schema, handler=_handler(_name, _op),
                       emoji=_emoji, check_fn=_check_action_items)
+
+
+def _notify_jack_handler(args: dict, **kw) -> str:
+    """Behaviour lives in ``action_item_notify``; it returns a ready JSON string (result or tool error)."""
+    from tools import action_item_notify
+
+    return action_item_notify.notify_jack(args)
+
+
+# Same toolset and check as the four tools above: every session that can park an item can nudge Jack about one.
+registry.register(name="notify_jack", toolset="action_item", schema=NOTIFY_JACK_SCHEMA,
+                  handler=_notify_jack_handler, emoji="📲", check_fn=_check_action_items)
