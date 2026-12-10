@@ -1,7 +1,7 @@
 """``notify_jack``: push Jack's phone about an Action Item or card that is already waiting.
 
 The tool is a thin pass-through to the installed assistant script ``<hermes root>/scripts/notify_jack.py``.
-Every guardrail (the link must resolve, no question marks, dedupe, per-sender rate limit, quiet hours, urgent
+Every guardrail (the link must resolve, no question marks, dedupe, per-sender rate limit, urgent
 only for releases or deadlines within 2 h, the push log) lives in that script, so a rule changes in one place
 and no agent can skip it by calling a different path. This module only validates argument shapes, takes the
 sender from the session, runs the script with an argv list (no shell) and reports its answer.
@@ -32,8 +32,8 @@ NOTIFY_JACK_SCHEMA = {
         "Push Jack's phone (the Action Items app) about something already waiting. "
         "Use it for an Action Item or card that waits for him, never for routine status, e.g. \"your tap is waiting and the window closes in 40 min\". "
         "It never asks a question: a decision goes in action_item_add, and a title or body with a question mark is refused. "
-        "Rate limited per sender, deduplicated by dedupe_key, held during his quiet hours; urgent is only for "
-        "a release or a deadline within 2 hours. A refusal comes back as an error with the reason."),
+        "Rate limited per sender, deduplicated by dedupe_key; pushes go out at any hour (Jack uses Do Not Disturb). "
+        "urgent is only for a release or a deadline within 2 hours. A refusal comes back as an error with the reason."),
     "parameters": {
         "type": "object",
         "properties": {
@@ -45,7 +45,7 @@ NOTIFY_JACK_SCHEMA = {
                 "Required. Stable key for this reason (e.g. the card id plus what is waiting): the same key "
                 "from the same sender notifies at most once per window.")},
             "urgent": {"type": "boolean", "description": (
-                "Default false. Break quiet hours: only for a release or a deadline within 2 hours.")},
+                "Default false. High urgency delivery: only for a release or a deadline within 2 hours.")},
         },
         "required": ["link", "title", "body", "dedupe_key"],
     },
