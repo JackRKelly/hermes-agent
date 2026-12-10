@@ -2527,12 +2527,14 @@ def test_load_enabled_toolsets_rejects_disabled_mcp_env(monkeypatch, capsys):
     # (_RECENTLY_SHIPPED_TOOLSETS) are back-filled onto saved lists that never
     # offered them — allow those too.
     from hermes_cli.tools_config import _RECENTLY_SHIPPED_TOOLSETS
+    from toolsets import FORK_ALWAYS_ON_TOOLSETS
 
     result = server._load_enabled_toolsets()
     assert result is not None
     assert {"memory", "project"} <= set(result)
     assert "kanban" not in result
-    assert set(result) - {"memory", "project"} <= _RECENTLY_SHIPPED_TOOLSETS
+    # fork: action_item is always on (fork #11), recovered onto every saved list.
+    assert set(result) - {"memory", "project"} <= _RECENTLY_SHIPPED_TOOLSETS | FORK_ALWAYS_ON_TOOLSETS
     err = capsys.readouterr().err
     assert "mcp-off" in err
 
@@ -2552,12 +2554,14 @@ def test_load_enabled_toolsets_falls_back_when_tui_env_invalid(monkeypatch, caps
     )
 
     from hermes_cli.tools_config import _RECENTLY_SHIPPED_TOOLSETS
+    from toolsets import FORK_ALWAYS_ON_TOOLSETS
 
     result = server._load_enabled_toolsets()
     assert result is not None
     assert {"memory", "project"} <= set(result)
     assert "kanban" not in result
-    assert set(result) - {"memory", "project"} <= _RECENTLY_SHIPPED_TOOLSETS
+    # fork: action_item is always on (fork #11), recovered onto every saved list.
+    assert set(result) - {"memory", "project"} <= _RECENTLY_SHIPPED_TOOLSETS | FORK_ALWAYS_ON_TOOLSETS
     assert capsys.readouterr().err.strip()  # a fallback warning is printed
 
 

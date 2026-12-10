@@ -101,8 +101,8 @@ _WRITING = (
 ACTION_ITEM_ADD_SCHEMA = {
     "name": "action_item_add",
     "description": (
-        "Ask Jack for a decision or an action as a typed Action Item, instead of a free-text park. "
-        "Validates the payload against the kind's schema (an invalid call writes nothing), fills the "
+        "Ask Jack for a decision or an action as a typed Action Item. "
+        "Use it instead of a free-text park. Validates the payload against the kind's schema (an invalid call writes nothing), fills the "
         "tool fields from the live source, writes the item comment and parks the card for Jack. "
         "Agents never approve: only Jack's decision resolves an item. The requester and the card come "
         "from this session (its own Kanban task, or a card you own passed as `card`), never from "
@@ -129,9 +129,9 @@ ACTION_ITEM_ADD_SCHEMA = {
 ACTION_ITEM_UPDATE_SCHEMA = {
     "name": "action_item_update",
     "description": (
-        "Re-park an item you parked (or on a card you are assigned) with changed fields, e.g. the PR "
-        "head moved or the draft was edited: a new item comment and a new park, so the item gets a new "
-        "id and binding hash and any approval of the old id is void. Pass only what changed; payload "
+        "Re-park an Action Item you parked, with changed fields. Also allowed on a card you are "
+        "assigned. Use it when e.g. the PR head moved or the draft was edited: a new item comment and a "
+        "new park, so the item gets a new id and binding hash and any approval of the old id is void. Pass only what changed; payload "
         "fields merge over the current agent fields and tool fields are re-read live. The new item must "
         "meet today's rules: an item stored without title and summary needs both passed, and a v1 "
         "design_decision needs its questions passed as questions[] (see action_item_add)."),
@@ -145,8 +145,8 @@ ACTION_ITEM_UPDATE_SCHEMA = {
 ACTION_ITEM_WITHDRAW_SCHEMA = {
     "name": "action_item_withdraw",
     "description": (
-        "Withdraw an open item that no longer needs Jack (PR closed, someone else did it): records the "
-        "reason on the card and unblocks it back to its owner. Allowed for the profile that parked the "
+        "Withdraw an open item that no longer needs Jack. Use it when the PR closed or someone else "
+        "did it: it records the reason on the card and unblocks it back to its owner. Allowed for the profile that parked the "
         "item or the card's assignee."),
     "parameters": {
         "type": "object",
@@ -157,8 +157,8 @@ ACTION_ITEM_WITHDRAW_SCHEMA = {
 ACTION_ITEM_GET_DECISION_SCHEMA = {
     "name": "action_item_get_decision",
     "description": (
-        "Read-only: Jack's answer to an item, {status, verdict, option, answers, note, decided_by, via, "
-        "at, audit_id, verified}. A design_decision has verdict \"answer\": answers maps each question "
+        "Read-only: Jack's answer to an Action Item. It returns {status, verdict, option, answers, note, "
+        "decided_by, via, at, audit_id, verified}. A design_decision has verdict \"answer\": answers maps each question "
         "key to the option key Jack picked, or \"other\" with his own words in note. Act on a decision "
         "only when verified is true; an unverifiable decision comment is no approval. A re-park of the "
         "exact same PR head or draft on the same card keeps a verified, not yet acted on approval "

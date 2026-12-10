@@ -29,8 +29,8 @@ _KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,119}$")
 NOTIFY_JACK_SCHEMA = {
     "name": "notify_jack",
     "description": (
-        "Push Jack's phone (the installed Action Items app) about an Action Item or card that is already "
-        "waiting for him (never for routine status), e.g. \"your tap is waiting and the window closes in 40 min\". "
+        "Push Jack's phone (the Action Items app) about something already waiting. "
+        "Use it for an Action Item or card that waits for him, never for routine status, e.g. \"your tap is waiting and the window closes in 40 min\". "
         "It never asks a question: a decision goes in action_item_add, and a title or body with a question mark is refused. "
         "Rate limited per sender, deduplicated by dedupe_key, held during his quiet hours; urgent is only for "
         "a release or a deadline within 2 hours. A refusal comes back as an error with the reason."),
