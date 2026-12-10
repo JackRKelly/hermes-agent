@@ -69,7 +69,13 @@ def _eval_capturing_pipestatus(escaped: str) -> str:
 
 def _can_capture_pipestatus(command: str) -> bool:
     """An unterminated heredoc would read the capture line as its body (into the user's
-    file), and a trailing ``\\`` would join onto it: such commands run unchanged."""
+    file), and a trailing ``\\`` would join onto it: such commands run unchanged.
+
+    Unchanged also means unrepaired: macOS bash 3.2's ``eval`` reports a parse error as 1
+    (bash 4+ says 2), and only the capture line lets ``_wrap_command_script`` tell a parse
+    error from a command that ran, so these commands keep 3.2's 1. Likewise a user ``set -e``
+    followed by a parse error on a later line exits 1 on 3.2, since errexit fires on the
+    ``eval`` line before the restore runs."""
     return "<<" not in command and not command.endswith("\\")
 
 
@@ -189,8 +195,14 @@ def _wrap_command_script(
         # ``--`` keeps hyphen-prefixed directory names from being parsed as options.
         f"builtin cd -- {quoted_cwd} || exit 126",
         _eval_capturing_pipestatus(escaped) if capture else f"eval '{escaped}'",
-        "__hermes_ec=$?",
-        "umask 077"]
+        "__hermes_ec=$?"]
+    if capture:
+        # bash 3.2's eval returns 1 on a parse error (bash 4+ returns 2). The capture
+        # assignment is the proof the eval got past parsing: unset means it parse-errored,
+        # so restore bash's own status. The test is left of ``||`` so it trips neither an
+        # ERR trap nor ``set -e``.
+        parts.append('[ -n "${__hermes_rc+x}" ] || __hermes_ec=2')
+    parts += ["umask 077"]
     if snapshot_ready and persist_env:
         parts.append(
             f"__hermes_snap_tmp=$(mktemp {snap_tmp_template}) && "
