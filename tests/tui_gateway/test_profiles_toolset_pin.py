@@ -7,7 +7,11 @@ reads back as the enabled set, and ``_describe_toolsets`` reports the same pin. 
 
 import pytest
 
+from toolsets import FORK_ALWAYS_ON_TOOLSETS
 from tui_gateway.methods_profiles import _describe_toolsets, _save_toolset_pin
+
+# The fork keeps these toolsets on regardless of the pin, so the runtime set is the pin plus them.
+_WEB_RESOLVED = {"web"} | set(FORK_ALWAYS_ON_TOOLSETS)
 
 
 def _pin_and_resolve(cfg: dict, names: list[str]) -> tuple[set[str], set[str] | None]:
@@ -22,7 +26,7 @@ def _pin_and_resolve(cfg: dict, names: list[str]) -> tuple[set[str], set[str] | 
 def test_toolset_pin_is_what_the_runtime_reads():
     cfg: dict = {}
     resolved, pinned = _pin_and_resolve(cfg, ["web"])
-    assert resolved == {"web"}, f"runtime resolved {sorted(resolved)} for a [web] pin"
+    assert resolved == _WEB_RESOLVED, f"runtime resolved {sorted(resolved)} for a [web] pin"
     assert pinned == {"web"}
     assert "enabled_toolsets" not in (cfg.get("tools") or {}), "writer must not leave the phantom key behind"
 
@@ -33,7 +37,7 @@ def test_toolset_pin_round_trips_a_then_b_then_a(second):
     first, _ = _pin_and_resolve(cfg, ["web"])
     _pin_and_resolve(cfg, second)
     again, pinned = _pin_and_resolve(cfg, ["web"])
-    assert first == again == {"web"}
+    assert first == again == _WEB_RESOLVED
     assert pinned == {"web"}
 
 
