@@ -2,7 +2,6 @@
 import json
 from types import SimpleNamespace
 
-import fal_client
 import httpx
 import pytest
 
@@ -10,6 +9,9 @@ from tools.fal_common import (
     _ManagedFalSyncClient, _extract_http_status, _managed_fal_billing_error,
     _normalize_fal_queue_url_format, import_fal_client,
 )
+
+# fal-client is the opt-in `fal` extra, not part of `[all]`: skip the module without it.
+fal_client = pytest.importorskip("fal_client")
 
 
 @pytest.fixture
