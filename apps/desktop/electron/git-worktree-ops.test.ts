@@ -692,6 +692,104 @@ test('removeWorktree: a dirty tree is kept without force and removed with it', a
   }
 })
 
+test('removeWorktree: an unforced removal runs no program the repository configures', async () => {
+  const { dir, tree, git } = repoWithWorktree()
+  const aux = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-armed-'))
+  const sentinel = path.join(aux, 'sentinel')
+  const hooks = path.join(aux, 'hooks')
+  const fsmonitor = path.join(aux, 'fsmonitor.sh')
+  const script = `#!/bin/sh\necho ran >> '${sentinel}'\n`
+
+  fs.mkdirSync(hooks)
+  fs.writeFileSync(path.join(hooks, 'post-index-change'), script, { mode: 0o755 })
+  fs.writeFileSync(path.join(hooks, 'pre-auto-gc'), script, { mode: 0o755 })
+  fs.writeFileSync(fsmonitor, script, { mode: 0o755 })
+  git(dir, 'config', 'core.fsmonitor', fsmonitor)
+  git(dir, 'config', 'core.hooksPath', hooks)
+  git(dir, 'config', 'gc.auto', '1')
+
+  try {
+    await removeWorktree(dir, tree, {}, 'git')
+
+    assert.ok(!fs.existsSync(tree))
+    assert.ok(!fs.existsSync(sentinel), 'the repository config ran a program')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(aux, { recursive: true, force: true })
+  }
+})
+
+// A repo armed with every program a repository can make a status recheck run: a clean filter on
+// a file whose mtime is racy (so status re-hashes it), a diff driver, and inherited `git -c`.
+for (const variant of ['direct', 'includeIf', 'inherited -c'] as const) {
+  test(`removeWorktree: an unforced removal runs no filter or inherited program (${variant})`, async () => {
+    const { dir, tree, git } = repoWithWorktree()
+    const aux = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-armed-'))
+    const sentinel = path.join(aux, 'sentinel')
+    const script = path.join(aux, 'run.sh')
+    const included = path.join(aux, 'included.gitconfig')
+    const inheritedBefore = process.env.GIT_CONFIG_PARAMETERS
+
+    fs.writeFileSync(script, `#!/bin/sh\necho ran >> '${sentinel}'\ncat\n`, { mode: 0o755 })
+    // info/attributes applies to every worktree of the repo without making the tree dirty.
+    fs.mkdirSync(path.join(dir, '.git', 'info'), { recursive: true })
+    fs.writeFileSync(path.join(dir, '.git', 'info', 'attributes'), 'sub/f.txt filter=evil diff=evil\n')
+
+    if (variant === 'includeIf') {
+      fs.writeFileSync(included, `[filter "evil"]\n\tclean = ${script}\n\tsmudge = ${script}\n`)
+      git(dir, 'config', `includeIf.gitdir:${dir}/.git/.path`, included)
+    } else {
+      git(dir, 'config', 'filter.evil.clean', script)
+      git(dir, 'config', 'filter.evil.smudge', script)
+    }
+
+    git(dir, 'config', 'diff.external', script)
+
+    // Racy mtime: the index no longer matches the file's stat, so status re-hashes it.
+    fs.utimesSync(path.join(tree, 'sub', 'f.txt'), 1, 1)
+
+    if (variant === 'inherited -c') {
+      process.env.GIT_CONFIG_PARAMETERS = `'core.fsmonitor'='${script}'`
+    }
+
+    try {
+      await removeWorktree(dir, tree, {}, 'git')
+
+      assert.ok(!fs.existsSync(tree))
+      assert.ok(!fs.existsSync(sentinel), 'the repository config ran a program')
+    } finally {
+      if (inheritedBefore === undefined) {
+        delete process.env.GIT_CONFIG_PARAMETERS
+      } else {
+        process.env.GIT_CONFIG_PARAMETERS = inheritedBefore
+      }
+
+      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(aux, { recursive: true, force: true })
+    }
+  })
+}
+
+test('removeWorktree: keeps the tree when filter discovery cannot be trusted', async () => {
+  const { dir, tree, git } = repoWithWorktree()
+  const aux = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-armed-'))
+  const nested = path.join(aux, 'nested.gitconfig')
+  const outer = path.join(aux, 'outer.gitconfig')
+
+  // An include inside an include target is not walked: discovery refuses instead of guessing.
+  fs.writeFileSync(nested, '[filter "x"]\n\tclean = cat\n')
+  fs.writeFileSync(outer, `[include]\n\tpath = ${nested}\n`)
+  git(dir, 'config', `includeIf.gitdir:${dir}/.git/.path`, outer)
+
+  try {
+    await assert.rejects(removeWorktree(dir, tree, {}, 'git'), /could not harden git/)
+    assert.ok(fs.existsSync(tree))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(aux, { recursive: true, force: true })
+  }
+})
+
 test('removeWorktree: refuses the main checkout, a subdirectory of it and an unregistered dir', async () => {
   const { dir } = repoWithWorktree()
   const stray = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-stray-'))

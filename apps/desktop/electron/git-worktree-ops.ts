@@ -3,6 +3,7 @@
 // and remove them. Git is the source of truth; the renderer just drives these.
 
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 import { resolveRequestedPathForIpc } from './hardening'
@@ -19,6 +20,224 @@ function runGit(gitBin, args, cwd): Promise<string> {
 
     return result.stdout
   })
+}
+
+// Config that stops a repository from running its own programs during the git calls of an
+// unattended worktree removal: `status` refreshes the index, which runs `core.fsmonitor`, and
+// index/ref updates run hooks (`core.hooksPath` or .git/hooks) and auto-gc. Command-scope
+// config (GIT_CONFIG_COUNT) outranks the repository's own. Named filter drivers are the one
+// part a fixed list cannot cover: see `repoInertGitEnv`.
+// Mirrors `noninteractive_git_env` in hermes_cli/_subprocess_compat.py (the Python remover).
+const INERT_GIT_CONFIG: ReadonlyArray<readonly [string, string]> = [
+  ['core.fsmonitor', 'false'],
+  ['core.hooksPath', os.devNull],
+  ['gc.auto', '0'],
+  ['maintenance.auto', 'false'],
+  ['diff.external', '']
+]
+
+// Config entries injected through the environment. GIT_CONFIG_PARAMETERS (what `git -c` leaves
+// behind) is applied by git AFTER the GIT_CONFIG_COUNT block, so an inherited one would re-enable
+// what the block turns off; a stale KEY_/VALUE_ pair could sit at an index the new count covers.
+const INJECTED_CONFIG_ENV = /^GIT_CONFIG_(?:PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)$/
+
+function inertGitEnv(extra: ReadonlyArray<readonly [string, string]> = []): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+
+  for (const key of Object.keys(env)) {
+    if (INJECTED_CONFIG_ENV.test(key)) {
+      delete env[key]
+    }
+  }
+
+  const entries = [...INERT_GIT_CONFIG, ...extra]
+
+  env.GIT_CONFIG_COUNT = String(entries.length)
+  entries.forEach(([key, value], i) => {
+    env[`GIT_CONFIG_KEY_${i}`] = key
+    env[`GIT_CONFIG_VALUE_${i}`] = value
+  })
+
+  return env
+}
+
+type GitRunner = (gitBin: string, args: string[], cwd: string) => Promise<string>
+
+function checkedResult(result: { code: number | null; stdout: string; stderr: string }): string {
+  if (result.code !== 0) {
+    const error = new Error(result.stderr || `git exited ${result.code}`) as Error & { stderr?: string }
+
+    error.stderr = result.stderr
+    throw error
+  }
+
+  return result.stdout
+}
+
+// `runGit` for the removal path: same result handling, repository-run programs disabled.
+function runInertGit(gitBin, args, cwd): Promise<string> {
+  return execGit(gitBin, args, { cwd, env: inertGitEnv(), timeoutMs: 30_000 }).then(checkedResult)
+}
+
+const FILTER_COMMAND_KEY = /^filter\..+\.(?:clean|smudge|process)$/i
+const INCLUDE_IF_KEY = /^includeif\..*\.path$/i
+const INCLUDE_KEY = /^include(?:if\..*)?\.path$/i
+const DISCOVERY_KEYS_REGEXP = '^(filter\\..*\\.(clean|smudge|process)|include\\.path|includeif\\..*\\.path)$'
+// Each include target costs one spawn per removal and each filter key two env entries; refuse past these.
+const MAX_INCLUDE_TARGETS = 16
+const MAX_FILTER_KEYS = 256
+
+async function discoveryGit(gitBin, args, cwd, env): Promise<string | null> {
+  try {
+    const result = await execGit(gitBin, args, { cwd, env, timeoutMs: 5_000 })
+
+    return result.code === 0 || result.code === 1 ? result.stdout : null
+  } catch {
+    return null
+  }
+}
+
+// The filter driver names a repository declares are chosen by its .gitattributes, so a fixed
+// list cannot turn them off: `status` re-hashes a file with a racy mtime through the repo's
+// `filter.<name>.clean`. Discover the effective driver keys (and those in files the config
+// includes, whatever the includeIf condition says: it is evaluated against the checkout the
+// spawned git sees) and override each to empty with `required=false`. Returns null when the
+// discovery cannot be trusted, so the caller keeps the tree rather than run half-hardened.
+// Mirrors `noninteractive_repo_git_env` in hermes_cli/_subprocess_compat.py.
+async function repoInertGitEnv(gitBin, cwd): Promise<NodeJS.ProcessEnv | null> {
+  const base = inertGitEnv()
+
+  const out = await discoveryGit(
+    gitBin,
+    ['config', '--includes', '--show-origin', '-z', '--get-regexp', DISCOVERY_KEYS_REGEXP],
+    cwd,
+    base
+  )
+
+  if (out === null) {
+    return null
+  }
+
+  const names: string[] = []
+  const state: DiscoveryState = { toplevel: null, targets: new Set() }
+  const fields = out.split('\0')
+
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const entry = fields[i + 1]
+    const nl = entry.indexOf('\n')
+    const key = nl < 0 ? entry : entry.slice(0, nl)
+
+    if (!INCLUDE_IF_KEY.test(key)) {
+      names.push(key)
+
+      continue
+    }
+
+    const inner = await includeTargetKeys(gitBin, cwd, base, fields[i], nl < 0 ? '' : entry.slice(nl + 1), state)
+
+    if (inner === null) {
+      return null
+    }
+
+    names.push(...inner)
+  }
+
+  const overrides = filterOverrides(names)
+
+  return overrides && inertGitEnv(overrides)
+}
+
+interface DiscoveryState {
+  toplevel: string | null
+  targets: Set<string>
+}
+
+// Filter driver keys inside the file an `include.path`/`includeIf.*.path` entry points at (an
+// empty list when git would skip a missing or already-read file); null when it cannot be read
+// the way git would, so the caller refuses.
+async function includeTargetKeys(gitBin, cwd, base, origin, value, state: DiscoveryState): Promise<string[] | null> {
+  if (!origin.startsWith('file:')) {
+    return null
+  }
+
+  let originPath = origin.slice('file:'.length)
+
+  if (!path.isAbsolute(originPath)) {
+    // Repo-local origins are printed relative to the worktree top level; a caller-set GIT_DIR or
+    // GIT_WORK_TREE would change what they are relative to, so refuse.
+    if (process.env.GIT_DIR || process.env.GIT_WORK_TREE) {
+      return null
+    }
+
+    if (state.toplevel === null) {
+      const top = await discoveryGit(gitBin, ['rev-parse', '--show-toplevel'], cwd, base)
+
+      if (!top) {
+        return null
+      }
+
+      state.toplevel = top.replace(/\r?\n$/, '')
+    }
+
+    originPath = path.join(state.toplevel, originPath)
+  }
+
+  const expanded = value === '~' || value.startsWith('~/') ? path.join(os.homedir(), value.slice(1)) : value
+  const target = realKey(path.resolve(path.dirname(originPath), expanded))
+
+  if (state.targets.has(target) || !fs.existsSync(target)) {
+    return []
+  }
+
+  if (!fs.statSync(target).isFile() || state.targets.size >= MAX_INCLUDE_TARGETS) {
+    return null
+  }
+
+  state.targets.add(target)
+
+  const found = await discoveryGit(
+    gitBin,
+    ['config', '--file', target, '--name-only', '-z', '--get-regexp', DISCOVERY_KEYS_REGEXP],
+    cwd,
+    base
+  )
+
+  const keys = found === null ? null : found.split('\0')
+
+  // An include inside an include target would need the same walk again; refuse instead.
+  return keys && !keys.some(name => INCLUDE_KEY.test(name)) ? keys : null
+}
+
+// Empty-command overrides plus `required=false` for every distinct filter driver key in `names`;
+// null when there are more than MAX_FILTER_KEYS of them.
+function filterOverrides(names: string[]): Array<readonly [string, string]> | null {
+  const keys: string[] = []
+  const required: string[] = []
+  const seen = new Set<string>()
+
+  for (const raw of names) {
+    const key = raw.trim()
+
+    if (!key || seen.has(key) || !FILTER_COMMAND_KEY.test(key)) {
+      continue
+    }
+
+    seen.add(key)
+    keys.push(key)
+
+    if (keys.length > MAX_FILTER_KEYS) {
+      return null
+    }
+
+    const requiredKey = `${key.slice(0, key.lastIndexOf('.'))}.required`
+
+    if (!seen.has(requiredKey)) {
+      seen.add(requiredKey)
+      required.push(requiredKey)
+    }
+  }
+
+  return [...keys.map(key => [key, ''] as const), ...required.map(key => [key, 'false'] as const)]
 }
 
 // Fetch `<remote>/<branch>` by explicit refspec; true when the remote has the
@@ -65,7 +284,7 @@ function parseWorktrees(out) {
   return trees
 }
 
-async function listWorktrees(repoPath, gitBin) {
+async function listWorktrees(repoPath, gitBin, run: GitRunner = runGit) {
   let resolved
 
   try {
@@ -75,7 +294,7 @@ async function listWorktrees(repoPath, gitBin) {
   }
 
   try {
-    const out = await runGit(gitBin, ['worktree', 'list', '--porcelain'], resolved)
+    const out = await run(gitBin, ['worktree', 'list', '--porcelain'], resolved)
 
     return parseWorktrees(out).map((tree, index) => ({
       path: tree.path,
@@ -225,8 +444,8 @@ async function ensureGitRepo(gitBin, dir) {
 
 // Resolve the repo's MAIN worktree root, so `.worktrees/` always nests under the
 // primary checkout even when called from a linked worktree.
-async function mainRoot(gitBin, cwd) {
-  const list = await listWorktrees(cwd, gitBin)
+async function mainRoot(gitBin, cwd, run: GitRunner = runGit) {
+  const list = await listWorktrees(cwd, gitBin, run)
   const main = list.find(tree => tree.isMain)
 
   return main ? main.path : cwd
@@ -380,7 +599,8 @@ async function addWorktree(repoPath, options, gitBin) {
 async function removeWorktree(repoPath, worktreePath, options, gitBin) {
   const resolvedRepo = resolveRequestedPathForIpc(repoPath, { purpose: 'Worktree remove (repo)' })
   const resolvedTree = resolveRequestedPathForIpc(worktreePath, { purpose: 'Worktree remove (tree)' })
-  const root = await mainRoot(gitBin, resolvedRepo)
+  // Inert git even for this first call: no git call of the removal may run repository programs.
+  const root = await mainRoot(gitBin, resolvedRepo, runInertGit)
   const force = Boolean(options && options.force)
 
   // A plain `git worktree remove` runs under runGit's 30 s timeout. On a big tree (a
@@ -388,7 +608,7 @@ async function removeWorktree(repoPath, worktreePath, options, gitBin) {
   // worktree registered with tracked files such as turbo.json and .husky/ gone. So rename the
   // tree away first (atomic, same filesystem), prune its registration, and delete the
   // leftover in the background: the tree is whole at its path or gone from it.
-  const trees = parseWorktrees(await runGit(gitBin, ['worktree', 'list', '--porcelain'], root))
+  const trees = parseWorktrees(await runInertGit(gitBin, ['worktree', 'list', '--porcelain'], root))
   const key = realKey(resolvedTree)
   const index = trees.findIndex(tree => realKey(tree.path) === key)
 
@@ -409,7 +629,20 @@ async function removeWorktree(repoPath, worktreePath, options, gitBin) {
   }
 
   if (!force) {
-    const status = await runGit(gitBin, ['status', '--porcelain', '--untracked-files=all'], resolvedTree)
+    const statusEnv = await repoInertGitEnv(gitBin, resolvedTree)
+
+    // Filter discovery could not be trusted: keep the tree rather than run half-hardened.
+    if (!statusEnv) {
+      throw gitError(`could not harden git for the dirty recheck; keeping the tree: ${resolvedTree}`)
+    }
+
+    const status = checkedResult(
+      await execGit(gitBin, ['status', '--porcelain', '--untracked-files=all'], {
+        cwd: resolvedTree,
+        env: statusEnv,
+        timeoutMs: 30_000
+      })
+    )
 
     if (status.trim()) {
       throw gitError(`'${resolvedTree}' contains modified or untracked files, use --force to delete it`)
@@ -433,22 +666,26 @@ async function removeWorktree(repoPath, worktreePath, options, gitBin) {
   // - the re-list failed after a successful prune: the registration may already be dropped, so
   //   the restored tree can be UNREGISTERED (nothing lost; `git worktree repair` re-registers it).
   let pruned = false
+  // Set once the re-list returned: from then on the registration state is known.
+  let relisted = false
 
   try {
-    await runGit(gitBin, ['worktree', 'prune'], root)
+    await runInertGit(gitBin, ['worktree', 'prune'], root)
     pruned = true
 
-    const stillRegistered = parseWorktrees(await runGit(gitBin, ['worktree', 'list', '--porcelain'], root)).some(
-      tree => realKey(tree.path) === key
-    )
+    const relistedTrees = parseWorktrees(await runInertGit(gitBin, ['worktree', 'list', '--porcelain'], root))
+
+    relisted = true
+
+    const stillRegistered = relistedTrees.some(tree => realKey(tree.path) === key)
 
     if (stillRegistered) {
       throw gitError(`worktree is still registered after prune: ${resolvedTree}`)
     }
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err)
-    // Only the re-list throwing leaves the registration unknown; our own "still registered" error does not.
-    const unknown = pruned && !/still registered after prune/.test(reason)
+    // Pruned but the re-list did not return: the registration is unknown.
+    const unknown = pruned && !relisted
 
     try {
       fs.renameSync(trash, resolvedTree)
