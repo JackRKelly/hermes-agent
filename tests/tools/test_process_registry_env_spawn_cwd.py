@@ -1,6 +1,7 @@
 """Background launches on environment-backed backends run in the requested cwd."""
 
 import shutil
+import subprocess
 import time
 
 import pytest
@@ -9,6 +10,21 @@ from tools.environments.local import LocalEnvironment
 from tools.process_registry import ProcessRegistry
 
 
+def _nohup_can_detach() -> bool:
+    """Apple's nohup exits 127 ("can't detach from console") in a session with no console."""
+    try:
+        return subprocess.run(["nohup", "true"], stdin=subprocess.DEVNULL, capture_output=True, check=False).returncode == 0
+    except OSError:
+        return False
+
+
+_NOHUP_OK = _nohup_can_detach()
+
+
+@pytest.mark.skipif(
+    not _NOHUP_OK,
+    reason="nohup cannot detach here (no console session); spawn_via_env targets sandbox backends",
+)
 @pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
 def test_spawn_via_env_runs_command_in_requested_cwd(tmp_path):
     default_dir = tmp_path / "env-default"

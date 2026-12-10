@@ -20,7 +20,7 @@ _PENDING = {"PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "WAITING", "REQUESTE
 
 def _gh_json(args: list[str]) -> Any:
     try:
-        proc = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8",
+        proc = subprocess.run(["gh", *args], capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
                               errors="replace", timeout=GH_TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SourceUnavailable(f"gh {' '.join(args[:2])} failed: {exc}") from exc

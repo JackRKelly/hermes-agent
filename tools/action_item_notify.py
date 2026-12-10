@@ -110,7 +110,7 @@ def notify_jack(args: dict) -> str:
     try:
         # The script needs HOME and the kanban home to find the boards, never a provider key or bot token:
         # run it with the sanitized child env, not the gateway's whole environment.
-        done = subprocess.run(build_argv(script, sender, clean), capture_output=True,
+        done = subprocess.run(build_argv(script, sender, clean), capture_output=True, stdin=subprocess.DEVNULL,
                               text=True, encoding="utf-8", errors="replace",
                               timeout=RUN_TIMEOUT, check=False, env=hermes_subprocess_env())
     except subprocess.TimeoutExpired:
