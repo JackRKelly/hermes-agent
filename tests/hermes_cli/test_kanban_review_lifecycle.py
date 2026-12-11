@@ -778,6 +778,20 @@ def test_active_pr_guard_still_holds_non_envelope_tags(kanban_home: Path, body: 
         assert kbd.check_respawn_guard(conn, tid) == "active_pr"
 
 
+@pytest.mark.parametrize("body", [
+    "PR https://github.com/o/r/pull/9 at head abc",
+    "[PR #9](https://github.com/o/r/pull/9)",
+    "State at park: PR https://github.com/o/r/pull/9",
+    "Result: PR https://github.com/o/r/pull/9",
+])
+def test_active_pr_guard_still_holds_worker_pr_note_forms(kanban_home: Path, body: str) -> None:
+    """Worker-written PR notes are not envelopes, so each one still arms the guard."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="builder", assignee="dev")
+        _comment_at(conn, tid, body, 60)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
 @pytest.mark.parametrize("body, expected", [
     ("[action-item:v1] {}", True),
     ("\n  [jack-approved:x] ok", True),
