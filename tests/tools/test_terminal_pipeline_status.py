@@ -40,7 +40,8 @@ def _script(command: str, pipe_marker: str = PIPE_MARKER) -> str:
 
 def _run_result(bash: str, command: str, pipe_marker: str = PIPE_MARKER) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [bash, "-c", _script(command, pipe_marker)], capture_output=True, text=True, check=False,
+        [bash, "-c", _script(command, pipe_marker)], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", check=False,
     )
 
 
@@ -89,9 +90,40 @@ def _seen(result: subprocess.CompletedProcess) -> tuple[int, str, str]:
 def test_capturing_pipestatus_changes_nothing_the_model_sees(bash, command, exit_code, stdout):
     """The capture is side data: the shell's own ``$?`` and output, no wrapper text."""
     seen_code, seen_stdout, seen_stderr = _seen(_run_result(bash, command))
-    bare = subprocess.run([bash, "-c", command], capture_output=True, text=True, check=False)
+    bare = subprocess.run(
+        [bash, "-c", command], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
 
     # ``stdout=None`` marks output that differs per bash version (``echo hi \``): the bare run is the truth.
     assert (seen_code, seen_stdout) == (exit_code, bare.stdout if stdout is None else stdout)
     assert (seen_code, seen_stdout) == (bare.returncode, bare.stdout)
     assert "__hermes" not in seen_stderr
+
+
+def test_exported_capture_variable_does_not_persist_through_the_snapshot(bash, tmp_path):
+    """After a user ``set -a`` the capture variable is exported and re-dumped into the snapshot.
+
+    The next command sources it, so without clearing it before the ``eval`` a bash 3.2 parse
+    error would look like a command that ran and report 1 instead of 2 for the rest of the session.
+    """
+    snapshot = tmp_path / "snapshot.sh"
+    snapshot.write_text("", encoding="utf-8")
+
+    def run_wrapped(command: str) -> subprocess.CompletedProcess:
+        script = _wrap_command_script(
+            command, quoted_cwd="/tmp", quoted_snap=str(snapshot),
+            snap_tmp_template=str(tmp_path / "snap.XXXXXX"), passthrough_names=(),
+            snapshot_ready=True, cwd_marker=CWD_MARKER, pipe_marker=PIPE_MARKER,
+        )
+        return subprocess.run(
+            [bash, "-c", script], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+        )
+
+    assert run_wrapped("set -a").returncode == 0
+    command = "echo 'unbalanced"
+    seen_code, seen_stdout, _ = _seen(run_wrapped(command))
+    bare = subprocess.run(
+        [bash, "-c", command], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
+
+    assert (seen_code, seen_stdout) == (bare.returncode, bare.stdout) == (2, "")
