@@ -1698,8 +1698,8 @@ def check_respawn_guard(
             conn, "task_events", task_id, success, "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed')")):
         return "recent_success"
 
-    # 4. This card's own PR (first cited on this card, not another; see
-    #    kanban_db_respawn_pr) in a recent comment — a prior worker opened it.
+    # 4. This card's own PR (first cited on this card, not another; see kanban_db_respawn_pr) in
+    #    a recent comment — a prior worker opened it. Jack-park envelopes never arm this guard.
     #    Exception: a handoff AFTER the newest PR comment (operator reassign,
     #    reviewer changes_requested, review reopen) names the profile that must
     #    now work on THAT PR — a closer or the implementer finishing it, not a
