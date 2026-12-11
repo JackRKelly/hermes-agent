@@ -60,6 +60,23 @@ def script_path() -> Path:
     return get_default_hermes_root() / "scripts" / "notify_jack.py"
 
 
+def sender_python() -> Path:
+    """The interpreter the sender runs on: the selected dependency environment's python on a PM install.
+
+    PM's bare store python has the repo and the dependency site-packages only on its in-process
+    ``sys.path``, so a child on it cannot import ``cryptography`` (Web Push signing), the same failure cron's
+    no-agent scripts hit (``cron/scheduler_script.py::_posix_cron_script_argv``). A dev venv or other
+    non-PM install has no store python and already runs on its own, so ``sys.executable`` is right there.
+    May raise ``RuntimeError`` when PM's install record is malformed."""
+    from hermes_cli._launchers import resolve_store_python
+    from pm.environments import project_python
+
+    repo = Path(__file__).resolve().parents[1]
+    if resolve_store_python(repo) is None:
+        return Path(sys.executable)
+    return project_python(repo)
+
+
 def _validated(args: dict) -> tuple[dict[str, Any], str | None]:
     """``(clean args, error)``: shapes only; whether the link resolves or the text is allowed is the script's call."""
     for name in ("link", "title", "body", "dedupe_key"):
@@ -79,9 +96,10 @@ def _validated(args: dict) -> tuple[dict[str, Any], str | None]:
     return {"link": link, "title": title, "body": body, "dedupe_key": key, "urgent": urgent}, None
 
 
-def build_argv(script: Path, sender: str, clean: dict[str, Any]) -> list[str]:
-    """The exact command. ``--flag=value`` keeps a title or body that starts with ``-`` a value, not an option."""
-    argv = [sys.executable, str(script), f"--sender={sender}", f"--link={clean['link']}",
+def build_argv(script: Path, sender: str, clean: dict[str, Any], python: Path) -> list[str]:
+    """The exact command, run on ``python`` (see ``sender_python``). ``--flag=value`` keeps a title or body
+    that starts with ``-`` a value, not an option."""
+    argv = [str(python), str(script), f"--sender={sender}", f"--link={clean['link']}",
             f"--title={clean['title']}", f"--body={clean['body']}", f"--dedupe-key={clean['dedupe_key']}"]
     if clean["urgent"]:
         argv.append("--urgent")
@@ -103,6 +121,13 @@ def notify_jack(args: dict) -> str:
     if not script.is_file():
         return tool_error(f"notify_jack: {script} is missing: the assistant install (Web Push sender) has "
                           "not been done on this machine yet, so nothing was sent.")
+    try:
+        python = sender_python()
+    except RuntimeError as exc:  # malformed PM install record: fail closed, never the bare store python
+        return tool_error(f"notify_jack: dependency environment could not be selected: {exc}. Nothing was sent.")
+    if not python.is_file():
+        return tool_error(f"notify_jack: dependency environment interpreter is missing: {python}. "
+                          "Nothing was sent.")
     # The sender is the session's profile, never an argument: the script rate limits per sender.
     sender = kt._persisted_identity()
     from tools.environments.local import hermes_subprocess_env
@@ -110,8 +135,8 @@ def notify_jack(args: dict) -> str:
     try:
         # The script needs HOME and the kanban home to find the boards, never a provider key or bot token:
         # run it with the sanitized child env, not the gateway's whole environment.
-        done = subprocess.run(build_argv(script, sender, clean), capture_output=True, stdin=subprocess.DEVNULL,
-                              text=True, encoding="utf-8", errors="replace",
+        done = subprocess.run(build_argv(script, sender, clean, python), capture_output=True,
+                              stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
                               timeout=RUN_TIMEOUT, check=False, env=hermes_subprocess_env())
     except subprocess.TimeoutExpired:
         return tool_error(f"notify_jack: the sender did not finish within {RUN_TIMEOUT}s; it may or may not "

@@ -15,6 +15,9 @@ import tools.action_item_notify as notify
 import tools.action_item_tools  # registers the tools
 from tools.registry import invalidate_check_fn_cache, registry
 
+# The fixtures below replace ``sender_python`` with a stub; the interpreter-selection tests need the real one.
+REAL_SENDER_PYTHON = notify.sender_python
+
 GOOD = {"link": "t_1a2b3c4d", "title": "Your tap is waiting", "body": "Merge window closes in 40 min.",
         "dedupe_key": "t_1a2b3c4d-merge"}
 
@@ -25,6 +28,11 @@ def script(tmp_path, monkeypatch):
     path.parent.mkdir()
     path.write_text("# stub: never run\n", encoding="utf-8")
     monkeypatch.setattr(notify, "script_path", lambda: path)
+    # A stand-in interpreter file: the tool checks it exists, and subprocess.run is faked, so it never runs.
+    python = tmp_path / "venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("# stub: never run\n", encoding="utf-8")
+    monkeypatch.setattr(notify, "sender_python", lambda: python)
     monkeypatch.setenv("HERMES_PROFILE", "crew-pilot-captain")
     for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
         monkeypatch.delenv(var, raising=False)
@@ -64,7 +72,8 @@ def test_argv_is_exact_and_sender_comes_from_the_session(script, runs):
     out = call()
     assert out == {"sent": 1, "held": False, "refused": None}
     (run,) = runs.calls
-    assert run["argv"] == [sys.executable, str(script), "--sender=crew-pilot-captain", "--link=t_1a2b3c4d",
+    python = str(script.parent.parent / "venv" / "bin" / "python")
+    assert run["argv"] == [python, str(script), "--sender=crew-pilot-captain", "--link=t_1a2b3c4d",
                            "--title=Your tap is waiting", "--body=Merge window closes in 40 min.",
                            "--dedupe-key=t_1a2b3c4d-merge", "--json"]
     assert run.get("shell") is not True and run["timeout"] == notify.RUN_TIMEOUT
@@ -152,3 +161,60 @@ def test_non_json_output_and_a_timeout_are_errors(script, runs, monkeypatch):
 def test_script_path_is_under_the_hermes_root_scripts_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     assert notify.script_path().parts[-2:] == ("scripts", "notify_jack.py")
+
+
+@pytest.fixture
+def real_selection(script, monkeypatch):
+    """Use the real ``sender_python`` with PM's two lookups patched: ``(store python or None, env python)``."""
+    monkeypatch.setattr(notify, "sender_python", REAL_SENDER_PYTHON)
+
+    def select(store, project):
+        monkeypatch.setattr("hermes_cli._launchers.resolve_store_python", lambda repo: store)
+        if isinstance(project, Exception):
+            def boom(repo):
+                raise project
+            monkeypatch.setattr("pm.environments.project_python", boom)
+        else:
+            monkeypatch.setattr("pm.environments.project_python", lambda repo: project)
+
+    return select
+
+
+def test_a_pm_install_runs_the_sender_on_the_dependency_env_python_not_the_store_python(
+        real_selection, runs, tmp_path):
+    env_python = tmp_path / "env" / "bin" / "python"
+    env_python.parent.mkdir(parents=True)
+    env_python.write_text("# stub\n", encoding="utf-8")
+    real_selection(tmp_path / "store" / "bin" / "python3", env_python)
+    assert "error" not in call()
+    argv0 = runs.calls[0]["argv"][0]
+    assert argv0 == str(env_python) and argv0 != sys.executable
+
+
+def test_a_non_pm_install_keeps_the_running_interpreter(real_selection, runs):
+    real_selection(None, RuntimeError("project_python must not be asked without a store python"))
+    assert "error" not in call()
+    assert runs.calls[0]["argv"][0] == sys.executable
+
+
+def test_c_a_missing_env_interpreter_is_an_error_and_nothing_runs(real_selection, runs, tmp_path):
+    missing = tmp_path / "gone" / "bin" / "python"
+    real_selection(tmp_path / "store" / "bin" / "python3", missing)
+    out = call()
+    assert f"dependency environment interpreter is missing: {missing}" in out["error"]
+    assert "Nothing was sent" in out["error"] and runs.calls == []
+
+
+def test_c_a_malformed_pm_record_is_an_error_and_nothing_runs(real_selection, runs, tmp_path):
+    real_selection(tmp_path / "store" / "bin" / "python3", RuntimeError("malformed install record"))
+    out = call()
+    assert "malformed install record" in out["error"] and "Nothing was sent" in out["error"]
+    assert runs.calls == []
+
+
+def test_d_the_chosen_interpreter_can_import_cryptography():
+    """Live, no mocks: Web Push signing needs ``cryptography`` in the sender's own interpreter, isolated
+    (``-I``) so the test process's ``sys.path`` cannot paper over a bare store python."""
+    done = subprocess.run([str(REAL_SENDER_PYTHON()), "-I", "-c", "import cryptography"],
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
