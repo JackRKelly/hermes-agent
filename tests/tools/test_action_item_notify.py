@@ -212,9 +212,39 @@ def test_c_a_malformed_pm_record_is_an_error_and_nothing_runs(real_selection, ru
     assert runs.calls == []
 
 
-def test_d_the_chosen_interpreter_can_import_cryptography():
-    """Live, no mocks: Web Push signing needs ``cryptography`` in the sender's own interpreter, isolated
-    (``-I``) so the test process's ``sys.path`` cannot paper over a bare store python."""
-    done = subprocess.run([str(REAL_SENDER_PYTHON()), "-I", "-c", "import cryptography"],
+def _selected_venv(tmp_path, *, with_cryptography: bool):
+    """A venv shaped like PM's selected one: its own ``bin/python`` and site-packages, no system packages."""
+    from pathlib import Path
+
+    from pm.environments import site_packages
+
+    venv = tmp_path / "selected-venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").symlink_to(sys.executable)
+    (venv / "pyvenv.cfg").write_text(
+        f"home = {Path(sys.base_prefix) / 'bin'}\ninclude-system-site-packages = false\n", encoding="utf-8")
+    deps = site_packages(venv)
+    deps.mkdir(parents=True)
+    if with_cryptography:
+        (deps / "cryptography.py").write_text("__version__ = 'stub'\n", encoding="utf-8")
+    return venv
+
+
+@pytest.mark.parametrize(("with_cryptography", "expect_ok"), [(True, True), (False, False)])
+def test_d_the_selected_env_python_is_chosen_and_must_hold_cryptography(
+        tmp_path, monkeypatch, with_cryptography, expect_ok):
+    """Drives PM's real ``project_python`` (only the store lookup and ``selected_venv`` are patched, as in
+    the cron script test): the chosen interpreter is the selected venv's, and an isolated (``-I``) child of
+    it imports ``cryptography`` only when that venv carries it. The twin without it is the red case: a
+    sender python lacking ``cryptography`` (the bare store python) exits non-zero."""
+    venv = _selected_venv(tmp_path, with_cryptography=with_cryptography)
+    monkeypatch.setattr("hermes_cli._launchers.resolve_store_python",
+                        lambda repo: tmp_path / "store" / "bin" / "python3")
+    monkeypatch.setattr("pm.environments.selected_venv", lambda repo: venv)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+
+    chosen = REAL_SENDER_PYTHON()
+    assert chosen == venv / "bin" / "python" and str(chosen) != sys.executable
+    done = subprocess.run([str(chosen), "-I", "-c", "import cryptography"],
                           capture_output=True, text=True, timeout=60, check=False)
-    assert done.returncode == 0, done.stderr
+    assert (done.returncode == 0) is expect_ok, done.stderr
