@@ -140,7 +140,7 @@ def test_malformed_file_is_no_hold_and_never_raises(board, content, caplog):
     _tick(conn, spawned)
     _tick(conn, spawned)
     assert spawned == [tid]
-    assert sum("provider holds ignored" in r.message for r in caplog.records) <= 1
+    assert sum("provider holds (" in r.message for r in caplog.records) <= 1
 
 
 def test_missing_file_is_no_hold(board):
@@ -284,12 +284,14 @@ def test_exempt_list_drops_non_strings_and_still_exempts_the_valid_ids(board):
     assert spawned == [urgent] and other not in spawned
 
 
-def test_exemption_is_per_provider_and_hold_without_exempt_is_unchanged(board):
+def test_exemption_is_per_provider_and_empty_or_missing_exempt_keeps_the_hold(board):
     conn, home = board
     tid = kb.create_task(conn, title="claude", assignee="p1")
     _write_holds(home, {CLAUDE: _bad_record(), "openai": _bad_record(exempt=[tid])})
     assert kph.hold_for_card(conn, tid, "p1") is not None  # another provider's exempt list never applies
     _write_holds(home, {CLAUDE: _bad_record(exempt=[])})
+    assert kph.hold_for_card(conn, tid, "p1") is not None
+    _write_holds(home, {CLAUDE: _bad_record()})  # no exempt key at all
     assert kph.hold_for_card(conn, tid, "p1") is not None
 
 
