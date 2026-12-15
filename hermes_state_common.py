@@ -775,7 +775,10 @@ CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
 # gateway runtime reaches it. Such a release (schema_version 31 too, and it never refuses a newer schema)
 # otherwise dies on the bare FK with no hint. It prints the RAISE text verbatim and buckets errors by phrase,
 # so the text must stay free of the words it reads as storage damage, lock contention or disk trouble.
-DEFERRED_INDEX_SQL = """
+# Share the exact expression with retirement so SQLite can seek by session id.
+ROUTE_SESSION_SQL = _sql_json_extract("entry_json", "$.session_id")
+DEFERRED_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS idx_gateway_routing_session ON gateway_routing({ROUTE_SESSION_SQL});
 DROP TRIGGER IF EXISTS sessions_runtime_ledger_delete_guard;
 CREATE TRIGGER IF NOT EXISTS sessions_runtime_ledger_delete_guard
 BEFORE DELETE ON sessions

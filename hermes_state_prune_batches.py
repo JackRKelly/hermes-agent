@@ -125,11 +125,20 @@ def _units_still_prunable(db, conn, units: list[list[str]], *, exclude_active_wr
     deleting a compression ancestor without its reopened tip cuts the start off a chat in use, and
     deleting part of a chat the user just pinned is not what the filter selected. Members already
     gone (deleted by someone else) do not count against their unit."""
-    from hermes_state_maintenance import _CONTINUATION_EDGE_SQL, _not_pinned_sql
+    from hermes_state_maintenance import _CONTINUATION_EDGE_SQL
     ids = [sid for unit in units for sid in unit]
     present: set[str] = set()
     ok: set[str] = set()  # ended and (unless the filter opted in to pinned rows) not pinned
-    pin_clause = f"AND {_not_pinned_sql()}" if exclude_pinned else ""
+    # Reverse the selection's pinned-tail walk: seek only this row's compression
+    # ancestors, including those outside the batch. UNION stops malformed cycles.
+    pin_clause = f"""AND COALESCE(s.pinned, 0) = 0 AND NOT EXISTS (
+        WITH RECURSIVE ancestors(id) AS (
+            SELECT s.id
+            UNION
+            SELECT p.id FROM ancestors a JOIN sessions c ON c.id = a.id
+            JOIN sessions p ON p.id = c.parent_session_id WHERE {_CONTINUATION_EDGE_SQL}
+        ) SELECT 1 FROM ancestors a JOIN sessions p ON p.id = a.id WHERE p.pinned = 1
+    )""" if exclude_pinned else ""
     for chunk in _id_chunks(ids):
         ph = _placeholders(chunk)
         present.update(row[0] for row in conn.execute(f"SELECT id FROM sessions WHERE id IN ({ph})", chunk))

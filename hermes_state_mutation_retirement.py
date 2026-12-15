@@ -323,15 +323,11 @@ def retire_routes(conn, session_ids, *, expiring=()):
         _mark_retired(conn, RETIRED_PREFIX + sid, expires=sid in expiring, own=True)
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.api.settings.v1.' + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', (VIEWER_CLOSE_PREFIX + sid,))
-    # SQLite picks the matching routes: parsing every route's JSON in Python (16k on the builder
-    # store) cost ~0.6 s of write lock per prune batch. A malformed entry names no target and stays,
-    # as with ``entry_session_id``.
-    for row in conn.execute(
-            "SELECT scope,session_key FROM gateway_routing WHERE CASE WHEN json_valid(entry_json) THEN "
-            "json_extract(entry_json,'$.session_id') IN (SELECT value FROM json_each(?)) END",
-            (json.dumps(list(set(session_ids))),)).fetchall():
-        conn.execute("DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?",
-                     (row['scope'], row['session_key']))
+    # Seek the expression index inside the fence, including routes added since selection.
+    # Malformed JSON has a NULL target and stays.
+    from hermes_state_common import ROUTE_SESSION_SQL
+    conn.execute(f"DELETE FROM gateway_routing WHERE {ROUTE_SESSION_SQL} IN (SELECT value FROM json_each(?))",
+                 (json.dumps(list(set(session_ids))),))
 
 
 def route_namespace(session_key):

@@ -214,6 +214,45 @@ def test_a_lineage_pinned_since_the_select_is_kept(make_db, spy):
     assert "root" not in ids and "tip" not in ids
 
 
+def test_recheck_follows_pins_above_the_selected_tail(make_db):
+    db = make_db()
+    _old_session(db, "top", end_reason="compression")
+    _old_session(db, "mid", parent="top", end_reason="compression")
+    _old_session(db, "leaf", parent="mid")
+    _old_session(db, "other")
+    # Only the ancestor outside this batch was pinned, as on older stores.
+    db._write_sql("UPDATE sessions SET pinned=1 WHERE id='top'")
+    with db._read_ctx() as conn:
+        assert batches_mod._units_still_prunable(
+            db, conn, [["leaf"], ["other"]], exclude_active_write_guards=True,
+            exclude_pinned=True) == ["other"]
+
+
+def test_batch_does_not_scan_sessions_or_routes(make_db, spy):
+    db = make_db()
+    _old_session(db, "gone")
+    db._write_sql("INSERT INTO gateway_routing VALUES ('', 'broken', 'not JSON', 0)")
+    statements = []
+
+    def add_route():
+        db.save_gateway_routing_entry("late", '{"session_id":"gone"}', scope="extra")
+        db._conn.set_trace_callback(statements.append)
+
+    _before_batch_holding(spy, "gone", add_route)
+    try:
+        assert db.prune_sessions(older_than_days=0, source="batch") == 1
+    finally:
+        db._conn.set_trace_callback(None)
+    assert db.load_gateway_routing_entries(scope="extra") == {}
+    assert db.load_gateway_routing_entries() == {"broken": "not JSON"}
+    # Inspect the actual batch SQL, not a copy of the predicates in the test.
+    for marker in ("s.ended_at IS NOT NULL", "FROM gateway_routing"):
+        sql = next(stmt for stmt in statements if marker in stmt)
+        plan = [row[3] for row in db._conn.execute("EXPLAIN QUERY PLAN " + sql)]
+        assert not any(step.split()[:2] in (["SCAN", "p"], ["SCAN", "s"], ["SCAN", "gateway_routing"])
+                       for step in plan), plan
+
+
 def test_a_pinned_session_is_still_deleted_when_the_filter_opted_in(make_db, spy):
     db = make_db()
     _lineage(db)
