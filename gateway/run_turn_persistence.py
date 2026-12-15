@@ -317,6 +317,13 @@ class GatewayTurnPersistenceMixin:
         response = str(response or "").strip()
         return f"{response}\n\n{notice}" if response else notice
 
+    def _hmwa_failed_turn_reply(self, response, agent_result, event, session_key):
+        """The text a failed human turn delivers: the failure plus its retry notice, except a provider
+        usage wall, which holds the message and says so once (``gateway/usage_wall_hold.py``)."""
+        from gateway import usage_wall_hold
+        response = self._hmwa_add_failed_turn_notice(response, self._hmwa_failed_turn_notice(agent_result))
+        return usage_wall_hold.on_turn_failed(self, agent_result, event, session_key, response)
+
     def _hmwa_failed_turn_notice(self, agent_result):
         """Choose retry guidance without assuming completed tool effects can be repeated safely."""
         from gateway.media_repair import _current_turn_messages
