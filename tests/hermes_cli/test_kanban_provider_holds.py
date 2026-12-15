@@ -17,6 +17,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_provider_breaker as kbpb
 from hermes_cli import kanban_provider_holds as kph
+from hermes_cli.kanban_db_dispatch_caps import FastLaneSettings
 
 CLAUDE = "claude-sub"
 
@@ -40,9 +41,12 @@ def board(tmp_path, monkeypatch):
 
 
 def _hold(home, provider=CLAUDE, *, until=None, since=1797300000):
+    _write_holds(home, {provider: {"reason": "Claude reserve", "since": since, "until": until, "set_by": "test"}})
+
+
+def _write_holds(home, holds):
     (home / "state").mkdir(exist_ok=True)
-    (home / "state" / "provider-holds.json").write_text(json.dumps({"holds": {provider: {
-        "reason": "Claude reserve", "since": since, "until": until, "set_by": "test"}}}))
+    (home / "state" / "provider-holds.json").write_text(json.dumps({"holds": holds}))
 
 
 def _tick(conn, spawned):
@@ -84,7 +88,7 @@ def test_other_provider_profile_and_override_keep_spawning(board):
     conn, home = board
     other = kb.create_task(conn, title="codex profile", assignee="p3")
     leased = kb.create_task(conn, title="leased", assignee="p1")
-    conn.execute("UPDATE tasks SET provider_override = 'openai-codex' WHERE id = ?", (leased,))
+    conn.execute("UPDATE tasks SET model_override = 'm', provider_override = 'openai-codex' WHERE id = ?", (leased,))
     conn.commit()
     _hold(home)
     spawned: list[str] = []
@@ -95,7 +99,7 @@ def test_other_provider_profile_and_override_keep_spawning(board):
 def test_override_onto_held_provider_is_held_even_for_unheld_profile(board):
     conn, home = board
     tid = kb.create_task(conn, title="forced", assignee="p3")
-    conn.execute("UPDATE tasks SET provider_override = ? WHERE id = ?", (CLAUDE, tid))
+    conn.execute("UPDATE tasks SET model_override = 'm', provider_override = ? WHERE id = ?", (CLAUDE, tid))
     conn.commit()
     _hold(home)
     spawned: list[str] = []
@@ -154,3 +158,77 @@ def test_dry_run_reports_without_writing_event(board):
     res = kbd.dispatch_once(conn, dry_run=True)
     assert (tid, "provider_reserved") in res.respawn_guarded
     assert "provider_reserved" not in _events(conn, tid)
+
+
+def _bad_record(**fields):
+    return {"reason": "r", "since": 1797300000, "until": None, "set_by": "t", **fields}
+
+
+@pytest.mark.parametrize("record", [
+    _bad_record(since=[1]), _bad_record(since={"a": 1}), _bad_record(since=2**70), _bad_record(since="x"),
+    _bad_record(since=-1), _bad_record(since=True), _bad_record(until="soon"), _bad_record(until=[1]),
+    "not an object", None, [], 5,
+], ids=["since-list", "since-dict", "since-huge", "since-string", "since-negative", "since-bool",
+        "until-string", "until-list", "record-string", "record-null", "record-list", "record-int"])
+def test_malformed_hold_record_is_ignored_and_dispatch_continues(board, record):
+    """Every hold field is untrusted: one bad record drops that hold only and never stops a tick."""
+    conn, home = board
+    held = kb.create_task(conn, title="claude", assignee="p1")
+    other = kb.create_task(conn, title="codex", assignee="p3")
+    _write_holds(home, {CLAUDE: record})
+    spawned: list[str] = []
+    res = _tick(conn, spawned)
+    assert sorted(spawned) == sorted([held, other])
+    assert (held, "provider_reserved") not in res.respawn_guarded
+
+
+def test_null_since_is_a_valid_hold(board):
+    conn, home = board
+    tid = kb.create_task(conn, title="held", assignee="p1")
+    _hold(home, since=None)
+    spawned: list[str] = []
+    _tick(conn, spawned)
+    _tick(conn, spawned)
+    assert spawned == [] and _events(conn, tid).count("provider_reserved") == 1
+
+
+def test_one_bad_record_does_not_cancel_a_good_hold_on_another_provider(board):
+    conn, home = board
+    claude = kb.create_task(conn, title="claude", assignee="p1")
+    codex = kb.create_task(conn, title="codex", assignee="p3")
+    _write_holds(home, {CLAUDE: _bad_record(), "openai": _bad_record(since=[1])})
+    spawned: list[str] = []
+    _tick(conn, spawned)
+    assert spawned == [codex] and claude not in spawned
+
+
+def test_fast_lane_card_honors_hold_and_bad_hold_fails_open(board):
+    conn, home = board
+    settings = FastLaneSettings(created_by=("fast-user",), max_running=2)
+    tid = kb.create_task(conn, title="fast", assignee="p1", created_by="fast-user")
+    _hold(home)
+    spawned: list[str] = []
+    res = kbd.dispatch_once(conn, spawn_fn=lambda t, w, board=None: spawned.append(t.id) or 1, fast_lane=settings)
+    assert spawned == [] and (tid, "provider_reserved") in res.respawn_guarded
+    _write_holds(home, {CLAUDE: _bad_record(since=[1])})
+    kbd.dispatch_once(conn, spawn_fn=lambda t, w, board=None: spawned.append(t.id) or 1, fast_lane=settings)
+    assert spawned == [tid]
+
+
+def test_disallowed_override_is_judged_on_the_provider_that_actually_runs(board, monkeypatch):
+    """The override policy would clear this override before the spawn, so the card runs on p1's Claude and is held
+    by a Claude hold, and a hold on the override's provider does not apply."""
+    from hermes_cli import kanban_override_policy as kbop
+    conn, home = board
+    tid = kb.create_task(conn, title="leased", assignee="p1")
+    conn.execute("UPDATE tasks SET model_override = 'm', provider_override = 'openai-codex' WHERE id = ?", (tid,))
+    conn.commit()
+    monkeypatch.setattr(kbop, "check_override", lambda *a, **k: "refused")
+    _hold(home, "openai-codex")
+    spawned: list[str] = []
+    _tick(conn, spawned)
+    assert spawned == [tid]  # Claude is not held; the refused codex override is not what runs
+    _hold(home)
+    spawned.clear()
+    _tick(conn, spawned)
+    assert spawned == []  # held on the profile's own provider

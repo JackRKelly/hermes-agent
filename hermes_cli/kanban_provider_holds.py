@@ -10,9 +10,9 @@ Contract: ``<root Hermes home>/state/provider-holds.json``::
     {"holds": {"<provider>": {"reason": "...", "since": 1797300000, "until": null, "set_by": "..."}}}
 
 A hold is active when its provider key is present and ``until`` is null or later than now. A missing,
-unreadable or malformed file means no holds (fail open: a broken file must never stop the board), logged
-once per change. Unlike the provider breaker (which reacts to a dead provider and pauses every profile on
-it), a hold is checked against the card's EFFECTIVE provider, so a card leased to another provider keeps
+unreadable or malformed file, and any single malformed record (non-object, bad ``until`` or ``since``), means
+no hold for it (fail open: a broken file must never stop the board), logged once per change. Unlike the
+provider breaker (which reacts to a dead provider and pauses every profile on it), a hold is checked against the card's EFFECTIVE provider, so a card leased to another provider keeps
 spawning. A held card is left untouched in ``ready``: no failure counter, no block, no status change.
 Running cards, chat sessions and cron never consult this module.
 """
@@ -34,6 +34,8 @@ log = logging.getLogger(__name__)
 # Reason string counted in ``result.respawn_guarded``; health maps it to ``held_back.other`` (its schema-1 keys are a fixed contract).
 HELD_REASON = "provider_reserved"
 _EVENT_KIND = "provider_reserved"
+# SQLite binds integers as signed 64-bit; a larger ``since`` raises OverflowError at bind time.
+_MAX_SINCE = 2**63 - 1
 
 # Last problem logged per file, so a persistently broken file warns once per change, not once per tick.
 _last_logged: dict[str, str] = {}
@@ -70,17 +72,41 @@ def active_holds(now: Optional[int] = None) -> dict[str, dict[str, Any]]:
     except (ValueError, KeyError, TypeError) as exc:
         _note_once(path, f"malformed: {exc!r}")
         return {}
-    _note_once(path, "")
     now = int(time.time()) if now is None else int(now)
     active: dict[str, dict[str, Any]] = {}
+    problems: list[str] = []
     for provider, rec in holds.items():
-        rec = rec if isinstance(rec, dict) else {}
-        until = rec.get("until")
-        if isinstance(until, bool) or not (until is None or isinstance(until, (int, float))):
-            continue  # an unparseable expiry is not a hold: fail open like the file
-        if until is None or until > now:
-            active[str(provider)] = rec
+        hold, problem = _validate(rec, now)
+        if problem:
+            problems.append(f"{provider!r}: {problem}")
+        elif hold is not None:
+            active[str(provider)] = hold
+    # One log line per distinct set of bad records, so a persistently bad record warns once, not per tick.
+    _note_once(path, "; ".join(sorted(problems)))
     return active
+
+
+def _validate(rec: Any, now: int) -> tuple[Optional[dict[str, Any]], str]:
+    """``(active hold, "")``, ``(None, "")`` for an expired hold, or ``(None, problem)`` for a bad record.
+
+    Every field is untrusted input: ``since`` is bound into a SQL query and ``reason``/``set_by`` into an
+    event payload, so a bad shape must drop THAT hold (fail open) and never reach the dispatch tick.
+    """
+    if not isinstance(rec, dict):
+        return None, "record is not an object"
+    until, since = rec.get("until"), rec.get("since")
+    if isinstance(until, bool) or not (until is None or isinstance(until, (int, float))):
+        return None, "until is not a number or null"
+    if since is not None and (isinstance(since, bool) or not isinstance(since, int) or not 0 <= since <= _MAX_SINCE):
+        return None, "since is not null or a 64-bit non-negative integer"
+    if not (until is None or until > now):
+        return None, ""
+    # Text fields are display-only: coerce so a list or dict cannot leak into the event payload.
+    return {
+        "reason": rec["reason"] if isinstance(rec.get("reason"), str) else "",
+        "since": since, "until": until,
+        "set_by": rec["set_by"] if isinstance(rec.get("set_by"), str) else "",
+    }, ""
 
 
 def hold_for_card(conn: sqlite3.Connection, task_id: str, assignee: str) -> Optional[dict[str, Any]]:
@@ -94,8 +120,15 @@ def hold_for_card(conn: sqlite3.Connection, task_id: str, assignee: str) -> Opti
     if not holds:
         return None
     from hermes_cli import kanban_db_provider_breaker as kbpb
-    row = conn.execute("SELECT provider_override FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    override = (row["provider_override"] or "").strip() if row is not None else ""
+    row = conn.execute(
+        "SELECT model_override, provider_override FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    override = ""
+    if row is not None and row["model_override"]:
+        # The dispatcher's backstop clears an override the policy refuses before the worker starts, so
+        # such an override never decides the provider that actually runs: judge the card without it.
+        from hermes_cli import kanban_override_policy as kbop
+        if kbop.check_override(assignee, row["model_override"], row["provider_override"]) is None:
+            override = (row["provider_override"] or "").strip()
     return holds.get(override or kbpb.provider_for_profile(assignee))
 
 
