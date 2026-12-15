@@ -93,42 +93,68 @@ def _message_bytes(db, session_ids: list[str]) -> dict[str, int]:
     return sizes
 
 
-def plan_prune_batches(db, session_ids: list[str]) -> list[list[str]]:
-    """Split *session_ids* into delete batches bounded by message bytes and ids. A lineage unit is
-    never split: it is added whole, and one larger than the bounds becomes its own batch."""
+def plan_prune_batches(db, session_ids: list[str]) -> list[list[list[str]]]:
+    """Split *session_ids* into delete batches bounded by message bytes and ids. A batch is a list
+    of lineage units (:func:`_lineage_units`): a unit is never split, and one larger than the
+    bounds becomes its own batch. The units stay grouped so the batch can re-check each one."""
     sizes = _message_bytes(db, session_ids)
-    batches: list[list[str]] = []
-    batch: list[str] = []
-    batch_bytes = 0
+    batches: list[list[list[str]]] = []
+    batch: list[list[str]] = []
+    batch_bytes = batch_ids = 0
     for unit in _lineage_units(db, session_ids):
         unit_bytes = sum(sizes.get(sid, 0) for sid in unit)
         if batch and (batch_bytes + unit_bytes > PRUNE_BATCH_BYTES
-                      or len(batch) + len(unit) > PRUNE_BATCH_MAX_IDS):
+                      or batch_ids + len(unit) > PRUNE_BATCH_MAX_IDS):
             batches.append(batch)
-            batch, batch_bytes = [], 0
-        batch.extend(unit)
+            batch, batch_bytes, batch_ids = [], 0, 0
+        batch.append(unit)
         batch_bytes += unit_bytes
+        batch_ids += len(unit)
     if batch:
         batches.append(batch)
     return batches
 
 
-def _delete_batch(db, batch: list[str], *, exclude_active_write_guards: bool,
-                  reap_tombstones: bool) -> list[str]:
+def _units_still_prunable(db, conn, units: list[list[str]], *, exclude_active_write_guards: bool,
+                          exclude_pinned: bool) -> list[str]:
+    """The ids of the *units* still safe to delete, re-read under the write lock.
+
+    The select ran before this batch's turn (minutes earlier on a big prune), so a concurrent
+    writer can have reopened a session, pinned a chat or started a turn on it since. A unit is
+    all-or-nothing: when ANY surviving member fails the check the whole unit stays, because
+    deleting a compression ancestor without its reopened tip cuts the start off a chat in use, and
+    deleting part of a chat the user just pinned is not what the filter selected. Members already
+    gone (deleted by someone else) do not count against their unit."""
+    from hermes_state_maintenance import _not_pinned_sql
+    ids = [sid for unit in units for sid in unit]
+    present: set[str] = set()
+    ok: set[str] = set()  # ended and (unless the filter opted in to pinned rows) not pinned
+    pin_clause = f"AND {_not_pinned_sql()}" if exclude_pinned else ""
+    for chunk in _id_chunks(ids):
+        ph = _placeholders(chunk)
+        present.update(row[0] for row in conn.execute(f"SELECT id FROM sessions WHERE id IN ({ph})", chunk))
+        ok.update(row[0] for row in conn.execute(
+            f"SELECT s.id FROM sessions s WHERE s.ended_at IS NOT NULL {pin_clause} AND s.id IN ({ph})", chunk))
+    guarded = db._guarded_ids(conn, ok) if exclude_active_write_guards else set()
+    keep: list[str] = []
+    for unit in units:
+        members = [sid for sid in unit if sid in present]
+        if all(sid in ok and sid not in guarded for sid in members):
+            keep.extend(members)
+    return keep
+
+
+def _delete_batch(db, units: list[list[str]], *, exclude_active_write_guards: bool,
+                  exclude_pinned: bool, reap_tombstones: bool) -> list[str]:
     """One committed batch: re-check, fence and delete. Returns the ids actually removed."""
     from hermes_state_mutation_retirement import prune_retired_tombstones, retire_prunable
 
     def _do(conn) -> list[str]:
-        # The ids were selected before this batch's turn: re-check, under the write lock, what a
-        # concurrent writer can have changed since (reopened, now under a turn lease). The whole
-        # filter is not re-run: it would rescan the lineage graph inside the lock for every batch.
-        ids: set[str] = set()
-        for chunk in _id_chunks(batch):
-            ids.update(row[0] for row in conn.execute(
-                f"SELECT id FROM sessions WHERE ended_at IS NOT NULL AND id IN ({_placeholders(chunk)})", chunk))
-        if exclude_active_write_guards:
-            ids -= db._guarded_ids(conn, ids)
-        removable = retire_prunable(conn, sorted(ids), by_owner=True)
+        # The whole select filter is not re-run (it rescans the lineage graph, too slow under the
+        # lock for every batch); re-check only what a concurrent writer can change.
+        keep = _units_still_prunable(db, conn, units, exclude_active_write_guards=exclude_active_write_guards,
+                                     exclude_pinned=exclude_pinned)
+        removable = retire_prunable(conn, sorted(keep), by_owner=True)
         if reap_tombstones:
             prune_retired_tombstones(conn)  # every prune pass also reclaims expired deletion tombstones
         for chunk in _id_chunks(removable):
@@ -142,7 +168,7 @@ def _delete_batch(db, batch: list[str], *, exclude_active_write_guards: bool,
 
 
 def prune_in_batches(db, where: str, where_params: list, *, exclude_active_write_guards: bool,
-                     sessions_dir: Optional[Path], deleted_ids: Optional[list]) -> int:
+                     exclude_pinned: bool, sessions_dir: Optional[Path], deleted_ids: Optional[list]) -> int:
     """Delete the sessions *where* selects, one committed batch at a time; returns how many went.
 
     Per batch, right after its commit: ``on_session_delete``, transcript files and *deleted_ids*,
@@ -152,13 +178,13 @@ def prune_in_batches(db, where: str, where_params: list, *, exclude_active_write
     their cost to every batch's lock hold."""
     selected = [row[0] for row in db._read_all(f"SELECT s.id FROM sessions s WHERE {where}", where_params)]
     deleted = 0
-    batches = plan_prune_batches(db, selected) if selected else [[]]  # [[]]: still reap tombstones
+    batches = plan_prune_batches(db, selected) if selected else [[]]  # [[]]: still reap tombstones (no units)
     try:
         for index, batch in enumerate(batches):
             started = _clock()
             try:
                 removed = _delete_batch(db, batch, exclude_active_write_guards=exclude_active_write_guards,
-                                        reap_tombstones=index == 0)
+                                        exclude_pinned=exclude_pinned, reap_tombstones=index == 0)
             except Exception as exc:
                 if not deleted:
                     raise

@@ -36,12 +36,13 @@ def spy(monkeypatch):
     state = {"batches": [], "pauses": [], "now": 0.0, "before": None}
     real = batches_mod._delete_batch
 
-    def spy_delete(db, batch, **kwargs):
+    def spy_delete(db, units, **kwargs):
+        batch = [sid for unit in units for sid in unit]  # a batch is a list of lineage units
         if state["before"] is not None:
             state["before"](len(state["batches"]), batch)
-        state["batches"].append(list(batch))
+        state["batches"].append(batch)
         state["now"] += 0.75
-        return real(db, batch, **kwargs)
+        return real(db, units, **kwargs)
 
     monkeypatch.setattr(batches_mod, "_delete_batch", spy_delete)
     monkeypatch.setattr(batches_mod, "_clock", lambda: state["now"])
@@ -166,3 +167,124 @@ def test_a_failure_keeps_the_earlier_batches_and_reports_the_count(make_db, spy)
         assert db.get_session(sid) is None
     survivors = [sid for sid in (f"s{i}" for i in range(6)) if sid not in ids]
     assert len(survivors) == 2 and all(db.get_session(sid) is not None for sid in survivors)
+
+
+def _lineage(db, root="root", tip="tip"):
+    _old_session(db, root, end_reason="compression", payload="r" * 200)
+    _old_session(db, tip, parent=root, payload="t" * 200)
+
+
+def _before_batch_holding(spy, member, act):
+    """Run *act* once, right before the batch holding *member* (after the select and any earlier
+    batch's commit): the window a concurrent writer gets in a prune that takes minutes."""
+    def hook(index, batch):
+        if member in batch and not spy.get("acted"):
+            spy["acted"] = True
+            act()
+    spy["before"] = hook
+
+
+def test_a_tip_reopened_since_the_select_keeps_its_whole_lineage(make_db, spy):
+    db = make_db()
+    _populate(db, 2)
+    _lineage(db)
+    _before_batch_holding(spy, "root", lambda: db.reopen_session("tip"))
+
+    ids: list[str] = []
+    db.prune_sessions(older_than_days=0, source="batch", deleted_ids=ids)
+
+    assert spy["acted"]
+    # The reopened tip is a chat in use: its compression ancestor must not be cut off from it.
+    assert db.get_session("root") is not None and db.get_session("tip") is not None
+    assert "root" not in ids and "tip" not in ids
+
+
+def test_a_lineage_pinned_since_the_select_is_kept(make_db, spy):
+    db = make_db()
+    _populate(db, 2)
+    _lineage(db)
+    _before_batch_holding(spy, "root", lambda: db.set_session_pinned("tip", True))
+
+    ids: list[str] = []
+    db.prune_sessions(older_than_days=0, source="batch", deleted_ids=ids)
+
+    assert spy["acted"]
+    assert db.get_session("root") is not None and db.get_session("tip") is not None
+    assert "root" not in ids and "tip" not in ids
+
+
+def test_a_pinned_session_is_still_deleted_when_the_filter_opted_in(make_db, spy):
+    db = make_db()
+    _lineage(db)
+    db.set_session_pinned("tip", True)
+
+    assert db.prune_sessions(older_than_days=0, source="batch", include_pinned=True) == 2
+    assert db.get_session("root") is None and db.get_session("tip") is None
+
+
+def test_a_lineage_busy_since_the_select_is_kept_whole(make_db, spy):
+    db = make_db()
+    _lineage(db)
+    holder = f"pid={os.getpid()}:turn=late"
+    _before_batch_holding(
+        spy, "root", lambda: db.try_acquire_session_turn_lease("tip", holder, ttl_seconds=300.0))
+
+    assert db.prune_sessions(older_than_days=0, source="batch", exclude_active_write_guards=True) == 0
+    assert db.get_session("root") is not None and db.get_session("tip") is not None
+
+
+def test_a_local_conversation_stays_in_one_batch(make_db, monkeypatch, tmp_path):
+    """A reset conversation (owner + its reset child) is one unit, however small the byte cap."""
+    from tests.hermes_state.test_target_advance_fence import _local_session, _mutate
+    import hermes_state_runtime as rt
+
+    db = make_db()
+    epoch = rt.begin_runtime_epoch(db, instance_id="owner")
+    owner = _local_session(db, epoch, tmp_path)
+    child = _mutate(db, epoch, owner, "reset")["target_session_id"]
+    for sid in (owner, child):
+        db.append_message(sid, role="user", content="x" * 500)
+    _old_session(db, "other-a")
+    _old_session(db, "other-z")
+
+    ids = ["other-a", owner, child, "other-z"]
+    monkeypatch.setattr(batches_mod, "PRUNE_BATCH_BYTES", 250)
+    units = batches_mod._lineage_units(db, ids)
+    batches = batches_mod.plan_prune_batches(db, ids)
+
+    assert sorted(owner_unit for owner_unit in units if owner in owner_unit)[0] == sorted([owner, child])
+    holding = [b for b in batches if any(owner in unit for unit in b)]
+    assert len(holding) == 1 and any(child in unit for unit in holding[0])
+
+
+def test_by_owner_receipt_read_retires_the_same_keys_as_the_full_scan(tmp_path):
+    from tests.hermes_state.test_target_advance_fence import _local_session, _mutate
+    import hermes_state_runtime as rt
+    from hermes_state_local import retire_local_receipts
+
+    def build(name):
+        db = SessionDB(tmp_path / name)
+        epoch = rt.begin_runtime_epoch(db, instance_id="owner")
+        owner = _local_session(db, epoch, tmp_path)
+        child = _mutate(db, epoch, owner, "reset")["target_session_id"]
+        return db, owner, child
+
+    def meta_keys(db):
+        return [row[0] for row in db._read_all("SELECT key FROM state_meta ORDER BY key")]
+
+    for whole in (True, False):  # the whole conversation / only its first segment
+        full, owner, child = build("full.db")
+        owned, owner2, child2 = build("owned.db")  # the reset child's id is random per store
+        before = meta_keys(full)
+        full._execute_write(lambda conn: retire_local_receipts(
+            conn, [owner, child] if whole else [owner], by_owner=False))
+        owned._execute_write(lambda conn: retire_local_receipts(
+            conn, [owner2, child2] if whole else [owner2], by_owner=True))
+        assert meta_keys(owned) == meta_keys(full)
+        if whole:
+            assert meta_keys(full) != before  # the receipt really went: the comparison is not vacuous
+        full.close()
+        owned.close()
+        for name in ("full.db", "owned.db"):
+            for suffix in ("", "-wal", "-shm"):
+                (tmp_path / (name + suffix)).unlink(missing_ok=True)

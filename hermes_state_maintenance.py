@@ -385,7 +385,7 @@ class SessionMaintenanceMixin:
         from hermes_state_prune_batches import prune_in_batches
         return prune_in_batches(
             self, where, where_params, exclude_active_write_guards=exclude_active_write_guards,
-            sessions_dir=sessions_dir, deleted_ids=deleted_ids)
+            exclude_pinned=not filters.get("include_pinned"), sessions_dir=sessions_dir, deleted_ids=deleted_ids)
 
     def _page_pragmas(self, names: tuple[str, ...], fail_msg: str) -> Optional[list]:
         """Integer PRAGMAs over the existing connection (never a byte probe); None + debug log on failure."""
