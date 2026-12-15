@@ -140,7 +140,7 @@ def test_malformed_file_is_no_hold_and_never_raises(board, content, caplog):
     _tick(conn, spawned)
     _tick(conn, spawned)
     assert spawned == [tid]
-    assert sum("provider holds ignored" in r.message for r in caplog.records) <= 1
+    assert sum("provider holds (" in r.message for r in caplog.records) <= 1
 
 
 def test_missing_file_is_no_hold(board):
@@ -240,3 +240,68 @@ def test_disallowed_override_is_judged_on_the_provider_that_actually_runs(board,
     res = _tick(conn, spawned)
     assert spawned == []  # held on the profile's own provider
     assert (fresh, "provider_reserved") in res.respawn_guarded
+
+
+def _exempt_hold(home, exempt):
+    _write_holds(home, {CLAUDE: _bad_record(exempt=exempt)})
+
+
+def test_exempt_card_spawns_while_other_card_on_held_provider_stays_ready(board):
+    conn, home = board
+    urgent = kb.create_task(conn, title="urgent", assignee="p1")
+    other = kb.create_task(conn, title="routine", assignee="p1")
+    _exempt_hold(home, [urgent])
+    spawned: list[str] = []
+    res = _tick(conn, spawned)
+    assert spawned == [urgent]
+    assert (other, "provider_reserved") in res.respawn_guarded
+    assert (urgent, "provider_reserved") not in res.respawn_guarded
+    assert conn.execute("SELECT status FROM tasks WHERE id = ?", (other,)).fetchone()["status"] == "ready"
+    assert "provider_reserved" not in _events(conn, urgent)
+
+
+@pytest.mark.parametrize("exempt", ["ALL", {"t": 1}, 5, True, [1, None, ["x"]]],
+                         ids=["string", "dict", "int", "bool", "no-strings"])
+def test_malformed_exempt_keeps_the_hold_for_everyone(board, exempt, caplog):
+    conn, home = board
+    tid = kb.create_task(conn, title="claude", assignee="p1")
+    _exempt_hold(home, exempt)
+    with caplog.at_level("WARNING", logger=kph.log.name):
+        spawned: list[str] = []
+        res = _tick(conn, spawned)
+        _tick(conn, spawned)
+    assert spawned == [] and (tid, "provider_reserved") in res.respawn_guarded
+    assert len([r for r in caplog.records if "exempt" in r.getMessage()]) == 1  # warned once, not per tick
+
+
+def test_exempt_list_drops_non_strings_and_still_exempts_the_valid_ids(board):
+    conn, home = board
+    urgent = kb.create_task(conn, title="urgent", assignee="p1")
+    other = kb.create_task(conn, title="routine", assignee="p1")
+    _exempt_hold(home, [None, 7, urgent])
+    spawned: list[str] = []
+    _tick(conn, spawned)
+    assert spawned == [urgent] and other not in spawned
+
+
+def test_exemption_is_per_provider_and_empty_or_missing_exempt_keeps_the_hold(board):
+    conn, home = board
+    tid = kb.create_task(conn, title="claude", assignee="p1")
+    _write_holds(home, {CLAUDE: _bad_record(), "openai": _bad_record(exempt=[tid])})
+    assert kph.hold_for_card(conn, tid, "p1") is not None  # another provider's exempt list never applies
+    _write_holds(home, {CLAUDE: _bad_record(exempt=[])})
+    assert kph.hold_for_card(conn, tid, "p1") is not None
+    _write_holds(home, {CLAUDE: _bad_record()})  # no exempt key at all
+    assert kph.hold_for_card(conn, tid, "p1") is not None
+
+
+def test_review_lane_reservation_honors_exemption(board, monkeypatch):
+    conn, home = board
+    urgent = kb.create_task(conn, title="urgent review", assignee="p1")
+    other = kb.create_task(conn, title="routine review", assignee="p1")
+    conn.execute("UPDATE tasks SET status = 'review' WHERE id IN (?, ?)", (urgent, other))
+    conn.commit()
+    monkeypatch.setattr(kbd, "review_dispatch_enabled", lambda: True)
+    _exempt_hold(home, [urgent])
+    assert kph.is_reserved(conn, urgent, "p1") is False
+    assert kph.is_reserved(conn, other, "p1") is True
