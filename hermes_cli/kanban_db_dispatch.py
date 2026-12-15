@@ -2338,7 +2338,7 @@ def _any_spawnable_review(
         limit = per_profile_cap.limit(assignee) if per_profile_cap is not None else None
         if limit is not None and running.get(assignee, 0) >= limit:
             continue
-        if _kbpb.paused(conn, assignee) or _kbph.is_reserved(conn, row["id"], assignee):
+        if _kbpb.paused(conn, assignee) or _kbcaps.provider_reserved(conn, row["id"], assignee):
             continue
         if check_respawn_guard(conn, row["id"], lane="review") is None:
             return True
@@ -2946,7 +2946,6 @@ from hermes_cli import kanban_db_health as _kbh
 from hermes_cli import kanban_db_idle as _kbi
 from hermes_cli import kanban_override_policy as _kbop
 from hermes_cli import kanban_db_provider_breaker as _kbpb
-from hermes_cli import kanban_provider_holds as _kbph
 from hermes_cli import kanban_db_respawn_pr as _kbpr
 from hermes_cli import kanban_db_run_cap as _kbrc
 from hermes_cli import kanban_db_workspace as _kbw

@@ -105,6 +105,13 @@ def held_for_profile(conn: sqlite3.Connection, task_id: str, assignee: str, resu
     return kbph.held_for_card(conn, task_id, assignee, result, dry_run=dry_run)
 
 
+def provider_reserved(conn: sqlite3.Connection, task_id: str, assignee: str) -> bool:
+    """Read-only: is the card's effective provider under an operator hold (review-lane reservation)?"""
+    from hermes_cli import kanban_provider_holds as kbph
+
+    return kbph.is_reserved(conn, task_id, assignee)
+
+
 def _fast_lane_rows_sql(settings: FastLaneSettings) -> str:
     """``WHERE`` clause (on ``tasks t``) for the cards the lane trusts; bind ``settings.created_by``.
 
