@@ -24,8 +24,8 @@ if TYPE_CHECKING:
 SCHEMA = 1
 FAILURE_WINDOW_SECONDS = 3600
 CLOSED_VISIBLE_SECONDS = 3600
-HELD_BACK_KEYS = ("cap", "per_profile_cap", "active_pr", "provider_paused", "rate_limit_cooldown",
-                  "blocker_auth", "other")
+HELD_BACK_KEYS = ("cap", "per_profile_cap", "active_pr", "provider_paused", "provider_reserved",
+                  "rate_limit_cooldown", "blocker_auth", "other")
 _FAILED_OUTCOMES = frozenset({"crashed", "timed_out", "spawn_failed", "gave_up", "stale"})
 
 
