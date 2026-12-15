@@ -11,7 +11,10 @@ Contract: ``<root Hermes home>/state/provider-holds.json``::
 
 A hold is active when its provider key is present and ``until`` is null or later than now. A missing,
 unreadable or malformed file, and any single malformed record (non-object, bad ``until`` or ``since``), means
-no hold for it (fail open: a broken file must never stop the board), logged once per change. Unlike the
+no hold for it (fail open: a broken file must never stop the board), logged once per change.
+A record may carry ``"exempt": ["<task id>", ...]``: those cards run through the hold (the rotator names the urgent
+ones, since kanban priority is no urgency signal). A bad ``exempt`` (not a list, or non-string entries) grants no
+exemption for the bad part, never drops the hold, and is logged once like the other bad shapes. Unlike the
 provider breaker (which reacts to a dead provider and pauses every profile on it), a hold is checked against the card's EFFECTIVE provider, so a card leased to another provider keeps
 spawning. A held card is left untouched in ``ready``: no failure counter, no block, no status change.
 Running cards, chat sessions and cron never consult this module.
@@ -79,7 +82,7 @@ def active_holds(now: Optional[int] = None) -> dict[str, dict[str, Any]]:
         hold, problem = _validate(rec, now)
         if problem:
             problems.append(f"{provider!r}: {problem}")
-        elif hold is not None:
+        if hold is not None:  # a bad ``exempt`` reports a problem AND keeps the (unexempted) hold
             active[str(provider)] = hold
     # One log line per distinct set of bad records, so a persistently bad record warns once, not per tick.
     _note_once(path, "; ".join(sorted(problems)))
@@ -87,7 +90,8 @@ def active_holds(now: Optional[int] = None) -> dict[str, dict[str, Any]]:
 
 
 def _validate(rec: Any, now: int) -> tuple[Optional[dict[str, Any]], str]:
-    """``(active hold, "")``, ``(None, "")`` for an expired hold, or ``(None, problem)`` for a bad record.
+    """``(active hold, "")``, ``(None, "")`` for an expired hold, ``(None, problem)`` for a bad record, or
+    ``(active hold, problem)`` when only ``exempt`` is malformed.
 
     Every field is untrusted input: ``since`` is bound into a SQL query and ``reason``/``set_by`` into an
     event payload, so a bad shape must drop THAT hold (fail open) and never reach the dispatch tick.
@@ -101,12 +105,18 @@ def _validate(rec: Any, now: int) -> tuple[Optional[dict[str, Any]], str]:
         return None, "since is not null or a 64-bit non-negative integer"
     if not (until is None or until > now):
         return None, ""
+    # ``exempt`` fails closed to "no exemptions": a malformed list must never let a card through by accident.
+    raw_exempt, problem = rec.get("exempt"), ""
+    exempt = [t for t in raw_exempt if isinstance(t, str)] if isinstance(raw_exempt, list) else []
+    if raw_exempt is not None and (not isinstance(raw_exempt, list) or len(exempt) != len(raw_exempt)):
+        problem = "exempt is not a list of task id strings"
     # Text fields are display-only: coerce so a list or dict cannot leak into the event payload.
     return {
         "reason": rec["reason"] if isinstance(rec.get("reason"), str) else "",
         "since": since, "until": until,
         "set_by": rec["set_by"] if isinstance(rec.get("set_by"), str) else "",
-    }, ""
+        "exempt": exempt,
+    }, problem
 
 
 def hold_for_card(conn: sqlite3.Connection, task_id: str, assignee: str) -> Optional[dict[str, Any]]:
@@ -119,6 +129,13 @@ def hold_for_card(conn: sqlite3.Connection, task_id: str, assignee: str) -> Opti
     holds = active_holds()
     if not holds:
         return None
+    hold = _hold_on_provider(conn, holds, task_id, assignee)
+    # The rotator names urgent cards here; they run through the hold like an unheld provider's cards.
+    return None if hold is not None and task_id in hold["exempt"] else hold
+
+
+def _hold_on_provider(conn: sqlite3.Connection, holds: dict[str, dict[str, Any]], task_id: str,
+                      assignee: str) -> Optional[dict[str, Any]]:
     from hermes_cli import kanban_db_provider_breaker as kbpb
     row = conn.execute(
         "SELECT model_override, provider_override FROM tasks WHERE id = ?", (task_id,)).fetchone()
