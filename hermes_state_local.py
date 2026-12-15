@@ -150,19 +150,27 @@ def _policy_target(raw):
     return entry.get('session_id') if isinstance(entry, dict) else None
 
 
-def retire_local_receipts(conn, session_ids):
+def retire_local_receipts(conn, session_ids, *, by_owner=False):
     """Deletion fence half for owner receipts. A local creation policy carries the launch request
     (``request_json``: a cron fire's job and raw prompt), so it goes exactly when its route does:
     when the receipt's current physical target is deleted (a pruned reset ancestor whose logical
     session lives on in a child keeps it). An API binding and the declared conversation key that
-    resolves to it go with their id, so that key starts a fresh session."""
+    resolves to it go with their id, so that key starts a fresh session.
+
+    ``by_owner`` (a small prune batch) reads only the receipt at each id's owner key
+    (:func:`local_lineage_owner`) instead of parsing every receipt: they weigh tens of KB each
+    (445 MB on the builder store), so the scan alone held the write lock for seconds per batch."""
     targets = set(session_ids)
     if not targets:
         return
-    # Prefix scans (GLOB uses the key index), not one LIKE per id: a prune retires thousands.
-    gone = [key for key, value in conn.execute('SELECT key,value FROM state_meta WHERE key GLOB ?',
-                                               (POLICY_PREFIX + '*',))
-            if _policy_target(value) in targets]
+    if by_owner:
+        owner_keys = sorted({POLICY_PREFIX + local_lineage_owner(conn, sid) for sid in targets})
+        policies = [(key, row[0]) for key in owner_keys
+                    for row in [conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()] if row]
+    else:
+        # Prefix scans (GLOB uses the key index), not one LIKE per id: a prune retires thousands.
+        policies = conn.execute('SELECT key,value FROM state_meta WHERE key GLOB ?', (POLICY_PREFIX + '*',))
+    gone = [key for key, value in policies if _policy_target(value) in targets]
     gone += [key for key, value in conn.execute('SELECT key,value FROM state_meta WHERE key GLOB ?',
                                                 (API_DECLARED_PREFIX + '*',)) if value in targets]
     gone += [API_BINDING_PREFIX + sid for sid in targets]

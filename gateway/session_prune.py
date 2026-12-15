@@ -52,10 +52,14 @@ async def _apply(authority, filters, never_active):
             authority.db.prune_never_active_keyed_sessions, older_than_days=float(never_active),
             sessions_dir=sessions_dir, deleted_ids=deleted_ids)
         result = {'deleted': deleted, 'routing_deleted': routing, 'skipped': skipped}
-    else:
+        retire_live_sessions(authority, deleted_ids)
+        return result
+    try:
         deleted = await asyncio.to_thread(
             authority.db.prune_sessions, sessions_dir=sessions_dir, exclude_active_write_guards=True,
             deleted_ids=deleted_ids, **filters)
-        result = {'deleted': deleted}
-    retire_live_sessions(authority, deleted_ids)
-    return result
+    finally:
+        # A prune is many committed batches: when a later one fails, the earlier ones are gone
+        # from the store and their routes, live sessions and cached agents must go too.
+        retire_live_sessions(authority, deleted_ids)
+    return {'deleted': deleted}
