@@ -145,7 +145,7 @@ _LIVE_LEDGER_SQL = """SELECT 1 FROM session_admissions WHERE target_session_id=?
     UNION ALL SELECT 1 FROM worker_executions WHERE session_id=? AND status IN ('registered','running','unknown') LIMIT 1"""
 
 
-def retire_sessions(conn, session_ids, *, expiring=()):
+def retire_sessions(conn, session_ids, *, expiring=(), by_owner=False):
     """The complete deletion fence for ids that are being deleted in this transaction.
 
     Terminal receipts alone are not enough: without the ``RETIRED_PREFIX`` marker an exact
@@ -153,14 +153,15 @@ def retire_sessions(conn, session_ids, *, expiring=()):
     accounting/constructor backfill recreates the deleted row, and the same request is then
     admitted a second time against it. Every delete path (canonical mutate, legacy
     ``delete_session*``, prunes and sweeps) must publish the whole fence, so it lives here once.
-    The marker of an id in *expiring* (a housekeeping sweep's) ages out at the retry horizon."""
+    The marker of an id in *expiring* (a housekeeping sweep's) ages out at the retry horizon.
+    *by_owner*: see :func:`hermes_state_local.retire_local_receipts`."""
     from hermes_state_media import retire_spillover
     retire_spillover(conn, session_ids)  # before the caller's DELETEs take the pointers away
     retire_terminal_receipts(conn, session_ids)
     retire_mutation_receipts(conn, session_ids)
     retire_routes(conn, session_ids, expiring=expiring)
     from hermes_state_local import retire_local_receipts
-    retire_local_receipts(conn, session_ids)
+    retire_local_receipts(conn, session_ids, by_owner=by_owner)
 
 
 # Mutation-receipt fields that copy user content: the rewound message, a compaction summary and
@@ -203,14 +204,22 @@ _DERIVED_LOCAL_PREFIXES = ('bot-chat:', 'a2a:')
 _DERIVED_API_SQL = ("(source='bot_room' OR (source='api_server' AND id GLOB 'api-" + '[0-9a-f]' * 16 + "'))")
 
 
-def _local_conversations(conn):
+def _local_conversations(conn, session_ids=None):
     """``(members, derived)``: member id -> every id of its local conversation (the creation id
     (policy, FIFO, generation), each receipt lineage segment and the current target), and the ids
     of every derived (Bot Chat, A2A) conversation. One prefix scan, not a lookup per swept id.
-    Malformed receipts name nothing."""
-    from hermes_state_local import POLICY_PREFIX
+    Malformed receipts name nothing. With *session_ids* (a small prune batch) only the receipts at
+    those ids' owner keys are read, so the result covers just them: a scan parses every receipt
+    (tens of KB each) under the write lock."""
+    from hermes_state_local import POLICY_PREFIX, local_lineage_owner
     members, derived = {}, set()
-    for (raw,) in conn.execute('SELECT value FROM state_meta WHERE key GLOB ?', (POLICY_PREFIX + '*',)):
+    if session_ids is None:
+        receipts = conn.execute('SELECT value FROM state_meta WHERE key GLOB ?', (POLICY_PREFIX + '*',))
+    else:
+        owner_keys = sorted({POLICY_PREFIX + local_lineage_owner(conn, sid) for sid in session_ids})
+        receipts = [row for key in owner_keys
+                    for row in [conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()] if row]
+    for (raw,) in receipts:
         try:
             receipt = json.loads(raw)
         except (TypeError, ValueError):
@@ -233,7 +242,7 @@ def _derived_api_sessions(conn, session_ids):
         (json.dumps(list(session_ids)),))}
 
 
-def retire_prunable(conn, session_ids):
+def retire_prunable(conn, session_ids, *, by_owner=False):
     """Sweep variant of :func:`retire_sessions`: fence the idle sessions and return only those ids.
     A session with live or unknown work is skipped, so one busy row cannot abort a whole
     prune/empty-session sweep (explicit deletes still refuse with ``session_busy``). A local
@@ -246,15 +255,19 @@ def retire_prunable(conn, session_ids):
     member): its conversation resumes on the next generation, and the generation walk stops at the
     first unfenced id, so an aged-out marker would send the next turn back to the swept generation.
     A Bot Chat's mailbox receipts also outlive the horizon. A caller-named API id is not derived:
-    its marker ages out, so the caller can use that id again, as for any other swept session."""
-    swept, (conversations, derived) = set(session_ids), _local_conversations(conn)
+    its marker ages out, so the caller can use that id again, as for any other swept session.
+
+    ``by_owner`` (a prune batch, which holds the write lock per call): read each id's receipt by
+    its owner key instead of scanning every receipt; see ``_local_conversations``."""
+    swept = set(session_ids)
+    conversations, derived = _local_conversations(conn, session_ids if by_owner else None)
 
     def removable(sid):
         whole = conversations.get(sid, (sid,))
         return swept.issuperset(whole) and not any(conn.execute(_LIVE_LEDGER_SQL, (x, x)).fetchone() for x in whole)
     quiet = [sid for sid in session_ids if removable(sid)]
     derived |= _derived_api_sessions(conn, quiet)
-    retire_sessions(conn, quiet, expiring=[sid for sid in quiet if sid not in derived])
+    retire_sessions(conn, quiet, expiring=[sid for sid in quiet if sid not in derived], by_owner=by_owner)
     return quiet
 
 
@@ -310,11 +323,15 @@ def retire_routes(conn, session_ids, *, expiring=()):
         _mark_retired(conn, RETIRED_PREFIX + sid, expires=sid in expiring, own=True)
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.api.settings.v1.' + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', (VIEWER_CLOSE_PREFIX + sid,))
-    targets = set(session_ids)
-    for row in conn.execute('SELECT scope,session_key,entry_json FROM gateway_routing').fetchall():
-        if entry_session_id(row['entry_json']) in targets:
-            conn.execute('DELETE FROM gateway_routing WHERE scope=? AND session_key=?',
-                         (row['scope'], row['session_key']))
+    # SQLite picks the matching routes: parsing every route's JSON in Python (16k on the builder
+    # store) cost ~0.6 s of write lock per prune batch. A malformed entry names no target and stays,
+    # as with ``entry_session_id``.
+    for row in conn.execute(
+            "SELECT scope,session_key FROM gateway_routing WHERE CASE WHEN json_valid(entry_json) THEN "
+            "json_extract(entry_json,'$.session_id') IN (SELECT value FROM json_each(?)) END",
+            (json.dumps(list(set(session_ids))),)).fetchall():
+        conn.execute("DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?",
+                     (row['scope'], row['session_key']))
 
 
 def route_namespace(session_key):
