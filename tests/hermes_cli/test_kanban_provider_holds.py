@@ -221,14 +221,22 @@ def test_disallowed_override_is_judged_on_the_provider_that_actually_runs(board,
     from hermes_cli import kanban_override_policy as kbop
     conn, home = board
     tid = kb.create_task(conn, title="leased", assignee="p1")
-    conn.execute("UPDATE tasks SET model_override = 'm', provider_override = 'openai-codex' WHERE id = ?", (tid,))
+    # Created before the policy is patched (create_task consults it); it stays ready until the second half.
+    fresh = kb.create_task(conn, title="fresh", assignee="p1", triage=True)
+    for card in (tid, fresh):
+        conn.execute("UPDATE tasks SET model_override = 'm', provider_override = 'openai-codex' WHERE id = ?", (card,))
     conn.commit()
     monkeypatch.setattr(kbop, "check_override", lambda *a, **k: "refused")
     _hold(home, "openai-codex")
     spawned: list[str] = []
     _tick(conn, spawned)
     assert spawned == [tid]  # Claude is not held; the refused codex override is not what runs
+    # A fresh ready card (the first one is running now): the reserve-leak direction. Claude is held and the
+    # refused codex override must not let this card slip past it.
+    conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (fresh,))
+    conn.commit()
     _hold(home)
     spawned.clear()
-    _tick(conn, spawned)
+    res = _tick(conn, spawned)
     assert spawned == []  # held on the profile's own provider
+    assert (fresh, "provider_reserved") in res.respawn_guarded
