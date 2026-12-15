@@ -84,12 +84,14 @@ def held_for_profile(conn: sqlite3.Connection, task_id: str, assignee: str, resu
                      dry_run: bool, per_profile_cap: Optional[ProfileCapPolicy],
                      per_profile_running: dict[str, int]) -> bool:
     """Per-profile cap (one profile's local model / API quota / browser pool must not be overwhelmed
-    by a fan-out even with global headroom), then the provider breaker; records the hold.
+    by a fan-out even with global headroom), then the provider breaker, then operator provider holds
+    (:mod:`hermes_cli.kanban_provider_holds`); records the hold.
 
     ``per_profile_cap`` is ``None`` when no lane has a limit, and for the fast lane, which spawns
     past the per-profile cap by design.
     """
     from hermes_cli import kanban_db_provider_breaker as kbpb
+    from hermes_cli import kanban_provider_holds as kbph
 
     current = per_profile_running.get(assignee, 0)
     limit = per_profile_cap.limit(assignee) if per_profile_cap is not None else None
@@ -99,7 +101,15 @@ def held_for_profile(conn: sqlite3.Connection, task_id: str, assignee: str, resu
     if kbpb.paused(conn, assignee, note=not dry_run):  # no per-tick event: the breaker row says why
         result.respawn_guarded.append((task_id, "provider_paused"))
         return True
-    return False
+    # Operator provider hold (Claude reserve for chat): fast-lane cards are card runs too, so it applies here.
+    return kbph.held_for_card(conn, task_id, assignee, result, dry_run=dry_run)
+
+
+def provider_reserved(conn: sqlite3.Connection, task_id: str, assignee: str) -> bool:
+    """Read-only: is the card's effective provider under an operator hold (review-lane reservation)?"""
+    from hermes_cli import kanban_provider_holds as kbph
+
+    return kbph.is_reserved(conn, task_id, assignee)
 
 
 def _fast_lane_rows_sql(settings: FastLaneSettings) -> str:
