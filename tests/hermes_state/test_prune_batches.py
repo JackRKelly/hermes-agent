@@ -80,9 +80,10 @@ def test_each_batch_is_bounded_and_the_lock_is_free_between_batches(make_db, spy
     assert deleted == 6
     # 100 bytes per session, 250 byte cap: two sessions per batch, three batches.
     assert [len(b) for b in spy["batches"]] == [2, 2, 2]
-    # A pause after every batch but the last, proportional to how long the batch took.
-    assert spy["pauses"] == [0.75 * batches_mod.PRUNE_PAUSE_RATIO] * 2
-    assert free_between == [True, True]
+    # A pause after the tombstone reap (its own write, before the batches; the fake clock does not
+    # move during it) and after every batch but the last, proportional to how long it took.
+    assert spy["pauses"] == [0.0] + [0.75 * batches_mod.PRUNE_PAUSE_RATIO] * 2
+    assert free_between == [True, True, True]
 
 
 def test_a_session_larger_than_the_cap_goes_alone(make_db, spy):

@@ -145,9 +145,9 @@ def _units_still_prunable(db, conn, units: list[list[str]], *, exclude_active_wr
 
 
 def _delete_batch(db, units: list[list[str]], *, exclude_active_write_guards: bool,
-                  exclude_pinned: bool, reap_tombstones: bool) -> list[str]:
+                  exclude_pinned: bool) -> list[str]:
     """One committed batch: re-check, fence and delete. Returns the ids actually removed."""
-    from hermes_state_mutation_retirement import prune_retired_tombstones, retire_prunable
+    from hermes_state_mutation_retirement import retire_prunable
 
     def _do(conn) -> list[str]:
         # The whole select filter is not re-run (it rescans the lineage graph, too slow under the
@@ -155,8 +155,6 @@ def _delete_batch(db, units: list[list[str]], *, exclude_active_write_guards: bo
         keep = _units_still_prunable(db, conn, units, exclude_active_write_guards=exclude_active_write_guards,
                                      exclude_pinned=exclude_pinned)
         removable = retire_prunable(conn, sorted(keep), by_owner=True)
-        if reap_tombstones:
-            prune_retired_tombstones(conn)  # every prune pass also reclaims expired deletion tombstones
         for chunk in _id_chunks(removable):
             ph = _placeholders(chunk)
             conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk)
@@ -176,15 +174,22 @@ def prune_in_batches(db, where: str, where_params: list, *, exclude_active_write
     routes of exactly the rows that are gone). Once at the end, in ``finally``: the unreferenced
     system prompts and the retired-media sweep, which scan whole tables and would otherwise add
     their cost to every batch's lock hold."""
+    from hermes_state_mutation_retirement import prune_retired_tombstones
     selected = [row[0] for row in db._read_all(f"SELECT s.id FROM sessions s WHERE {where}", where_params)]
     deleted = 0
-    batches = plan_prune_batches(db, selected) if selected else [[]]  # [[]]: still reap tombstones (no units)
+    batches = plan_prune_batches(db, selected)
     try:
+        # Every prune pass also reclaims expired deletion tombstones. Its own write, never the
+        # first batch's: it scans every terminal admission/worker row (0.4 s warm, 1.8 s cold on
+        # the builder store) and that added to batch 1's delete made it the longest hold of the run.
+        started = _clock()
+        db._execute_write(prune_retired_tombstones)
+        _pause((_clock() - started) * PRUNE_PAUSE_RATIO)
         for index, batch in enumerate(batches):
             started = _clock()
             try:
                 removed = _delete_batch(db, batch, exclude_active_write_guards=exclude_active_write_guards,
-                                        exclude_pinned=exclude_pinned, reap_tombstones=index == 0)
+                                        exclude_pinned=exclude_pinned)
             except Exception as exc:
                 if not deleted:
                     raise
