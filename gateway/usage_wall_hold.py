@@ -21,6 +21,7 @@ import dataclasses
 import logging
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Optional
@@ -46,7 +47,6 @@ GIVE_UP_SECONDS = 24 * 3600
 # A replayed turn is a full agent turn; this only stops a wedged one from pinning the loop forever.
 REPLAY_TURN_TIMEOUT_SECONDS = 3600
 _ADAPTER_IDLE_WAIT_SECONDS = 60
-_REPLAY_FLAG = "usage_wall_replay"
 
 # Chat name per provider label: people say "Claude", the catalog label is "Anthropic".
 _CHAT_NAMES = {"Anthropic": "Claude"}
@@ -128,9 +128,11 @@ class HeldSession:
     first_wall_at: float
     resets_at: Optional[float]
     events: list[Any] = field(default_factory=list)
-    # Set only while the replay loop has a held message in flight: lets the turn's own end and its
-    # outcome reach the loop without the loop owning the (queue-restored) event object.
-    replaying: bool = False
+    # The message_id of the replay turn in flight (None between attempts). A replay is told apart
+    # from a new message, and its own end/outcome from any other turn's on the same session, by
+    # this id alone: native admission accepts no extra metadata, and the walled row keeps its
+    # original id in the dedup ledger, so every attempt carries a fresh one.
+    replay_id: Optional[str] = None
     rewalled: bool = False
     turn_done: asyncio.Event = field(default_factory=asyncio.Event)
     task: Optional[asyncio.Task] = None
@@ -186,14 +188,18 @@ class UsageWallHolds:
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("usage-wall replay for %s failed; dropping %d held message(s)", key, len(st.events))
+            # Never a silent drop: a wedged or crashed replay ends the outage with the give-up line.
+            logger.exception("usage-wall replay for %s failed; giving up on %d held message(s)", key, len(st.events))
+            try:
+                await self._give_up(runner, st)
+            except Exception:
+                logger.exception("usage-wall give-up reply for %s failed", key)
         finally:
             if self._held.get(key) is st:
                 del self._held[key]
 
     async def _attempt(self, runner: Any, key: str, st: HeldSession) -> bool:
         """Run held messages in order as normal turns. True once all ran; False on a re-wall."""
-        st.replaying = True
         try:
             while st.events:
                 head = st.events[0]
@@ -203,8 +209,10 @@ class UsageWallHolds:
                 st.rewalled = False
                 st.turn_done.clear()
                 replay = _clean_copy(head)
-                # Past the hold intercept: this is a held message coming back, not a new one.
-                replay.metadata = {**replay.metadata, _REPLAY_FLAG: True}
+                # A fresh identity: the walled attempt's id is already in the admission ledger (a
+                # reused one dedups against it and never runs). It also lets ``intercept`` pass
+                # exactly this message, as a held message coming back and not a new one.
+                st.replay_id = replay.message_id = f"usage-wall-replay:{uuid.uuid4().hex}"
                 await adapter.handle_message(replay)
                 await asyncio.wait_for(st.turn_done.wait(), REPLAY_TURN_TIMEOUT_SECONDS)
                 if st.rewalled:
@@ -213,7 +221,7 @@ class UsageWallHolds:
                 await self._wait_adapter_idle(adapter, key)
             return True
         finally:
-            st.replaying = False
+            st.replay_id = None
 
     async def _wait_adapter_idle(self, adapter: Any, key: str) -> None:
         """The turn is done once its reply is delivered; the next held message must not land
@@ -250,7 +258,7 @@ def on_turn_failed(runner: Any, agent_result: dict, event: Any, key: str, respon
     holds = holds_for(runner)
     st = holds.get(key)
     if st is not None:
-        if st.replaying:
+        if st.replay_id is not None and event.message_id == st.replay_id:
             st.rewalled = True  # still at the head of ``events``; the loop retries it later
         else:
             st.events.append(_clean_copy(event))
@@ -271,18 +279,18 @@ def intercept(runner: Any, event: Any, key: str) -> bool:
     (and may re-wall, which holds it silently in :func:`on_turn_failed`)."""
     from gateway.session_ingress import executing_admission
 
-    if (event.internal or event.get_command() or event.metadata.get(_REPLAY_FLAG)
-            or executing_admission.get()):
+    if event.internal or event.get_command() or executing_admission.get():
         return False
     st = holds_for(runner).get(key)
-    if st is None:
-        return False
+    if st is None or (st.replay_id is not None and event.message_id == st.replay_id):
+        return False  # no outage, or the held message coming back through admission
     st.events.append(_clean_copy(event))
     return True
 
 
-def turn_ended(runner: Any, key: str) -> None:
-    """Seam: a turn on ``key`` finished; wakes the replay loop when it was the replayed one."""
+def turn_ended(runner: Any, key: str, event: Any) -> None:
+    """Seam: a turn on ``key`` finished; wakes the replay loop only when it was the replayed one,
+    never for an unrelated turn on the same session."""
     st = holds_for(runner).get(key)
-    if st is not None and st.replaying:
+    if st is not None and st.replay_id is not None and event.message_id == st.replay_id:
         st.turn_done.set()

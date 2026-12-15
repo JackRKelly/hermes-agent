@@ -53,7 +53,7 @@ class _Adapter:
         self.ran.append((event.text, outcome))
         if outcome == "wall":
             assert uwh.on_turn_failed(runner, WALL, event, KEY, "raw failure") == ""
-        uwh.turn_ended(runner, KEY)
+        uwh.turn_ended(runner, KEY, event)
 
     async def send(self, chat_id, text, metadata=None):
         self.sent.append(text)
