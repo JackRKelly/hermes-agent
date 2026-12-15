@@ -72,7 +72,7 @@ def _clock_epoch(text: str, now: float, tz: Any) -> Optional[float]:
         try:
             from zoneinfo import ZoneInfo
             zone = ZoneInfo(m.group(4))
-        except Exception:  # unknown zone name: read the clock in the session's zone instead
+        except (KeyError, ValueError):  # unknown zone name (ZoneInfoNotFoundError is a KeyError): use the session's
             zone = tz
     hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
     if hour > 23 or int(m.group(2) or 0) > 59:

@@ -1216,6 +1216,8 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         (preempted, plugin-consumed or admitted to its durable FIFO); ``(False, None)`` to continue
         on the in-process path. Raises ``RuntimeStoreError('profile_mismatch')`` for a scope this
         process does not serve."""
+        if usage_wall_hold.intercept(self, event, _quick_key):
+            return True, None  # held behind an open usage wall; answered when a login frees up
         # The message handler entered the routed profile's scope; its authority owns this turn.
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
@@ -1292,8 +1294,6 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         if _reply is not None:
             return _reply
 
-        if usage_wall_hold.intercept(self, event, _quick_key):
-            return None  # held behind an open usage wall; answered when a login frees up
         _owned, _authority_reply = await self._hm_authority_admission(event, source, _quick_key, is_internal)
         if _owned:
             return _authority_reply
