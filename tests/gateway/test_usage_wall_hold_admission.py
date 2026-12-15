@@ -58,7 +58,7 @@ async def _world(monkeypatch):
             clock["t"] += seconds
             await w.release_retry.wait()
         else:
-            await asyncio.sleep(0.005)
+            await asyncio.sleep(0)  # the idle poll only yields to the adapter's own tasks
     runner._usage_wall_holds = uwh.UsageWallHolds(clock=lambda: clock["t"], sleep=sleep)
 
     async def turn(event, source, quick_key, run_generation):
