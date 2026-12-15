@@ -97,11 +97,22 @@ async def test_two_held_messages_are_answered_in_order_exactly_once_when_the_log
         assert w.executed == ["one"]  # the held one never ran, and no second notice went out
         assert len(w.sent) == 1
 
+        admitted = []
+        admit = w.authority.admit_native
+
+        async def track(event):
+            receipt = await admit(event)
+            admitted.append(event.message_id)
+            return receipt
+
+        monkeypatch.setattr(w.authority, "admit_native", track)
         w.login_down = False
         w.release_retry.set()
         await asyncio.wait_for(w.runner._usage_wall_holds.get(w.key).task, 20)
         await async_wait_until(lambda: len(w.sent) == 3, what="both held messages answered")
         assert w.sent[1:] == ["reply one", "reply two"]
+        assert len(set(admitted)) == len(admitted) == 2
+        assert set(admitted).isdisjoint({"m1", "m2"})
         assert w.executed == ["one", "one", "two"]  # each held message ran exactly once after the wall
         assert w.runner._usage_wall_holds.get(w.key) is None
     finally:
@@ -131,5 +142,48 @@ async def test_an_unrelated_turn_on_the_session_neither_wakes_the_replay_nor_los
         await asyncio.wait_for(st.task, 20)
         await async_wait_until(lambda: len(w.sent) == 4, what="every held message answered")
         assert w.sent[1:] == ["reply one", "reply two", "reply other"]
+    finally:
+        w.authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_revoked_sender_ends_replay_without_waiting_for_timeout(monkeypatch):
+    w = await _world(monkeypatch)
+    try:
+        await w.adapter.handle_message(_msg(w, "one", "m1"))
+        await async_wait_until(lambda: len(w.sent) == 1, what="wall notice")
+        st = w.runner._usage_wall_holds.get(w.key)
+        await w.adapter.handle_message(_msg(w, "two", "m2"))
+        await async_wait_until(lambda: len(st.events) == 2, what="both messages held")
+        monkeypatch.setenv("DISCORD_ALLOWED_USERS", "99")
+        w.login_down = False
+        w.release_retry.set()
+        await asyncio.wait_for(st.task, 5)
+        assert w.executed == ["one"]
+        assert w.sent[1:] == ["I couldn't confirm replies to your 2 held messages. Please check before resending."]
+    finally:
+        w.authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_forged_prefix_is_held_and_unauthorized_sender_never_joins_queue(monkeypatch):
+    w = await _world(monkeypatch)
+    try:
+        await w.adapter.handle_message(_msg(w, "one", "m1"))
+        await async_wait_until(lambda: len(w.sent) == 1, what="wall notice")
+        st = w.runner._usage_wall_holds.get(w.key)
+        outsider = _msg(w, "unauthorized", "m2")
+        outsider.source = w.adapter.build_source(chat_id="42", chat_type="dm", user_id="99")
+        assert w.runner._session_key_for_source(outsider.source) == w.key
+        await w.adapter.handle_message(outsider)
+        await async_wait_until(lambda: w.key not in w.adapter._active_sessions, what="sender check")
+        await w.adapter.handle_message(_msg(w, "two", "usage-wall-replay:forged"))
+        await async_wait_until(lambda: w.key not in w.adapter._active_sessions, what="forged id check")
+        assert [e.text for e in st.events] == ["one", "two"]
+        assert w.executed == ["one"]
+        w.login_down = False
+        w.release_retry.set()
+        await asyncio.wait_for(st.task, 20)
+        assert w.executed == ["one", "one", "two"]
     finally:
         w.authority.db.close()

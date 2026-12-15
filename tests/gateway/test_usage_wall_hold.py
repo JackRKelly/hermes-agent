@@ -87,6 +87,7 @@ def test_wall_needs_the_limit_sentence_not_just_a_rate_limit():
 
 
 def test_reply_names_the_reset_in_the_session_zone_or_says_for_now():
+    assert "Still out of OpenRouter after 24 hours" in uwh.gave_up_reply(1, "openrouter", expired=True)
     assert uwh.held_reply("anthropic", RESET, NOW, CHICAGO) == (
         "Out of Claude until about 3:10pm CT. I'll answer this as soon as a login frees up.")
     assert uwh.held_reply("anthropic", None, NOW, CHICAGO) == (

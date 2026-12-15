@@ -24,6 +24,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import wraps
 from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger("gateway.run")
@@ -99,12 +100,16 @@ def reset_epoch(result: dict, now: float, tz: Any = None) -> Optional[float]:
     return _clock_epoch(text, now, tz)
 
 
-def held_reply(provider: Any, resets_at: Optional[float], now: float, tz: Any = None) -> str:
-    """The one line the chat gets for the first wall of an outage."""
+def _chat_name(provider: Any) -> str:
     from agent.turn_failure_copy import provider_label_for
 
     label = provider_label_for(provider)
-    label = _CHAT_NAMES.get(label, label)
+    return _CHAT_NAMES.get(label, label)
+
+
+def held_reply(provider: Any, resets_at: Optional[float], now: float, tz: Any = None) -> str:
+    """The one line the chat gets for the first wall of an outage."""
+    label = _chat_name(provider)
     tail = "I'll answer this as soon as a login frees up."
     if resets_at is None:
         return f"Out of {label} for now. {tail}"
@@ -115,10 +120,13 @@ def held_reply(provider: Any, resets_at: Optional[float], now: float, tz: Any = 
     return f"Out of {label} until about {day}{clock} {zone}. {tail}".replace("  ", " ")
 
 
-def gave_up_reply(count: int) -> str:
-    """The one line sent when the 24 h window ends with messages still held."""
+def gave_up_reply(count: int, provider: Any, *, expired: bool) -> str:
+    """Only a full outage window warrants the 24-hour notice."""
+    if not expired:
+        what = "your held message" if count == 1 else f"your {count} held messages"
+        return f"I couldn't confirm replies to {what}. Please check before resending."
     what = "your held message was" if count == 1 else f"your {count} held messages were"
-    return f"Still out of Claude after 24 hours, so {what} not run. Send again when you're ready."
+    return f"Still out of {_chat_name(provider)} after 24 hours, so {what} not run. Send again when you're ready."
 
 
 @dataclass
@@ -127,6 +135,7 @@ class HeldSession:
 
     first_wall_at: float
     resets_at: Optional[float]
+    provider: Any
     events: list[Any] = field(default_factory=list)
     # The message_id of the replay turn in flight (None between attempts). A replay is told apart
     # from a new message, and its own end/outcome from any other turn's on the same session, by
@@ -134,6 +143,7 @@ class HeldSession:
     # original id in the dedup ledger, so every attempt carries a fresh one.
     replay_id: Optional[str] = None
     rewalled: bool = False
+    completed: bool = False  # returning from admission alone is not a completed turn
     turn_done: asyncio.Event = field(default_factory=asyncio.Event)
     task: Optional[asyncio.Task] = None
 
@@ -155,15 +165,17 @@ class UsageWallHolds:
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     ) -> None:
         self._held: dict[str, HeldSession] = {}
+        # Before auth there may be no canonical session key. Match only a live server-issued id.
+        self.in_flight: dict[str, HeldSession] = {}
         self._clock = clock
         self._sleep = sleep
 
     def get(self, key: str) -> Optional[HeldSession]:
         return self._held.get(key)
 
-    def open(self, runner: Any, key: str, event: Any, resets_at: Optional[float]) -> None:
+    def open(self, runner: Any, key: str, event: Any, resets_at: Optional[float], provider: Any) -> None:
         """Start an outage for ``key`` holding ``event`` and start its replay loop."""
-        st = HeldSession(first_wall_at=self._clock(), resets_at=resets_at, events=[_clean_copy(event)])
+        st = HeldSession(first_wall_at=self._clock(), resets_at=resets_at, provider=provider, events=[_clean_copy(event)])
         self._held[key] = st
         st.task = asyncio.get_running_loop().create_task(self._replay_loop(runner, key, st))
 
@@ -177,12 +189,20 @@ class UsageWallHolds:
         return delay
 
     async def _replay_loop(self, runner: Any, key: str, st: HeldSession) -> None:
+        # create_task inherits the failed FIFO execution. Keep profile scope, but never
+        # reuse its admission privilege or write results into its capture dictionary.
+        from gateway.session_ingress import executing_admission
+        from gateway.session_results import execution_result
+
+        executing_admission.set(False)
+        execution_result.set(None)
+        expired = False
         try:
             while True:
                 await self._sleep(self._next_delay(st))
                 if self._clock() - st.first_wall_at >= GIVE_UP_SECONDS:
-                    await self._give_up(runner, st)
-                    return
+                    expired = True
+                    break
                 if await self._attempt(runner, key, st):
                     return
         except asyncio.CancelledError:
@@ -190,13 +210,14 @@ class UsageWallHolds:
         except Exception:
             # Never a silent drop: a wedged or crashed replay ends the outage with the give-up line.
             logger.exception("usage-wall replay for %s failed; giving up on %d held message(s)", key, len(st.events))
-            try:
-                await self._give_up(runner, st)
-            except Exception:
-                logger.exception("usage-wall give-up reply for %s failed", key)
         finally:
+            # Close intake before awaiting the notice, or an arrival during send is lost.
             if self._held.get(key) is st:
                 del self._held[key]
+        try:
+            await self._give_up(runner, st, expired=expired)
+        except Exception:
+            logger.exception("usage-wall give-up reply for %s failed", key)
 
     async def _attempt(self, runner: Any, key: str, st: HeldSession) -> bool:
         """Run held messages in order as normal turns. True once all ran; False on a re-wall."""
@@ -207,14 +228,21 @@ class UsageWallHolds:
                 if adapter is None:
                     return False
                 st.rewalled = False
+                st.completed = False
                 st.turn_done.clear()
                 replay = _clean_copy(head)
                 # A fresh identity: the walled attempt's id is already in the admission ledger (a
                 # reused one dedups against it and never runs). It also lets ``intercept`` pass
                 # exactly this message, as a held message coming back and not a new one.
                 st.replay_id = replay.message_id = f"usage-wall-replay:{uuid.uuid4().hex}"
-                await adapter.handle_message(replay)
-                await asyncio.wait_for(st.turn_done.wait(), REPLAY_TURN_TIMEOUT_SECONDS)
+                self.in_flight[st.replay_id] = st
+                try:
+                    await adapter.handle_message(replay)
+                    await asyncio.wait_for(st.turn_done.wait(), REPLAY_TURN_TIMEOUT_SECONDS)
+                finally:
+                    del self.in_flight[st.replay_id]
+                if not st.completed:
+                    raise RuntimeError("usage-wall replay exited without a completed turn")
                 if st.rewalled:
                     return False
                 st.events.pop(0)
@@ -231,17 +259,19 @@ class UsageWallHolds:
                 return
             await self._sleep(0.2)
 
-    async def _give_up(self, runner: Any, st: HeldSession) -> None:
+    async def _give_up(self, runner: Any, st: HeldSession, *, expired: bool) -> None:
         if not st.events:
             return
         head = st.events[0]
         adapter = runner._delivery_adapter_for(head.source)
         if adapter is None:
-            return
-        await adapter.send(
-            head.source.chat_id, gave_up_reply(len(st.events)),
+            raise RuntimeError("no adapter for usage-wall give-up reply")
+        result = await adapter.send(
+            head.source.chat_id, gave_up_reply(len(st.events), st.provider, expired=expired),
             metadata=runner._thread_metadata_for_source(head.source, None),
         )
+        if result is not None and not result.success:
+            raise RuntimeError("adapter failed to deliver usage-wall give-up reply")
 
 
 def holds_for(runner: Any) -> UsageWallHolds:
@@ -267,7 +297,7 @@ def on_turn_failed(runner: Any, agent_result: dict, event: Any, key: str, respon
 
     tz = get_timezone()
     resets_at = reset_epoch(agent_result, holds._clock(), tz)
-    holds.open(runner, key, event, resets_at)
+    holds.open(runner, key, event, resets_at, agent_result.get("provider"))
     logger.info("usage wall on session %s: holding message, resets_at=%s", key, resets_at)
     return held_reply(agent_result.get("provider"), resets_at, holds._clock(), tz)
 
@@ -288,9 +318,25 @@ def intercept(runner: Any, event: Any, key: str) -> bool:
     return True
 
 
+def signal_replay_exit(handler):
+    """Wake even on refusal. Native admission awaits the nested FIFO execution, so
+    a successful inner turn records completion before the outer handler returns."""
+    @wraps(handler)
+    async def wrapped(runner, event):
+        holds = runner.__dict__.get("_usage_wall_holds")
+        st = holds.in_flight.get(event.message_id) if holds and holds.in_flight else None
+        try:
+            return await handler(runner, event)
+        finally:
+            if st is not None and st.replay_id == event.message_id:
+                st.turn_done.set()
+    return wrapped
+
+
 def turn_ended(runner: Any, key: str, event: Any) -> None:
     """Seam: a turn on ``key`` finished; wakes the replay loop only when it was the replayed one,
     never for an unrelated turn on the same session."""
     st = holds_for(runner).get(key)
     if st is not None and st.replay_id is not None and event.message_id == st.replay_id:
+        st.completed = True
         st.turn_done.set()
