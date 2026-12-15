@@ -125,7 +125,7 @@ def _units_still_prunable(db, conn, units: list[list[str]], *, exclude_active_wr
     deleting a compression ancestor without its reopened tip cuts the start off a chat in use, and
     deleting part of a chat the user just pinned is not what the filter selected. Members already
     gone (deleted by someone else) do not count against their unit."""
-    from hermes_state_maintenance import _not_pinned_sql
+    from hermes_state_maintenance import _CONTINUATION_EDGE_SQL, _not_pinned_sql
     ids = [sid for unit in units for sid in unit]
     present: set[str] = set()
     ok: set[str] = set()  # ended and (unless the filter opted in to pinned rows) not pinned
@@ -136,10 +136,20 @@ def _units_still_prunable(db, conn, units: list[list[str]], *, exclude_active_wr
         ok.update(row[0] for row in conn.execute(
             f"SELECT s.id FROM sessions s WHERE s.ended_at IS NOT NULL {pin_clause} AND s.id IN ({ph})", chunk))
     guarded = db._guarded_ids(conn, ok) if exclude_active_write_guards else set()
+    # A compression continuation created after the select (a tip reopened, used and compressed)
+    # is not in any planned unit; deleting its parent would orphan it, so that unit stays whole.
+    unit_of = {sid: unit for unit in units for sid in unit}
+    outside: set[str] = set()
+    for chunk in _id_chunks(ids):
+        for child, parent in conn.execute(
+                f"SELECT c.id, p.id FROM sessions c JOIN sessions p ON p.id = c.parent_session_id "
+                f"WHERE {_CONTINUATION_EDGE_SQL} AND p.id IN ({_placeholders(chunk)})", chunk):
+            if child not in unit_of[parent]:
+                outside.add(parent)
     keep: list[str] = []
     for unit in units:
         members = [sid for sid in unit if sid in present]
-        if all(sid in ok and sid not in guarded for sid in members):
+        if all(sid in ok and sid not in guarded and sid not in outside for sid in members):
             keep.extend(members)
     return keep
 

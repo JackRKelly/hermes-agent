@@ -289,3 +289,25 @@ def test_by_owner_receipt_read_retires_the_same_keys_as_the_full_scan(tmp_path):
         for name in ("full.db", "owned.db"):
             for suffix in ("", "-wal", "-shm"):
                 (tmp_path / (name + suffix)).unlink(missing_ok=True)
+
+
+def test_a_continuation_created_since_the_select_keeps_its_lineage(make_db, spy):
+    db = make_db()
+    _populate(db, 2)
+    _lineage(db)
+
+    def continue_tip():
+        db.reopen_session("tip")
+        db.append_message("tip", role="user", content=PAYLOAD)
+        db.end_session("tip", "compression")
+        db.create_session("tip2", source="batch", parent_session_id="tip")
+
+    _before_batch_holding(spy, "root", continue_tip)
+
+    ids: list[str] = []
+    db.prune_sessions(older_than_days=0, source="batch", deleted_ids=ids)
+
+    assert spy["acted"]
+    assert all(db.get_session(sid) is not None for sid in ("root", "tip", "tip2"))
+    assert db.get_session("tip2")["parent_session_id"] == "tip"
+    assert "root" not in ids and "tip" not in ids
