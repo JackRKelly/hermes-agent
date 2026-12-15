@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# Reason string counted in ``result.respawn_guarded`` and the health snapshot's ``held_back``.
+# Reason string counted in ``result.respawn_guarded``; health maps it to ``held_back.other`` (its schema-1 keys are a fixed contract).
 HELD_REASON = "provider_reserved"
 _EVENT_KIND = "provider_reserved"
 
