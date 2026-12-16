@@ -11,6 +11,7 @@ import functools
 import json
 import logging
 import os
+import re
 import time
 from contextlib import contextmanager
 from typing import Any, Callable, Optional
@@ -25,6 +26,7 @@ from tools.kanban_tools_schemas import (
     KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
     KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA,
     KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
+from datetime import UTC
 
 logger = logging.getLogger(__name__)
 
@@ -450,6 +452,60 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
 
 _GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input"})
 
+# The wake grammar the assistant autopilot (``scripts/kanban_gates.py``: ``WAKE_WHEN_RE``,
+# ``wake_conditions``, ``scheduled_until``) re-gates a scheduled card on. It lives in another
+# repo, so the shapes are mirrored here: a marker the autopilot cannot parse is "no wake"
+# there, and a goal_mode card parked on one would skip the completion judge and wait for nothing.
+_WAKE_WHEN_RE = re.compile(r"WAKE_WHEN\s*=\s*(?P<kind>[a-z-]+):(?P<target>\S+)", re.IGNORECASE)
+_SCHEDULED_UNTIL_RE = re.compile(r"SCHEDULED_UNTIL\s*=\s*(?P<at>\S+)")
+_WAKE_TRAILING = ".,;:)]}>\"'"  # punctuation a marker may be followed by in prose
+# Target shape per WAKE_WHEN kind: merged/ci name a PR (ci may pin a 7-40 hex head), done/unblocked
+# a card id, exited ``<pid>@<start epoch>``, run ``<owner/repo>/<run id>``.
+_WAKE_TARGET_RES = {
+    "merged": re.compile(r"[\w.-]+/[\w.-]+#\d+", re.IGNORECASE),
+    "ci": re.compile(r"[\w.-]+/[\w.-]+#\d+(?:@[0-9a-f]{7,40})?", re.IGNORECASE),
+    "done": re.compile(r"t_[0-9a-f]{8}"),
+    "unblocked": re.compile(r"t_[0-9a-f]{8}"),
+    "exited": re.compile(r"[1-9]\d{0,9}@\d{9,11}"),
+    "run": re.compile(r"[\w.-]+/[\w.-]+/[1-9]\d{0,19}", re.IGNORECASE),
+}
+# A timed wait must end soon enough to be a real wait: CI waits back-stop at 3 h and the
+# autopilot re-arms them up to 12 h, so 24 h covers every legitimate wait, while a far-future
+# date (a live timer the autopilot never flags as "no wake") is refused.
+_MAX_WAIT_SECONDS = 24 * 3600
+
+
+def _wake_when_valid(reason: str) -> bool:
+    """True when ``reason`` holds a ``WAKE_WHEN=<kind>:<target>`` the autopilot can parse."""
+    for match in _WAKE_WHEN_RE.finditer(reason):
+        target_re = _WAKE_TARGET_RES.get(match["kind"].lower())
+        if target_re and target_re.fullmatch(match["target"].rstrip(_WAKE_TRAILING)):
+            return True
+    return False
+
+
+def _scheduled_until_valid(reason: str) -> bool:
+    """Validate only the first parseable timer: the autopilot ignores all later ones."""
+    from datetime import datetime, timezone
+    for match in _SCHEDULED_UNTIL_RE.finditer(reason):
+        raw = match["at"].rstrip(_WAKE_TRAILING)
+        try:
+            when = datetime.fromisoformat(raw[:-1] + "+00:00" if raw[-1:] in "Zz" else raw)
+        except ValueError:
+            continue
+        if when.tzinfo is None:
+            # The autopilot assumes Chicago time; require an explicit offset here.
+            return False
+        remaining = when.timestamp() - datetime.now(UTC).timestamp()
+        return 0 < remaining <= _MAX_WAIT_SECONDS
+    return False
+
+
+def _has_wake_marker(reason: Optional[str]) -> bool:
+    """True when ``reason`` names a wake the autopilot can act on: a parseable ``WAKE_WHEN``
+    condition or a future, bounded ``SCHEDULED_UNTIL``."""
+    return bool(reason and (_wake_when_valid(reason) or _scheduled_until_valid(reason)))
+
 
 def _goal_judge_available() -> bool:
     """``judge_goal`` fails open (no auxiliary model -> ``"continue"``), which is
@@ -860,10 +916,17 @@ def _handle_schedule(args: dict, **kw) -> str:
         # The goal loop treats ``scheduled`` as terminal like ``blocked``, so
         # parking would bypass the completion judge (see kanban_block, #38696).
         task = kb.get_task(conn, tid)
-        _check(not (task and task.goal_mode),
-               "goal_mode tasks cannot be scheduled: use kanban_block with kind "
-               f"in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a genuine external "
-               "blocker, or kanban_complete so the completion judge can evaluate it.")
+        # A wait carrying a wake marker is not an exit from the goal: the card is
+        # re-gated when the marker fires and the goal loop resumes. Without this a
+        # goal_mode worker could only park via kanban_block, which the block-loop
+        # breaker counts and eventually routes to triage.
+        _check(not (task and task.goal_mode and not _has_wake_marker(reason)),
+               "goal_mode tasks can only be scheduled for a timed or external wait: put "
+               "WAKE_WHEN=<merged|done|unblocked|ci|exited|run>:<target> or SCHEDULED_UNTIL="
+               "<ISO8601 with Z/offset, within 24h> in reason. Otherwise use "
+               f"kanban_block with kind in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a "
+               "genuine external blocker, or kanban_complete so the completion judge can "
+               "evaluate it.")
         ok = kb.schedule_task(
             conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
