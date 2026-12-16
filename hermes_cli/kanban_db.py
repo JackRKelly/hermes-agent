@@ -2163,7 +2163,7 @@ def _claim_and_open_run(
 
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None, before_claim: Optional[Callable[[sqlite3.Connection], None]] = None,
+    claimer: Optional[str] = None, before_claim: Optional[Callable[[sqlite3.Connection], dict]] = None,
 ) -> Optional[Task]:
     """Atomically transition ``ready -> running``.
 
@@ -2182,22 +2182,20 @@ def claim_task(
                          "WHERE id = ? AND status = 'ready'", (task_id,))
             _append_event(conn, task_id, "claim_rejected", {"reason": "parents_not_done"})
             return None
-        if before_claim is not None: before_claim(conn)  # pre-claim route: revalidate+write in this txn; raising rolls back
+        extra = before_claim(conn) if before_claim else {}  # stale route rolls back before CAS
         # Close a leaked prior run so the CAS below doesn't strand it.
-        _reclaim_dangling_run(
-            conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
-        )
-        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now)
+        _reclaim_dangling_run(conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim")
+        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, event_extra=extra)
         if run_id is None:
             return None
-        claimed = get_task(conn, task_id)
+        claimed = _claimed_view(conn, task_id, extra)
     _fire_task_hook("kanban_task_claimed", claimed, task_id, run_id)
     return claimed
 
 
 def claim_review_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None, before_claim: Optional[Callable[[sqlite3.Connection], None]] = None,
+    claimer: Optional[str] = None, before_claim: Optional[Callable[[sqlite3.Connection], dict]] = None,
 ) -> Optional[Task]:
     """Atomic ``review -> running`` (None when lost). Parents are re-checked
     (one may have reopened meanwhile) and a NEW run tracks the reviewer
@@ -2212,18 +2210,20 @@ def claim_review_task(
                 "WHERE id = ? AND status = 'review' AND claim_lock IS NULL", (task_id,),
             )
             if demoted.rowcount == 1:
-                _append_event(
-                    conn, task_id, "dependency_wait",
-                    {"reason": "parent_reopened", "source_status": "review"},
-                )
+                _append_event(conn, task_id, "dependency_wait", {"reason": "parent_reopened", "source_status": "review"})
             return None
-        if before_claim is not None: before_claim(conn)  # pre-claim route: revalidate+write in this txn; raising rolls back
+        extra = before_claim(conn) if before_claim else {}  # stale route rolls back before CAS
         run_id = _claim_and_open_run(
-            conn, task_id, "review", lock, expires, now, event_extra={"source_status": "review"},
+            conn, task_id, "review", lock, expires, now, event_extra={**extra, "source_status": "review"},
         )
         if run_id is None:
             return None
-        return get_task(conn, task_id)
+        return _claimed_view(conn, task_id, extra)
+
+
+def _claimed_view(conn, task_id, extra):
+    from hermes_cli.kanban_db_preclaim import for_run
+    return for_run(get_task(conn, task_id), extra)
 
 
 def _retry_status_for_run(

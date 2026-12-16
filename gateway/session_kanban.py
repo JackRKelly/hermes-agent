@@ -43,7 +43,12 @@ def build_kanban_policy(connection, params, config):
                 raise RuntimeStoreError('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
-            if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
+            # The same run-scoped event owns both lane and route. Never trust launcher inputs.
+            from hermes_cli.kanban_db_preclaim import for_run
+            event = kb._latest_event(conn, task.id, 'claimed', task.current_run_id)
+            claim = kb._json_dict(kb._row_get(event, 'payload'))
+            task = for_run(task, claim)
+            if claim.get('source_status') == 'review':
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
     except (ValueError, OSError, sqlite3.Error) as exc:
