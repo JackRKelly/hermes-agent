@@ -449,12 +449,9 @@ def admission_display(payload):
 def committed_route_envelope(authority, entry):
     """The route's last committed native envelope with connector provenance (what a producer turn
     borrows), or ``None`` while no human message was admitted there."""
-    from hermes_state_runtime import list_session_admissions
+    from hermes_state_runtime import latest_native_envelope
     # Admissions belong to the logical root; ``entry.session_id`` is only the transcript tip.
-    prior = list_session_admissions(authority.db, session_id=authority.logical_owner(entry.session_id),
-                                    pending_only=False)
-    envelope = next((r['payload']['native_text_v1'] for r in reversed(prior)
-                     if 'native_text_v1' in r['payload']), None)
+    envelope = latest_native_envelope(authority.db, session_id=authority.logical_owner(entry.session_id))
     return envelope if envelope is not None and 'provenance' in envelope else None
 
 
