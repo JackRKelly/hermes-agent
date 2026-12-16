@@ -180,7 +180,7 @@ VALID_HOOKS: set[str] = {
     # handoff), default_text, platform, chat_id, thread_id, notifier_profile, delivery_mode. First
     # valid result wins: non-blank str / {"text"} replaces; "" / {"silent": true} sends nothing (no
     # artifacts) yet the event counts as delivered; anything else keeps default_text. Wake turns unchanged.
-    "transform_kanban_notification",
+    "transform_kanban_notification", "kanban_pre_claim_route",  # route hook: hermes_cli/kanban_db_preclaim.py
     "on_kanban_worker_spawned", "on_kanban_worker_exited", "on_kanban_worker_stale_claim",
     "on_kanban_task_updated", "on_kanban_dispatch_tick",
     # gateway_platform_event: normalized envelopes only, never raw SDK objects or adapter handles.
