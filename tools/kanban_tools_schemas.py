@@ -206,7 +206,7 @@ KANBAN_SCHEDULE_SCHEMA = _schema(
         "task non-dispatchable until an orchestrator unblocks it; it does not "
         "create a timer. Put any wake-up marker such as "
         "``SCHEDULED_UNTIL=<ISO8601>`` in ``reason``. A goal_mode task may be "
-        "scheduled only when ``reason`` carries ``WAKE_WHEN=...`` or ``SCHEDULED_UNTIL=...``."
+        "scheduled only when ``reason`` carries a valid ``WAKE_WHEN=<merged|done|unblocked|ci|exited|run>:<target>`` or a ``SCHEDULED_UNTIL=<ISO8601 with Z or offset>`` within 24h."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),

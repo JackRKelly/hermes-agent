@@ -557,14 +557,15 @@ def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path):
 def test_schedule_goal_mode_ci_wait_parks_and_wakes_without_loop_count(monkeypatch, tmp_path):
     """A goal_mode card parks a CI wait as ``scheduled`` (a wait is not a goal
     change); each wake re-gates it to ready and the block-loop counter never
-    moves, so three waits in a row do not route the card to triage."""
+    moves, so three waits in a row do not route the card to triage. The wake
+    itself is the assistant autopilot's job, so ``unblock_task`` stands in for it."""
     from tools import kanban_tools as kt
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
 
     tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
     for n in range(3):
-        reason = f"WAKE_WHEN=ci:o/r#{n + 1}@abc123 SCHEDULED_UNTIL=2026-12-16T00:00:00Z waiting for CI"
+        reason = f"WAKE_WHEN=ci:o/r#{n + 1}@abc1234 waiting for CI"
         d = json.loads(kt._handle_schedule({"reason": reason}))
         assert (d["ok"], d["status"]) == (True, "scheduled"), d
         with kbc.connect() as conn:
@@ -579,13 +580,62 @@ def test_schedule_goal_mode_ci_wait_parks_and_wakes_without_loop_count(monkeypat
         assert kb.get_task(conn, tid).status == "running"
 
 
-def test_schedule_goal_mode_wake_marker_needs_a_value(monkeypatch, tmp_path):
-    """A bare keyword with no value is not a wait."""
+def _iso_in(seconds):
+    """UTC ISO-8601 ``Z`` timestamp ``seconds`` from now."""
+    from datetime import datetime, timedelta, timezone
+    when = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.mark.parametrize("reason", [
+    "WAKE_WHEN= soon",
+    "WAKE_WHEN=whenever",
+    "WAKE_WHEN=soon:later",
+    "WAKE_WHEN=ci:garbage",
+    "WAKE_WHEN=ci:o/r#2@abc123",  # head needs 7-40 hex digits
+    "WAKE_WHEN=done:t_xyz",
+    "WAKE_WHEN=merged:o/r#2@abcdef1",  # merged takes no head
+    "SCHEDULED_UNTIL=never",
+    "SCHEDULED_UNTIL=2099-01-01T00:00:00Z",  # far future: beyond the 24h bound
+    "SCHEDULED_UNTIL=2020-01-01T00:00:00Z",  # already past
+    "SCHEDULED_UNTIL=2999-01-01T00:00:00",  # no offset
+])
+def test_schedule_goal_mode_junk_marker_refused(monkeypatch, tmp_path, reason):
+    """A marker the autopilot cannot parse or that is out of bounds is no wait:
+    the card stays running and goes through the judge instead."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    d = json.loads(kt._handle_schedule({"reason": reason}))
+    assert "goal_mode" in d.get("error", ""), d
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "running"
+
+
+@pytest.mark.parametrize("reason", [
+    "WAKE_WHEN = ci:o/r#2 waiting",  # spaced `=` the autopilot accepts
+    "WAKE_WHEN=done:t_0123abcd.",
+    "WAKE_WHEN=merged:o/r#2",
+    "WAKE_WHEN=exited:123@1797000000",
+    "WAKE_WHEN=run:o/r/987654",
+])
+def test_schedule_goal_mode_valid_wake_when_allowed(monkeypatch, tmp_path, reason):
     from tools import kanban_tools as kt
 
     _make_goal_mode_worker_env(monkeypatch, tmp_path)
-    d = json.loads(kt._handle_schedule({"reason": "WAKE_WHEN= soon"}))
-    assert "goal_mode" in d.get("error", "")
+    d = json.loads(kt._handle_schedule({"reason": reason}))
+    assert (d["ok"], d["status"]) == (True, "scheduled"), d
+
+
+def test_schedule_goal_mode_in_bound_scheduled_until_allowed(monkeypatch, tmp_path):
+    from tools import kanban_tools as kt
+
+    _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    reason = f"SCHEDULED_UNTIL={_iso_in(3 * 3600)} timed hold"
+    d = json.loads(kt._handle_schedule({"reason": reason}))
+    assert (d["ok"], d["status"]) == (True, "scheduled"), d
 
 
 def test_schedule_goal_mode_refused(monkeypatch, tmp_path):
