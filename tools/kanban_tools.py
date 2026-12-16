@@ -26,6 +26,7 @@ from tools.kanban_tools_schemas import (
     KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
     KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA,
     KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
+from datetime import UTC
 
 logger = logging.getLogger(__name__)
 
@@ -455,18 +456,18 @@ _GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input"})
 # ``wake_conditions``, ``scheduled_until``) re-gates a scheduled card on. It lives in another
 # repo, so the shapes are mirrored here: a marker the autopilot cannot parse is "no wake"
 # there, and a goal_mode card parked on one would skip the completion judge and wait for nothing.
-_WAKE_WHEN_RE = re.compile(r"WAKE_WHEN\s*=\s*(?P<kind>[a-z-]+):(?P<target>\S+)", re.I)
+_WAKE_WHEN_RE = re.compile(r"WAKE_WHEN\s*=\s*(?P<kind>[a-z-]+):(?P<target>\S+)", re.IGNORECASE)
 _SCHEDULED_UNTIL_RE = re.compile(r"SCHEDULED_UNTIL\s*=\s*(?P<at>\S+)")
 _WAKE_TRAILING = ".,;:)]}>\"'"  # punctuation a marker may be followed by in prose
 # Target shape per WAKE_WHEN kind: merged/ci name a PR (ci may pin a 7-40 hex head), done/unblocked
 # a card id, exited ``<pid>@<start epoch>``, run ``<owner/repo>/<run id>``.
 _WAKE_TARGET_RES = {
-    "merged": re.compile(r"[\w.-]+/[\w.-]+#\d+", re.I),
-    "ci": re.compile(r"[\w.-]+/[\w.-]+#\d+(?:@[0-9a-f]{7,40})?", re.I),
+    "merged": re.compile(r"[\w.-]+/[\w.-]+#\d+", re.IGNORECASE),
+    "ci": re.compile(r"[\w.-]+/[\w.-]+#\d+(?:@[0-9a-f]{7,40})?", re.IGNORECASE),
     "done": re.compile(r"t_[0-9a-f]{8}"),
     "unblocked": re.compile(r"t_[0-9a-f]{8}"),
     "exited": re.compile(r"[1-9]\d{0,9}@\d{9,11}"),
-    "run": re.compile(r"[\w.-]+/[\w.-]+/[1-9]\d{0,19}", re.I),
+    "run": re.compile(r"[\w.-]+/[\w.-]+/[1-9]\d{0,19}", re.IGNORECASE),
 }
 # A timed wait must end soon enough to be a real wait: CI waits back-stop at 3 h and the
 # autopilot re-arms them up to 12 h, so 24 h covers every legitimate wait, while a far-future
@@ -484,7 +485,7 @@ def _wake_when_valid(reason: str) -> bool:
 
 
 def _scheduled_until_valid(reason: str) -> bool:
-    """True when ``reason`` holds a future ISO-8601 ``SCHEDULED_UNTIL`` within ``_MAX_WAIT_SECONDS``."""
+    """Validate only the first parseable timer: the autopilot ignores all later ones."""
     from datetime import datetime, timezone
     for match in _SCHEDULED_UNTIL_RE.finditer(reason):
         raw = match["at"].rstrip(_WAKE_TRAILING)
@@ -493,12 +494,10 @@ def _scheduled_until_valid(reason: str) -> bool:
         except ValueError:
             continue
         if when.tzinfo is None:
-            # The autopilot reads an offset-less marker as Chicago time; refuse it rather
-            # than guess, so a wait cannot land hours off.
-            continue
-        remaining = when.timestamp() - datetime.now(timezone.utc).timestamp()
-        if 0 < remaining <= _MAX_WAIT_SECONDS:
-            return True
+            # The autopilot assumes Chicago time; require an explicit offset here.
+            return False
+        remaining = when.timestamp() - datetime.now(UTC).timestamp()
+        return 0 < remaining <= _MAX_WAIT_SECONDS
     return False
 
 

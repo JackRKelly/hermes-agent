@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from datetime import UTC
 
 
 # ---------------------------------------------------------------------------
@@ -583,7 +584,7 @@ def test_schedule_goal_mode_ci_wait_parks_and_wakes_without_loop_count(monkeypat
 def _iso_in(seconds):
     """UTC ISO-8601 ``Z`` timestamp ``seconds`` from now."""
     from datetime import datetime, timedelta, timezone
-    when = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    when = datetime.now(UTC) + timedelta(seconds=seconds)
     return when.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -599,6 +600,8 @@ def _iso_in(seconds):
     "SCHEDULED_UNTIL=2099-01-01T00:00:00Z",  # far future: beyond the 24h bound
     "SCHEDULED_UNTIL=2020-01-01T00:00:00Z",  # already past
     "SCHEDULED_UNTIL=2999-01-01T00:00:00",  # no offset
+    "SCHEDULED_UNTIL=2099-01-01T00:00:00Z then SCHEDULED_UNTIL={soon}",
+    "SCHEDULED_UNTIL=2099-01-01T00:00:00 then SCHEDULED_UNTIL={soon}",
 ])
 def test_schedule_goal_mode_junk_marker_refused(monkeypatch, tmp_path, reason):
     """A marker the autopilot cannot parse or that is out of bounds is no wait:
@@ -608,6 +611,7 @@ def test_schedule_goal_mode_junk_marker_refused(monkeypatch, tmp_path, reason):
     from hermes_cli import kanban_db_connect as kbc
 
     tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    reason = reason.format(soon=_iso_in(3600))
     d = json.loads(kt._handle_schedule({"reason": reason}))
     assert "goal_mode" in d.get("error", ""), d
     with kbc.connect() as conn:
