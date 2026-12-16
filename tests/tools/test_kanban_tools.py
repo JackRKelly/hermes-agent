@@ -554,9 +554,44 @@ def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path):
         conn.close()
 
 
+def test_schedule_goal_mode_ci_wait_parks_and_wakes_without_loop_count(monkeypatch, tmp_path):
+    """A goal_mode card parks a CI wait as ``scheduled`` (a wait is not a goal
+    change); each wake re-gates it to ready and the block-loop counter never
+    moves, so three waits in a row do not route the card to triage."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    for n in range(3):
+        reason = f"WAKE_WHEN=ci:o/r#{n + 1}@abc123 SCHEDULED_UNTIL=2026-12-16T00:00:00Z waiting for CI"
+        d = json.loads(kt._handle_schedule({"reason": reason}))
+        assert (d["ok"], d["status"]) == (True, "scheduled"), d
+        with kbc.connect() as conn:
+            task = kb.get_task(conn, tid)
+            assert (task.status, task.block_recurrences) == ("scheduled", 0)
+            # CI finished: the orchestrator wakes the card and a worker re-claims it.
+            assert kb.unblock_task(conn, tid, reason="ci finished")
+            assert kb.get_task(conn, tid).status == "ready"
+            kb.claim_task(conn, tid)
+            monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(kb._current_run_id(conn, tid)))
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "running"
+
+
+def test_schedule_goal_mode_wake_marker_needs_a_value(monkeypatch, tmp_path):
+    """A bare keyword with no value is not a wait."""
+    from tools import kanban_tools as kt
+
+    _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    d = json.loads(kt._handle_schedule({"reason": "WAKE_WHEN= soon"}))
+    assert "goal_mode" in d.get("error", "")
+
+
 def test_schedule_goal_mode_refused(monkeypatch, tmp_path):
     """``scheduled`` ends the goal loop like ``blocked``, so a goal_mode worker
-    must not use kanban_schedule to exit without the completion judge."""
+    must not use kanban_schedule to exit without the completion judge unless it
+    is waiting on a wake marker."""
     from tools import kanban_tools as kt
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc

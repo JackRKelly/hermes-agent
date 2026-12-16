@@ -11,6 +11,7 @@ import functools
 import json
 import logging
 import os
+import re
 import time
 from contextlib import contextmanager
 from typing import Any, Callable, Optional
@@ -450,6 +451,15 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
 
 _GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input"})
 
+# Wake markers an orchestrator re-gates a scheduled card on (``WAKE_WHEN=ci:<pr>@<sha>``,
+# ``SCHEDULED_UNTIL=<ISO8601>``). The value must be non-empty so a bare keyword is not a wait.
+_WAKE_MARKER_RE = re.compile(r"\b(?:WAKE_WHEN|SCHEDULED_UNTIL)=\S+")
+
+
+def _has_wake_marker(reason: Optional[str]) -> bool:
+    """True when ``reason`` names a condition or time the card wakes on."""
+    return bool(reason and _WAKE_MARKER_RE.search(reason))
+
 
 def _goal_judge_available() -> bool:
     """``judge_goal`` fails open (no auxiliary model -> ``"continue"``), which is
@@ -860,10 +870,16 @@ def _handle_schedule(args: dict, **kw) -> str:
         # The goal loop treats ``scheduled`` as terminal like ``blocked``, so
         # parking would bypass the completion judge (see kanban_block, #38696).
         task = kb.get_task(conn, tid)
-        _check(not (task and task.goal_mode),
-               "goal_mode tasks cannot be scheduled: use kanban_block with kind "
-               f"in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a genuine external "
-               "blocker, or kanban_complete so the completion judge can evaluate it.")
+        # A wait carrying a wake marker is not an exit from the goal: the card is
+        # re-gated when the marker fires and the goal loop resumes. Without this a
+        # goal_mode worker could only park via kanban_block, which the block-loop
+        # breaker counts and eventually routes to triage.
+        _check(not (task and task.goal_mode and not _has_wake_marker(reason)),
+               "goal_mode tasks can only be scheduled for a timed or external wait: put "
+               "WAKE_WHEN=<condition> or SCHEDULED_UNTIL=<ISO8601> in reason. Otherwise use "
+               f"kanban_block with kind in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a "
+               "genuine external blocker, or kanban_complete so the completion judge can "
+               "evaluate it.")
         ok = kb.schedule_task(
             conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
