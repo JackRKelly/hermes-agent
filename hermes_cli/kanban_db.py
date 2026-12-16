@@ -2168,8 +2168,7 @@ def claim_task(
     """Atomically transition ``ready -> running``.
 
     Returns the claimed ``Task`` on success, ``None`` if the task was
-    already claimed (or is not in ``ready`` status). ``before_claim`` runs inside
-    the claim txn (pre-claim routing revalidates and writes its route there; raising rolls the claim back).
+    already claimed (or is not in ``ready`` status).
     """
     now = int(time.time())
     lock = claimer or _claimer_id()
@@ -2179,14 +2178,11 @@ def claim_task(
         # parent, whichever writer set 'ready'. Demote to 'todo';
         # recompute_ready re-promotes when the parents finish.
         if not _parents_satisfied(conn, task_id):
-            conn.execute(
-                "UPDATE tasks SET status = 'todo' "
-                "WHERE id = ? AND status = 'ready'", (task_id,),
-            )
+            conn.execute("UPDATE tasks SET status = 'todo' "
+                         "WHERE id = ? AND status = 'ready'", (task_id,))
             _append_event(conn, task_id, "claim_rejected", {"reason": "parents_not_done"})
             return None
-        if before_claim is not None:
-            before_claim(conn)
+        if before_claim is not None: before_claim(conn)  # pre-claim route: revalidate+write in this txn; raising rolls back
         # Close a leaked prior run so the CAS below doesn't strand it.
         _reclaim_dangling_run(
             conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
@@ -2221,8 +2217,7 @@ def claim_review_task(
                     {"reason": "parent_reopened", "source_status": "review"},
                 )
             return None
-        if before_claim is not None:
-            before_claim(conn)
+        if before_claim is not None: before_claim(conn)  # pre-claim route: revalidate+write in this txn; raising rolls back
         run_id = _claim_and_open_run(
             conn, task_id, "review", lock, expires, now, event_extra={"source_status": "review"},
         )

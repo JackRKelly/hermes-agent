@@ -117,7 +117,7 @@ def compute_route(conn: sqlite3.Connection, task_id: str, lane: str, assignee: O
             return None
         if (route.model, route.provider) == (task.model_override, task.provider_override):
             return None  # already on the routed model: nothing to write
-    except Exception:  # fail open: a router bug must never block a claim
+    except Exception:  # health: allow BLE001 -- fail open: a router bug must never block a claim (untrusted plugin code)
         _log.warning("kanban pre-claim route for %s failed; claiming unrouted", task_id, exc_info=True)
         return None
 

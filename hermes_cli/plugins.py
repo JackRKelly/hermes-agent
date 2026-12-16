@@ -180,13 +180,7 @@ VALID_HOOKS: set[str] = {
     # handoff), default_text, platform, chat_id, thread_id, notifier_profile, delivery_mode. First
     # valid result wins: non-blank str / {"text"} replaces; "" / {"silent": true} sends nothing (no
     # artifacts) yet the event counts as delivered; anything else keeps default_text. Wake turns unchanged.
-    "transform_kanban_notification",
-    # kanban_pre_claim_route: in the DISPATCHER, just before a ready/review claim and OUTSIDE any write
-    # txn (hermes_cli/kanban_db_preclaim.py). Kwargs: task_id, lane ("ready"|"review"), assignee, board,
-    # task (read-only dict). Return {"provider", "model", "reason"} (first valid wins) or None; the route
-    # is written with the claim only if the card is unchanged and the override policy allows it. Must be
-    # pure and fast (no network, no board writes); a raise or malformed result claims unrouted.
-    "kanban_pre_claim_route",
+    "transform_kanban_notification", "kanban_pre_claim_route",  # route hook: hermes_cli/kanban_db_preclaim.py
     "on_kanban_worker_spawned", "on_kanban_worker_exited", "on_kanban_worker_stale_claim",
     "on_kanban_task_updated", "on_kanban_dispatch_tick",
     # gateway_platform_event: normalized envelopes only, never raw SDK objects or adapter handles.
