@@ -607,6 +607,10 @@ CREATE TABLE IF NOT EXISTS session_admissions (
 );
 CREATE INDEX IF NOT EXISTS session_admissions_pending
     ON session_admissions(target_session_id, status, seq);
+-- Newest-first read of one chat's admissions of ANY status (``latest_native_envelope``): the index
+-- above is ordered by status before seq, so without this the read sorts, and parses, the whole history.
+CREATE INDEX IF NOT EXISTS session_admissions_target_seq
+    ON session_admissions(target_session_id, seq);
 -- Cron run history finds a job's unified-runtime runs by the scheduler principal's request ids
 -- (``cron:<job>:<execution>``); without this a lookup walked
 -- every cron admission of every job. Partial: interactive turns, the bulk of admissions, pay

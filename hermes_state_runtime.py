@@ -200,6 +200,24 @@ def list_session_admissions(db, *, session_id: str, pending_only: bool = True) -
         return [_row(row) for row in conn.execute(sql, (session_id,))]
 
 
+def latest_native_envelope(db, *, session_id: str):
+    """The ``native_text_v1`` envelope of the newest admission (any status) that carries the key,
+    or ``None``: the same answer as scanning ``list_session_admissions(pending_only=False)`` for
+    the last payload with the key, without reading or parsing the rest of the history.
+
+    The key test is PRESENCE (``json_type`` is the text ``'null'`` for a JSON null, SQL NULL only
+    for a missing key): a newest row holding ``null`` still decides, so an older row is never a
+    fallback. ``session_admissions_target_seq`` serves ``ORDER BY seq DESC LIMIT 1`` straight off
+    the index, so a chat whose newest row has the key reads exactly one row.
+    """
+    with db._read_ctx() as conn:
+        row = conn.execute(
+            "SELECT payload_json FROM session_admissions WHERE target_session_id=? "
+            "AND json_type(payload_json, '$.native_text_v1') IS NOT NULL ORDER BY seq DESC LIMIT 1",
+            (session_id,)).fetchone()
+    return None if row is None else json.loads(row[0])['native_text_v1']
+
+
 _ANY_HEAD = object()
 
 
