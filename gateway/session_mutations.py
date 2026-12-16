@@ -390,36 +390,70 @@ def retire_live_sessions(authority, session_ids, *, require_fence=False):
     fence_error = None
     if store is not None:
         store.retire_runtime_sessions(session_ids)
-        # The delete transaction fenced and dropped routes in the owning store; a multiplexed
-        # secondary's routes live in the launch home's shared index, so the store fences them
-        # there too (fences + drop in one transaction). Without the fence in THAT database a
-        # whole-index snapshot taken before this delete and saved after it restored the route
-        # (#138826). The fence is keyed by this profile's routing namespace, so the launch
-        # profile never takes it for its own deletion, and it ages out with a sweep's marker.
-        # A failure surfaces after the rest of the cleanup: an exact retry replays the
-        # committed receipt and repeats this fence.
-        routing = getattr(store, '_routing_db', None)
-        if session_ids and routing is not None and routing.db_path != authority.db.db_path:
-            try:
-                from gateway.session import _session_key_namespace
-                from hermes_state_mutation_retirement import expiring_retirements
-                registry = getattr(authority.runner, 'session_authorities', None)
-                profile = registry.profile_name(authority) if registry is not None else None
-                store.fence_retired_routes(
-                    session_ids, namespace=_session_key_namespace(profile).split(':', 1)[1],
-                    expiring=expiring_retirements(authority.db, session_ids))
-            except Exception as exc:
-                logger.warning('could not fence shared routing rows for deleted sessions', exc_info=True)
-                fence_error = exc
-        # The dropped routes stay in sessions.json until the next full save, which an idle gateway
-        # may not make before a prune's fence ages out; the next start would then import them back.
-        # Strip them now, after the fences, whatever write_sessions_json says.
-        strip = getattr(store, 'strip_retired_mirror_routes', None)
-        if session_ids and callable(strip):
-            try:
-                strip(session_ids)
-            except Exception:
-                logger.warning('could not strip retired routes from sessions.json', exc_info=True)
+        fence_error = _persist_retirements(authority, store, session_ids)
+    _release_live_sessions(authority, session_ids)
+    if fence_error is not None and require_fence:
+        raise RuntimeStoreError('storage_unavailable') from fence_error
+
+
+async def retire_live_sessions_off_loop(authority, session_ids):
+    """``retire_live_sessions`` for a caller on the owner loop that retires many ids (the bulk
+    prune): the same cleanup, but the blocking durable part (the shared routing fence scan and
+    commit, the ``sessions.json`` rewrite) runs in a worker thread, so a prune's many calls never
+    freeze every session, socket and approval. Order: in-memory retirement and the live release
+    first (loop-affine, so a deleted id stops serving at once), then the fence, then the strip
+    (``_persist_retirements`` keeps "strip after the fences"). A failed fence is logged and not
+    raised, as the prune always did (it never passed ``require_fence``: it is not a receipt that
+    an exact retry replays)."""
+    store = getattr(authority.runner, 'session_store', None)
+    if store is not None:
+        store.retire_runtime_sessions(session_ids)
+    _release_live_sessions(authority, session_ids)
+    if store is not None:
+        await asyncio.to_thread(_persist_retirements, authority, store, list(session_ids))
+
+
+def _persist_retirements(authority, store, session_ids):
+    """The blocking, thread-safe half of retiring deleted sessions: fence their routes in the
+    shared routing index, then strip them from ``sessions.json``. Returns the fence's exception,
+    if any, for the caller to raise after the rest of the cleanup."""
+    fence_error = None
+    # The delete transaction fenced and dropped routes in the owning store; a multiplexed
+    # secondary's routes live in the launch home's shared index, so the store fences them
+    # there too (fences + drop in one transaction). Without the fence in THAT database a
+    # whole-index snapshot taken before this delete and saved after it restored the route
+    # (#138826). The fence is keyed by this profile's routing namespace, so the launch
+    # profile never takes it for its own deletion, and it ages out with a sweep's marker.
+    # A failure surfaces after the rest of the cleanup: an exact retry replays the
+    # committed receipt and repeats this fence.
+    routing = getattr(store, '_routing_db', None)
+    if session_ids and routing is not None and routing.db_path != authority.db.db_path:
+        try:
+            from gateway.session import _session_key_namespace
+            from hermes_state_mutation_retirement import expiring_retirements
+            registry = getattr(authority.runner, 'session_authorities', None)
+            profile = registry.profile_name(authority) if registry is not None else None
+            store.fence_retired_routes(
+                session_ids, namespace=_session_key_namespace(profile).split(':', 1)[1],
+                expiring=expiring_retirements(authority.db, session_ids))
+        except Exception as exc:
+            logger.warning('could not fence shared routing rows for deleted sessions', exc_info=True)
+            fence_error = exc
+    # The dropped routes stay in sessions.json until the next full save, which an idle gateway
+    # may not make before a prune's fence ages out; the next start would then import them back.
+    # Strip them now, after the fences, whatever write_sessions_json says.
+    strip = getattr(store, 'strip_retired_mirror_routes', None)
+    if session_ids and callable(strip):
+        try:
+            strip(session_ids)
+        except Exception:
+            logger.warning('could not strip retired routes from sessions.json', exc_info=True)
+    return fence_error
+
+
+def _release_live_sessions(authority, session_ids):
+    """The loop-affine half of ``retire_live_sessions``: launch secrets, workspaces, live sessions,
+    cached agents, editor MCP and prefill state of *session_ids*."""
     from gateway.session_policy import release_launch_secrets, release_session_workspaces
     release_launch_secrets(authority, session_ids)
     release_session_workspaces(authority, session_ids)
@@ -450,5 +484,3 @@ def retire_live_sessions(authority, session_ids, *, require_fence=False):
     release_editor_mcp(authority, session_ids)
     from gateway.session_worker_construct import release_session_prefill
     release_session_prefill(authority, session_ids)
-    if fence_error is not None and require_fence:
-        raise RuntimeStoreError('storage_unavailable') from fence_error

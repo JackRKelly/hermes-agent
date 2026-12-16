@@ -483,6 +483,16 @@ def atomic_json_write(
                   fsync_dir=fsync_dir)
 
 
+def atomic_text_write(path: str | Path, write, *, mode: int | None = None) -> None:
+    """Atomically replace *path* with the text *write(f)* emits (temp file + fsync + replace).
+
+    For a payload already serialized in pieces (the caller streams ``f.write`` chunks instead of
+    one ``json.dumps`` of the whole object, whose C encoder holds the GIL for the entire call).
+    """
+    path = Path(path)
+    _atomic_write(path, write, prefix=f".{path.stem}_", mode=mode if mode is not None else _preserve_file_mode(path))
+
+
 def read_json_or_empty(path: str | Path) -> dict:
     """The JSON object at *path*, or ``{}`` when the file is missing, unreadable, malformed or
     not an object. The read half of every ``read → merge → atomic_json_write`` config store
