@@ -43,7 +43,7 @@ async def prune(connection, ref, params):
 
 async def _apply(authority, filters, never_active):
     from hermes_constants import get_hermes_home
-    from gateway.session_mutations import retire_live_sessions
+    from gateway.session_mutations import retire_live_sessions_off_loop
     # Same transcript dir the CLI's local prune unlinks under (dispatch runs in the owner's scope).
     sessions_dir = Path(get_hermes_home()) / 'sessions'
     deleted_ids = []
@@ -52,7 +52,7 @@ async def _apply(authority, filters, never_active):
             authority.db.prune_never_active_keyed_sessions, older_than_days=float(never_active),
             sessions_dir=sessions_dir, deleted_ids=deleted_ids)
         result = {'deleted': deleted, 'routing_deleted': routing, 'skipped': skipped}
-        retire_live_sessions(authority, deleted_ids)
+        await retire_live_sessions_off_loop(authority, deleted_ids)
         return result
     try:
         deleted = await asyncio.to_thread(
@@ -61,5 +61,5 @@ async def _apply(authority, filters, never_active):
     finally:
         # A prune is many committed batches: when a later one fails, the earlier ones are gone
         # from the store and their routes, live sessions and cached agents must go too.
-        retire_live_sessions(authority, deleted_ids)
+        await retire_live_sessions_off_loop(authority, deleted_ids)
     return {'deleted': deleted}

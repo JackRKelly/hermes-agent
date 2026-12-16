@@ -26,8 +26,9 @@ class _Db:
 @pytest.mark.parametrize("fail", [False, True])
 def test_committed_batches_are_retired_even_when_a_later_batch_fails(monkeypatch, fail):
     retired = []
-    monkeypatch.setattr(session_mutations, "retire_live_sessions",
-                        lambda authority, ids, **kw: retired.append(list(ids)))
+    async def retire(authority, ids):
+        retired.append(list(ids))
+    monkeypatch.setattr(session_mutations, "retire_live_sessions_off_loop", retire)
     authority = SimpleNamespace(db=_Db(fail))
 
     if fail:

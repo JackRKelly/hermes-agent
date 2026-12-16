@@ -406,7 +406,14 @@ def fence_shared_routes(conn, namespace, session_ids, *, expiring=()):
         for name in names:
             _mark_retired(conn, route_fence_key(name, sid), expires=sid in expiring)
         owned[sid] = names
-    for row in conn.execute('SELECT scope,session_key,entry_json FROM gateway_routing').fetchall():
+    # Seek the expression index for the named ids (the shared table holds every profile's routes,
+    # tens of thousands of rows: a whole-table scan with a JSON parse per row held the writer lock
+    # for seconds), then apply the namespace rule to the matches only. A row whose JSON is
+    # malformed, or whose session_id is not a string, has no index match and stays, as before.
+    from hermes_state_common import ROUTE_SESSION_SQL
+    rows = conn.execute(f'SELECT scope,session_key,entry_json FROM gateway_routing WHERE {ROUTE_SESSION_SQL} '
+                        'IN (SELECT value FROM json_each(?))', (json.dumps(list(owned)),)).fetchall()
+    for row in rows:
         if route_namespace(row['session_key']) in owned.get(entry_session_id(row['entry_json']), ()):
             conn.execute('DELETE FROM gateway_routing WHERE scope=? AND session_key=?',
                          (row['scope'], row['session_key']))

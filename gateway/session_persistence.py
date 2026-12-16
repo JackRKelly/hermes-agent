@@ -10,7 +10,7 @@ import json
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
-from utils import atomic_json_write
+from utils import atomic_json_write, atomic_text_write
 
 if TYPE_CHECKING:
     from gateway.session import SessionEntry, SessionSource
@@ -72,20 +72,26 @@ class SessionPersistenceMixin:
         if db is None or not sessions_file.exists():
             return
         from hermes_state_mutation_retirement import route_retired
+        from gateway.session_mirror_strip import stripped_chunks
         targets = None if session_ids is None else set(session_ids)
         with self._lazy("_save_lock", threading.Lock):  # never interleaves with a full save's write
             with open(sessions_file, "r", encoding="utf-8-sig") as f:
-                data = json.load(f)
-            if not isinstance(data, dict):
+                text = f.read()
+            # Member by member, kept members copied as their original text: a one-shot
+            # json.load / json.dumps of this file holds the GIL for seconds (module docstring),
+            # which stalls the gateway loop even from a worker thread. A non-object file is left as is.
+            try:
+                chunks = stripped_chunks(
+                    text, lambda key, sid: route_retired(db, key, json.dumps({"session_id": sid})), targets)
+            except ValueError:
+                if text.lstrip()[:1] == "{":
+                    raise  # a damaged object, as json.load raised
                 return
-            kept = {}
-            for key, entry in data.items():
-                sid = entry.get("session_id") if isinstance(entry, dict) else None
-                if (key.startswith("_") or not isinstance(sid, str) or (targets is not None and sid not in targets)
-                        or not route_retired(db, key, json.dumps({"session_id": sid}))):
-                    kept[key] = entry
-            if len(kept) < len(data):
-                atomic_json_write(sessions_file, kept, mode=0o600)
+            if chunks is not None:
+                def write(f):
+                    for chunk in chunks:
+                        f.write(chunk)
+                atomic_text_write(sessions_file, write, mode=0o600)
 
     def _open_session_db_for_active_scope(self, db_path: Optional[Path] = None):
         """SessionDB for the active profile scope. ``db_path`` pins the store; otherwise
