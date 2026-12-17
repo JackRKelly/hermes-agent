@@ -161,3 +161,29 @@ def test_legacy_failure_still_blocks(evaluate):
     receipt = evaluate([_job(OLD, 99, "cancelled"), _job(NEW, 12, "success")],
                        statuses=[{"id": 4, "context": "test", "state": "failure"}])
     assert receipt["classification"] == "failure"
+
+
+@pytest.mark.parametrize("old", ["success", "failure"])
+@pytest.mark.parametrize("status", ["queued", "waiting", "in_progress", "requested", "pending", None])
+def test_newer_unfinished_run_without_jobs_blocks(evaluate, old, status):
+    # A run held by a concurrency group has no jobs yet: the older result must not decide.
+    newer = {**NEWER, "status": status, "conclusion": None}
+    receipt = evaluate([_job(OLD, 99, old)], [newer, OLDER])
+    assert receipt["ok"] is False
+    pending = [c for c in receipt["checks"] if c["classification"] == "pending"]
+    assert [c["id"] for c in pending] == [NEW]
+
+
+def test_older_pending_check_blocks_even_when_newer_run_passed(evaluate):
+    # Guard: only a completed older check can be superseded.
+    receipt = evaluate([_job(OLD, 99, "pending"), _job(NEW, 12, "success")])
+    assert receipt["ok"] is False
+
+
+@pytest.mark.parametrize("run_status,check_status,expected", [
+    ("completed", "completed", True), ("queued", "completed", False), ("completed", "in_progress", False)])
+def test_is_superseded_requires_completed_run_and_check(run_status, check_status, expected):
+    from hermes_cli.kanban_pr_acceptance import _is_superseded
+    check = {"name": "test", "status": check_status, "conclusion": "success"}
+    newest = {"id": NEW, "status": run_status}
+    assert _is_superseded(check, [check], newest, [], SHA) is expected

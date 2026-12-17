@@ -306,9 +306,18 @@ def _current_checks(repo: str, sha: str, profile_home: str | None, runs: list, r
         # Optional evidence: without a complete listing every check still counts.
         return runs
     current = []
+    waiting: set[tuple[int, str]] = set()
     for check in runs:
         run_id = mapped.get(check["id"])
         newest = superseding.get(run_id) if run_id is not None else None
+        if newest is not None and newest.get("status") != "completed" and (newest["id"], check["name"]) not in waiting:
+            # A newer run of this workflow exists but is queued/waiting/in progress (for example held
+            # by a concurrency group) and may report no jobs yet. Its answer for this job is still
+            # owed, so an older result must not decide the head: add one blocking pending check.
+            waiting.add((newest["id"], check["name"]))
+            current.append({"id": newest["id"], "name": check["name"], "status": newest.get("status") or "pending",
+                            "conclusion": None, "head_sha": sha, "html_url": newest.get("html_url"),
+                            "app": check.get("app"), "run_id": newest["id"]})
         if run_id is None or newest is None or not _is_superseded(check, by_run[run_id], newest, by_run.get(newest["id"], []), sha):
             current.append(check)
             continue
