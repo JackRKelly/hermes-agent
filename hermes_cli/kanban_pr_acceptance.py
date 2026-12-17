@@ -159,6 +159,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
             raise ValueError("Incomplete check-run pagination")
         statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
                                                        paginate=True, profile_home=profile_home) for s in page]
+        runs = _current_checks(repo, sha, profile_home, runs, receipt)
         if required:
             outcomes = _required_outcomes(required, runs, statuses, sha, receipt)
         else:
@@ -221,11 +222,60 @@ def _ruleset_required_checks(repo: str, branch: str, profile_home: str | None) -
             for r in rule["parameters"]["required_status_checks"]}
 
 
-# A second workflow run at the same head (a re-trigger, or two events firing one
-# workflow) reports every job name again, and GitHub's ``filter=latest`` keeps the
-# newest run per check suite, so both copies arrive. The duplicate's jobs are usually
-# conditioned off and conclude skipped/neutral. Such a twin never undoes a pass of the
-# same name at the exact head.
+def _older_workflow_ids(repo: str, sha: str, profile_home: str | None) -> set[int]:
+    """GitHub's filter=latest is per suite, not per workflow at this commit."""
+    pages = _api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100",
+                 paginate=True, profile_home=profile_home)
+    workflows = [row for page in pages for row in page["workflow_runs"]]
+    count = len({w["id"] for w in workflows})
+    if not pages or any(page["total_count"] != count for page in pages):
+        raise ValueError("Incomplete workflow-run pagination")
+    newest: dict[str, tuple[int, int, int]] = {}
+    candidates = set()
+    for row in workflows:
+        name = row["name"]
+        if row["head_sha"] != sha or not name:
+            continue
+        # Job ids can increase during a retry of an OLD run. Attempts share a run id.
+        rank = (row["run_number"], row["id"], row.get("run_attempt", 1))
+        if not all(type(n) is int and n > 0 for n in rank):
+            raise ValueError("Invalid workflow run rank")
+        newest[name] = max(rank, newest.get(name, rank))
+        candidates.add(row["id"])
+    return candidates - {rank[1] for rank in newest.values()}
+
+
+def _current_checks(repo: str, sha: str, profile_home: str | None, runs: list, receipt: dict) -> list:
+    """Filter before grouping: an obsolete pass cannot supply a required context."""
+    job_url = re.compile(rf"https://github\.com/{re.escape(repo)}/actions/runs/(\d+)/job/\d+", re.IGNORECASE)
+    mapped = {}
+    for check in runs:
+        # Third-party apps control their own details URLs; only trust GitHub Actions.
+        if check.get("head_sha") == sha and (check.get("app") or {}).get("id") == 15368:
+            match = job_url.fullmatch(check.get("details_url") or "")
+            if match:
+                mapped[check["id"]] = int(match[1])
+    if not mapped:
+        return runs
+    try:
+        older = _older_workflow_ids(repo, sha, profile_home)
+    except (_GateAuthError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
+        # Optional evidence: without a complete listing every check still counts.
+        return runs
+    current = []
+    for check in runs:
+        run_id = mapped.get(check["id"])
+        if run_id not in older:
+            current.append(check)
+            continue
+        # Audit only: these entries must not make an otherwise empty check set pass.
+        receipt["checks"].append({"name": check["name"], "id": check["id"], "run_id": run_id,
+                                  "url": check["details_url"], "head_sha": sha,
+                                  "classification": "superseded_run", "conclusion": check.get("conclusion")})
+    return current
+
+
+# Among remaining checks, skipped/neutral twins never undo a same-name pass.
 # Only conclusions that mean "did not run" belong here: cancelled, timed_out,
 # action_required and failure mean a run started and did not pass, so a pass in
 # another suite never excuses them (a concurrency cancel-in-progress twin included).
@@ -239,7 +289,7 @@ _DUPLICATE_SAFE = frozenset({"skipped", "neutral"})
 # ``neutral`` gets no such pass; it only has the same-name upgrade above.
 _CLEAN_SIBLING = frozenset({"success", "skipped", "neutral"})
 # Per-check classifications that let the card complete; anything else blocks.
-_PASSING = frozenset({"success", "superseded", "skipped"})
+_PASSING = frozenset({"success", "superseded", "superseded_run", "skipped"})
 
 
 def _suite_index(runs: list) -> dict:
