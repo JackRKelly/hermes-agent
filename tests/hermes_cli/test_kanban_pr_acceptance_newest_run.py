@@ -147,7 +147,8 @@ def test_unproven_supersession_keeps_failure(evaluate, workflows, total):
 def test_old_success_cannot_supply_missing_check(evaluate):
     receipt = evaluate([_job(OLD, 99, "success")])
     assert receipt["classification"] == "missing"
-    assert receipt["checks"][0]["classification"] == "superseded_run"
+    assert not receipt["ok"]
+    assert {c["id"]: c["classification"] for c in receipt["checks"]} == {99: "success", NEW: "missing"}
 
 
 @pytest.mark.parametrize("change,expected", [({"app": {"id": 44}}, "failure"),

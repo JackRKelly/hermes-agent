@@ -174,7 +174,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
             elif not outcomes:
                 receipt["detail"] = ("No checks reported at the exact head yet, but an enabled workflow exists in the head commit; "
                                      "wait for CI, then retry completion.")
-        # A failed workflow with unanswered jobs is not a check context that
+        # An unanswered workflow is not a check context that
         # the required-name filter can discard.
         outcomes = run_blockers + outcomes
         # Re-read after all pages: old-head successes are never transferable.
@@ -309,7 +309,7 @@ def _superseded_checks(older: list, newest: dict, jobs: list) -> tuple[set[int],
 
 
 def _workflow_outcomes(superseding: dict, by_run: dict, sha: str, receipt: dict) -> tuple[set[int], list[str]]:
-    """Compute coverage once per older run and record each unanswered failed run once."""
+    """Compute coverage once per older run and record each workflow blocker once."""
     replaced = set()
     blockers = {}
     for older_id, older in by_run.items():
@@ -317,14 +317,20 @@ def _workflow_outcomes(superseding: dict, by_run: dict, sha: str, receipt: dict)
         if newest is None or newest.get("status") != "completed":
             continue
         run_id = newest["id"]
-        ids, covered = _superseded_checks(older, newest, by_run.get(run_id, []))
+        jobs = by_run.get(run_id, [])
+        ids, covered = _superseded_checks(older, newest, jobs)
         replaced.update(ids)
         result = newest.get("conclusion")
-        if not covered and result != "success" and run_id not in blockers:
-            blockers[run_id] = _classify(newest, sha, result, True)
-            receipt["checks"].append({"name": newest.get("name"), "id": run_id, "run_id": run_id,
-                                      "url": newest.get("html_url"), "head_sha": sha,
-                                      "classification": blockers[run_id], "conclusion": result})
+        if covered or run_id in blockers:
+            continue
+        # A nominal success with zero jobs cannot prove a pass. Preserve the
+        # missing verdict without falsely marking the older pass superseded.
+        if result == "success" and (jobs or not any(c.get("conclusion") == "success" for c in older)):
+            continue
+        blockers[run_id] = "missing" if result == "success" else _classify(newest, sha, result, True)
+        receipt["checks"].append({"name": newest.get("name"), "id": run_id, "run_id": run_id,
+                                  "url": newest.get("html_url"), "head_sha": sha,
+                                  "classification": blockers[run_id], "conclusion": result})
     return replaced, list(blockers.values())
 
 
