@@ -3,8 +3,8 @@
 Managed workers wait on the owner's loop for every persistence receipt and their ``finish``; an owner
 stall long enough to miss those deadlines left only ``ws response send failed`` lines behind, with
 nothing naming the blocker. ``shutdown_watchdog``'s liveness probe acts on stalls of minutes and says
-nothing below that. This monitor reports at seconds and costs one ``call_later`` per second on the loop
-plus one sleeping thread; it only formats stacks while something is late.
+nothing below that. This monitor samples thread CPU and process usage once per beat, with one sleeping
+thread off the loop; it only formats stacks while something is late.
 
 - The loop stamps a beat every ``interval``; a beat later than ``threshold`` logs how late it was.
 - A thread off the loop sees a beat go stale and logs, once per stall while it is still going, the loop
@@ -20,6 +20,12 @@ import sys
 import threading
 import time
 import traceback
+from typing import NamedTuple
+
+try:
+    import resource
+except ImportError:  # Windows lacks process rusage; still report loop CPU.
+    resource = None
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +34,37 @@ DEFAULT_THRESHOLD_S = 2.0
 _STACK_FRAMES = 12
 # Frames of the pool's own machinery (an idle worker has nothing else on its stack).
 _EXECUTOR_MODULES = ('/concurrent/futures/thread.py', '\\concurrent\\futures\\thread.py', '/threading.py', '\\threading.py')
+
+
+class _Sample(NamedTuple):
+    wall: float
+    cpu: float | None
+    usage: object | None  # Native getrusage result, unavailable on Windows.
+
+
+def _sample(now):
+    try:
+        cpu = time.thread_time()
+    except (AttributeError, OSError):
+        cpu = None
+    try:
+        usage = resource.getrusage(resource.RUSAGE_SELF) if resource else None
+    except OSError:
+        usage = None
+    return _Sample(now, cpu, usage)
+
+
+def _log_evidence(before, after):
+    def delta(field):
+        if before.usage is None or after.usage is None:
+            return 'n/a'
+        return max(0, getattr(after.usage, field) - getattr(before.usage, field))
+
+    cpu = 'n/a' if before.cpu is None or after.cpu is None else f'{max(0, after.cpu - before.cpu):.3f}'
+    logger.warning('gateway event loop stall evidence: wall=%.3f loop_cpu=%s process_majflt=%s '
+                   'inblock=%s nvcsw=%s nivcsw=%s threads=%d',
+                   after.wall - before.wall, cpu, delta('ru_majflt'), delta('ru_inblock'),
+                   delta('ru_nvcsw'), delta('ru_nivcsw'), threading.active_count())
 
 
 def executor_state(loop):
@@ -50,6 +87,24 @@ def _stack(frame, limit=_STACK_FRAMES):
 
 def _where(frame):
     return f'{frame.f_code.co_filename}:{frame.f_lineno} {frame.f_code.co_name}'
+
+
+def _other_threads(frames, loop_thread):
+    # Avoid enumerate()'s registry lock: the stalled loop could hold it.
+    active = getattr(threading, '_active', {})
+    monitor = threading.get_ident()
+    running = []
+    for ident, frame in frames.items():
+        if ident in (loop_thread, monitor):
+            continue
+        while frame is not None and frame.f_code.co_filename.endswith(_EXECUTOR_MODULES):
+            frame = frame.f_back
+        if frame is not None:
+            thread = active.get(ident)
+            running.append(f'{thread.name if thread else ident} at {_where(frame)}')
+            if len(running) == 8:
+                break
+    return '; '.join(running) or '(none)'
 
 
 def _busy_threads(loop):
@@ -94,6 +149,7 @@ class LoopLagMonitor:
     def start(self):
         self.loop_thread = threading.get_ident()
         self.beat = time.monotonic()
+        self._last_on_time = _sample(self.beat)
         self._timer = self.loop.call_later(self.interval, self._tick, self.beat + self.interval)
         self._thread.start()
         return self
@@ -106,8 +162,13 @@ class LoopLagMonitor:
     def _tick(self, expected):
         now = time.monotonic()
         self.beat = now
+        sample = _sample(now)
         if now - expected > self.threshold:
             logger.warning('gateway event loop stalled %.1fs (%s)', now - expected, _describe_executor(self.loop))
+            _log_evidence(self._last_on_time, sample)
+        else:
+            # Consecutive late ticks share one baseline, independent of the watchdog beat.
+            self._last_on_time = sample
         if not self._stopped.is_set():
             self._timer = self.loop.call_later(self.interval, self._tick, now + self.interval)
 
@@ -126,10 +187,14 @@ class LoopLagMonitor:
         late = now - beat - self.interval
         if late > self.threshold and self._reported_beat != beat:
             self._reported_beat = beat
-            frame = sys._current_frames().get(self.loop_thread) if self.loop_thread is not None else None
+            frames = sys._current_frames()
+            frame = frames.get(self.loop_thread) if self.loop_thread is not None else None
+            others = _other_threads(frames, self.loop_thread)
+            del frames  # The snapshot includes this frame; don't retain every thread's stack.
             logger.warning('gateway event loop blocked for %.1fs so far (%s); loop thread at:\n%s',
                            late, _describe_executor(self.loop),
                            _stack(frame) if frame is not None else '(loop thread not found)')
+            logger.warning('gateway event loop blocked: other threads running: %s', others)
         self._check_executor(now)
 
     def _check_executor(self, now):

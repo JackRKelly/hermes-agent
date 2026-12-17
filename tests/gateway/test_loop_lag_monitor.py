@@ -8,6 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 import threading
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from tests.waiting import async_wait_until, wait_until
 
@@ -86,5 +88,57 @@ def test_a_saturated_default_executor_is_reported_with_what_its_threads_run(capl
     asyncio.run(main())
     saturated = _messages(caplog, 'saturated')
     assert len(saturated) == 1, saturated  # once per episode
-    assert 'busy=2 threads=2/2 queued=3' in saturated[0]
+    assert saturated[0].startswith('gateway default executor saturated for 1.5s: busy=2 threads=2/2 queued=3; running: ')
     assert '2x' in saturated[0] and '_held_executor_call' in saturated[0]
+
+
+def test_stall_evidence_uses_last_on_time_beat(monkeypatch, caplog):
+    from gateway import loop_lag_monitor as lag
+
+    def usage(n):
+        return SimpleNamespace(ru_majflt=n, ru_inblock=2*n, ru_nvcsw=3*n, ru_nivcsw=4*n)
+
+    monitor = lag.LoopLagMonitor(SimpleNamespace(call_later=Mock()))
+    monkeypatch.setattr(monitor._thread, 'start', Mock())
+    clock = Mock(monotonic=Mock(side_effect=[10, 11, 16, 20]), thread_time=Mock(side_effect=[1, 2, 2.125, 3]))
+    stats = Mock(getrusage=Mock(side_effect=[usage(1), usage(10), usage(12), usage(13)]))
+    monkeypatch.setattr(lag, 'time', clock)
+    monkeypatch.setattr(lag, 'resource', stats, raising=False)
+    monkeypatch.setattr(lag, 'threading', SimpleNamespace(get_ident=lambda: 1, active_count=lambda: 7))
+    monitor.start()
+    monitor._tick(11)
+    assert not _messages(caplog, 'gateway event loop')
+    monitor._tick(12)
+    monitor._tick(17)
+    assert _messages(caplog, 'gateway event loop') == [
+        'gateway event loop stalled 4.0s (default executor: unused)',
+        'gateway event loop stall evidence: wall=5.000 loop_cpu=0.125 process_majflt=2 inblock=4 nvcsw=6 nivcsw=8 threads=7',
+        'gateway event loop stalled 3.0s (default executor: unused)',
+        'gateway event loop stall evidence: wall=9.000 loop_cpu=1.000 process_majflt=3 inblock=6 nvcsw=9 nivcsw=12 threads=7',
+    ]
+    assert clock.thread_time.call_count == stats.getrusage.call_count == 4
+
+
+def test_blocked_snapshot_filters_idle_workers_and_limits_helpers(monkeypatch, caplog):
+    from gateway import loop_lag_monitor as lag
+
+    def frame(path, caller=None):
+        code = SimpleNamespace(co_filename=path, co_name='work')
+        return SimpleNamespace(f_code=code, f_lineno=42, f_back=caller)
+
+    monitor = lag.LoopLagMonitor(SimpleNamespace(is_closed=lambda: False, is_running=lambda: True))
+    monitor.loop_thread = 1
+    frames = {1: frame('loop.py'), 2: frame('monitor.py'),
+              3: frame('/concurrent/futures/thread.py', frame('/lib/threading.py'))}
+    frames.update({i: frame('/lib/threading.py', frame('helper.py')) for i in range(4, 14)})
+    threads = {i: SimpleNamespace(name=f'worker-{i}') for i in frames}
+    monkeypatch.setattr(lag, 'threading', SimpleNamespace(get_ident=lambda: 2, _active=threads))
+    monkeypatch.setattr(lag, 'sys', SimpleNamespace(_current_frames=lambda: frames))
+    monkeypatch.setattr(lag, '_stack', lambda f: f.f_code.co_filename)
+    monitor.check(monitor.beat + 4)
+    monitor.check(monitor.beat + 5)
+    helpers = '; '.join(f'worker-{i} at helper.py:42 work' for i in range(4, 12))
+    assert _messages(caplog, 'gateway event loop') == [
+        'gateway event loop blocked for 3.0s so far (default executor: unused); loop thread at:\nloop.py',
+        f'gateway event loop blocked: other threads running: {helpers}',
+    ]
