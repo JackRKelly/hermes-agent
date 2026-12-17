@@ -183,7 +183,79 @@ def test_older_pending_check_blocks_even_when_newer_run_passed(evaluate):
 @pytest.mark.parametrize("run_status,check_status,expected", [
     ("completed", "completed", True), ("queued", "completed", False), ("completed", "in_progress", False)])
 def test_is_superseded_requires_completed_run_and_check(run_status, check_status, expected):
-    from hermes_cli.kanban_pr_acceptance import _is_superseded
-    check = {"name": "test", "status": check_status, "conclusion": "success"}
+    from hermes_cli.kanban_pr_acceptance import _superseded_checks
+    check = {**_job(OLD, 99, "success"), "status": check_status}
     newest = {"id": NEW, "status": run_status}
-    assert _is_superseded(check, [check], newest, [], SHA) is expected
+    replaced, _ = _superseded_checks([check], newest, [_job(NEW, 12, "success")])
+    assert (99 in replaced) is expected
+
+
+TEMPLATE = "test shard (${{ matrix.shard }})"
+SHARDS = ["test shard (1/3)", "test shard (2/3)", "test shard (3/3)"]
+
+
+def test_cancelled_before_matrix_expansion(evaluate):
+    # v2#5044: the older Test and Build run never expanded its matrix.
+    old, new = 49574030812, 49574209971
+    workflows = [{**OLDER, "id": old, "name": "Test and Build", "run_number": 30572},
+                 {**NEWER, "id": new, "name": "Test and Build", "run_number": 30573}]
+    common = ["PR Preflight", "lint", "build", "test"]
+    jobs = [{**_job(old, i, "cancelled"), "name": name} for i, name in enumerate([*common, TEMPLATE], 1)]
+    jobs += [{**_job(new, i, "success"), "name": name} for i, name in enumerate([*common, *SHARDS], 10)]
+    receipt = evaluate(jobs, workflows)
+    assert receipt["ok"] is True
+    template, = [c for c in receipt["checks"] if c["name"] == TEMPLATE]
+    assert template["classification"] == "superseded_run"
+    assert (template["run_id"], template["superseded_by_run_id"]) == (old, new)
+
+
+@pytest.mark.parametrize("template,old,expansions,passes", [
+    (TEMPLATE, "cancelled", [], False),
+    (TEMPLATE, "cancelled", [(TEMPLATE, "success"), (SHARDS[0], "failure")], False),
+    (TEMPLATE, "failure", [(TEMPLATE, "success")], False),
+    *[(TEMPLATE, "cancelled", list(zip(SHARDS, ["success", result, "success"])), False)
+      for result in ("failure", "skipped", "cancelled", "neutral", "pending")],
+    *[(TEMPLATE, result, [(SHARDS[0], "success")], False)
+      for result in ("failure", "timed_out", "action_required", "pending", "neutral", "success")],
+    ("${{ inputs.env }} deploy", "skipped", [("prod deploy", "success")], True),
+    ("${{ a }}/v1.(${{ b }})", "cancelled", [("a/v1.(b)", "success")], True),
+    ("${{ a }}/v1.(${{ b }})", "cancelled", [("a/v1X(b)", "success")], False),
+    ("build ${{ x }}", "cancelled", [("build app", "success"), ("build docker", "failure")], False),
+    (TEMPLATE, "cancelled", [("test shard ()", "success")], False),
+    (TEMPLATE, "cancelled", [("test shard (1/3) extra", "success")], False),
+    ("build ${{", "cancelled", [("build app", "success")], False),
+    ("build ${{", "cancelled", [("build ${{", "success")], True),
+])
+def test_template_coverage(evaluate, template, old, expansions, passes):
+    # The required context is test, not the shards. Its cancellation must stand
+    # unless the entire older run is covered, even under required-only policy.
+    jobs = [_job(OLD, 99, "cancelled"), {**_job(OLD, 98, old), "name": template}, _job(NEW, 12, "success")]
+    jobs += [{**_job(NEW, i, result), "name": name} for i, (name, result) in enumerate(expansions, 20)]
+    assert evaluate(jobs)["ok"] is passes
+
+
+def test_unfinished_run_cannot_cover_template(evaluate):
+    jobs = [_job(OLD, 99, "cancelled"), {**_job(OLD, 98, "cancelled"), "name": TEMPLATE},
+            _job(NEW, 12, "success"), {**_job(NEW, 13, "success"), "name": SHARDS[0]}]
+    receipt = evaluate(jobs, [{**NEWER, "status": "in_progress", "conclusion": None}, OLDER])
+    assert not receipt["ok"]
+    assert not any(c["classification"] == "superseded_run" for c in receipt["checks"])
+
+
+@pytest.mark.parametrize("result", ["cancelled", "startup_failure", "action_required", "failure", "timed_out"])
+@pytest.mark.parametrize("new_jobs", [[], [{**_job(NEW, 12, "success"), "name": "lint"}]])
+def test_unanswered_pass_with_failed_newest_run(evaluate, result, new_jobs):
+    jobs = [_job(OLD, 99, "success"), {**_job(OLD, 98, "success"), "name": "build"}, *new_jobs]
+    receipt = evaluate(jobs, [{**NEWER, "conclusion": result}, {**OLDER, "conclusion": "success"}])
+    assert not receipt["ok"]
+    assert receipt["classification"] == ("failure" if result == "failure" else "infra")
+    blocker, = [c for c in receipt["checks"] if c.get("run_id") == NEW]
+    assert blocker["id"] == NEW and blocker["conclusion"] == result
+    assert any(c["id"] == 99 and c["classification"] == "success" for c in receipt["checks"])
+
+
+@pytest.mark.parametrize("name,classification", [("test", "superseded_run"), ("renamed", "success")])
+def test_older_pass_needs_same_name(evaluate, name, classification):
+    receipt = evaluate([_job(OLD, 99, "success"), {**_job(NEW, 12, "success"), "name": name}])
+    assert receipt["ok"]
+    assert any(c["id"] == 99 and c["classification"] == classification for c in receipt["checks"])

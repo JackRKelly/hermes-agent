@@ -159,7 +159,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
             raise ValueError("Incomplete check-run pagination")
         statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
                                                        paginate=True, profile_home=profile_home) for s in page]
-        runs = _current_checks(repo, sha, profile_home, runs, receipt)
+        runs, run_blockers = _current_checks(repo, sha, profile_home, runs, receipt)
         if required:
             outcomes = _required_outcomes(required, runs, statuses, sha, receipt)
         else:
@@ -174,6 +174,9 @@ def collect_acceptance(contract: str, published_pr: str | None,
             elif not outcomes:
                 receipt["detail"] = ("No checks reported at the exact head yet, but an enabled workflow exists in the head commit; "
                                      "wait for CI, then retry completion.")
+        # A failed workflow with unanswered jobs is not a check context that
+        # the required-name filter can discard.
+        outcomes = run_blockers + outcomes
         # Re-read after all pages: old-head successes are never transferable.
         current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
         if current["head"]["sha"] != sha or current["base"]["ref"] != branch or (current["state"] == "closed" and not current.get("merged")):
@@ -258,34 +261,80 @@ def _superseding_runs(repo: str, sha: str, profile_home: str | None) -> dict[int
             for run_id in ids if run_id != newest[workflow_id][1]["id"]}
 
 
-def _is_superseded(check: dict, older_checks: list, newest_run: dict, newest_checks: list, sha: str) -> bool:
-    """True only when the newest run of the same workflow provably replaces ``check``.
+_EXPRESSION = re.compile(r"\$\{\{.+?\}\}")
 
-    The newest run must be completed, every check it reported must be completed, and
-    ``check`` itself must be completed. An older pass is then obsolete. An older non-pass
-    (failure, cancelled, skipped, ...) is excused only when the newest run reports every
-    job name the older run had and a same-name ``success``: a skipped, neutral, missing
-    or renamed job never excuses it.
+
+def _template_covered(check: dict, jobs: list) -> bool:
+    """Only a never-run template can stand for a set of successful expansions."""
+    if check.get("status") != "completed" or check.get("conclusion") not in ("cancelled", "skipped"):
+        return False
+    parts = _EXPRESSION.split(check["name"])
+    # Commit to the earliest interior separators: later ones only leave less
+    # room for the suffix. Avoid combinatorial backtracking on many expressions.
+    pattern = re.escape(parts[0]) + "".join(f"(?>.+?{re.escape(p)})" for p in parts[1:-1])
+    pattern += ".+?" + re.escape(parts[-1])
+    matches = [c for c in jobs if re.fullmatch(pattern, c["name"])]
+    return bool(matches) and all(c.get("conclusion") == "success" for c in matches)
+
+
+def _job_covered(check: dict, jobs: list, names: set[str], complete: bool) -> bool:
+    # A literal template twin must not bypass the all-matches success rule.
+    if check.get("conclusion") != "success" and _EXPRESSION.search(check["name"]):
+        return complete and _template_covered(check, jobs)
+    return check["name"] in names
+
+
+def _superseded_checks(older: list, newest: dict, jobs: list) -> tuple[set[int], bool]:
+    """Return replaced check ids and whether every older job name has an answer.
+
+    Both lists contain only mapped Actions jobs at the exact head. A pass needs
+    its name reported again. A non-pass also needs full coverage of the older
+    run and a success for this job (all matches for a template).
     """
-    if check.get("status") != "completed" or newest_run.get("status") != "completed":
-        return False
-    if any(c.get("status") != "completed" for c in newest_checks):
-        return False
-    if check.get("conclusion") == "success":
-        return True
-    if {c["name"] for c in older_checks} - {c["name"] for c in newest_checks}:
-        return False
-    return any(c["name"] == check["name"] and c.get("conclusion") == "success"
-               and c.get("head_sha") == sha for c in newest_checks)
+    names = {c["name"] for c in jobs}
+    complete = newest.get("status") == "completed" and all(c.get("status") == "completed" for c in jobs)
+    covered = all(_job_covered(c, jobs, names, complete) for c in older)
+    if not complete:
+        return set(), covered
+    passed = {c["name"] for c in jobs if c.get("conclusion") == "success"}
+    replaced = set()
+    for check in older:
+        if check.get("status") != "completed":
+            continue
+        same_name_pass = check.get("conclusion") == "success" and check["name"] in names
+        # Only a proven expansion can be covered without a literal name.
+        if same_name_pass or (covered and (check["name"] in passed or check["name"] not in names)):
+            replaced.add(check["id"])
+    return replaced, covered
 
 
-def _current_checks(repo: str, sha: str, profile_home: str | None, runs: list, receipt: dict) -> list:
-    """Drop checks of workflow runs that a newer run of the same workflow replaced.
+def _workflow_outcomes(superseding: dict, by_run: dict, sha: str, receipt: dict) -> tuple[set[int], list[str]]:
+    """Compute coverage once per older run and record each unanswered failed run once."""
+    replaced = set()
+    blockers = {}
+    for older_id, older in by_run.items():
+        newest = superseding.get(older_id)
+        if newest is None or newest.get("status") != "completed":
+            continue
+        run_id = newest["id"]
+        ids, covered = _superseded_checks(older, newest, by_run.get(run_id, []))
+        replaced.update(ids)
+        result = newest.get("conclusion")
+        if not covered and result != "success" and run_id not in blockers:
+            blockers[run_id] = _classify(newest, sha, result, True)
+            receipt["checks"].append({"name": newest.get("name"), "id": run_id, "run_id": run_id,
+                                      "url": newest.get("html_url"), "head_sha": sha,
+                                      "classification": blockers[run_id], "conclusion": result})
+    return replaced, list(blockers.values())
+
+
+def _current_checks(repo: str, sha: str, profile_home: str | None, runs: list, receipt: dict) -> tuple[list, list[str]]:
+    """Return current checks and workflow-level blockers at this head.
 
     Runs BEFORE grouping because ``filter=latest`` is per check suite: a re-trigger that
     makes a second suite delivers two copies of each job name, and the grouping rules
     below (a failure blocks whatever the order) cannot tell which run is newer. Each drop
-    is proven by :func:`_is_superseded`; every dropped check stays in the receipt as
+    is proven by :func:`_superseded_checks`; every dropped check stays in the receipt as
     ``superseded_run``. Anything unproven is kept (fail closed).
     """
     job_url = re.compile(rf"https://github\.com/{re.escape(repo)}/actions/runs/(\d+)/job/\d+", re.IGNORECASE)
@@ -299,12 +348,13 @@ def _current_checks(repo: str, sha: str, profile_home: str | None, runs: list, r
                 mapped[check["id"]] = int(match[1])
                 by_run.setdefault(int(match[1]), []).append(check)
     if not mapped:
-        return runs
+        return runs, []
     try:
         superseding = _superseding_runs(repo, sha, profile_home)
     except (_GateAuthError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
         # Optional evidence: without a complete listing every check still counts.
-        return runs
+        return runs, []
+    replaced, blockers = _workflow_outcomes(superseding, by_run, sha, receipt)
     current = []
     waiting: set[tuple[int, str]] = set()
     for check in runs:
@@ -318,7 +368,7 @@ def _current_checks(repo: str, sha: str, profile_home: str | None, runs: list, r
             current.append({"id": newest["id"], "name": check["name"], "status": newest.get("status") or "pending",
                             "conclusion": None, "head_sha": sha, "html_url": newest.get("html_url"),
                             "app": check.get("app"), "run_id": newest["id"]})
-        if run_id is None or newest is None or not _is_superseded(check, by_run[run_id], newest, by_run.get(newest["id"], []), sha):
+        if newest is None or check["id"] not in replaced:
             current.append(check)
             continue
         # Audit only: these entries must not make an otherwise empty check set pass.
@@ -326,7 +376,7 @@ def _current_checks(repo: str, sha: str, profile_home: str | None, runs: list, r
                                   "superseded_by_run_id": newest["id"],
                                   "url": check["details_url"], "head_sha": sha,
                                   "classification": "superseded_run", "conclusion": check.get("conclusion")})
-    return current
+    return current, blockers
 
 
 # Among remaining checks, skipped/neutral twins never undo a same-name pass.
@@ -381,7 +431,7 @@ def _record_group(receipt: dict, name: str, checks: list[dict], sha: str, suites
     or action_required check blocks even when another same-name check passed. The one
     exception is decided BEFORE grouping by :func:`_current_checks`: an older workflow
     run's check that a newer completed run of the same workflow answered with a
-    same-name success. Stale and pending checks never upgrade.
+    same-name success or successful template expansions. Stale and pending checks never upgrade.
     """
     classified: list[tuple[dict, str | None, str]] = []
     for check in checks:
