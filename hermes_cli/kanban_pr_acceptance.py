@@ -222,54 +222,99 @@ def _ruleset_required_checks(repo: str, branch: str, profile_home: str | None) -
             for r in rule["parameters"]["required_status_checks"]}
 
 
-def _older_workflow_ids(repo: str, sha: str, profile_home: str | None) -> set[int]:
-    """GitHub's filter=latest is per suite, not per workflow at this commit."""
+#: Check runs created by GitHub Actions carry this app id; other apps control their own URLs.
+_GITHUB_ACTIONS_APP_ID = 15368
+
+
+def _superseding_runs(repo: str, sha: str, profile_home: str | None) -> dict[int, dict]:
+    """Map each workflow run at ``sha`` that a newer run of the SAME workflow replaced
+    to that newest run's listing row.
+
+    ``run_number`` counts per workflow file, so runs are only ever compared inside one
+    ``workflow_id`` (never by display name). Newest = highest (run_number, id, attempt).
+    Raises ``ValueError`` when the listing is incomplete or a rank/workflow id is
+    missing or not a positive int: the caller then keeps every check (fail closed).
+    """
     pages = _api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100",
                  paginate=True, profile_home=profile_home)
     workflows = [row for page in pages for row in page["workflow_runs"]]
     count = len({w["id"] for w in workflows})
     if not pages or any(page["total_count"] != count for page in pages):
         raise ValueError("Incomplete workflow-run pagination")
-    newest: dict[str, tuple[int, int, int]] = {}
-    candidates = set()
+    newest: dict[int, tuple[tuple[int, int, int], dict]] = {}
+    ids_by_workflow: dict[int, set[int]] = {}
     for row in workflows:
-        name = row["name"]
-        if row["head_sha"] != sha or not name:
+        if row["head_sha"] != sha:
             continue
         # Job ids can increase during a retry of an OLD run. Attempts share a run id.
         rank = (row["run_number"], row["id"], row.get("run_attempt", 1))
-        if not all(type(n) is int and n > 0 for n in rank):
+        workflow_id = row["workflow_id"]
+        if not all(type(n) is int and n > 0 for n in (*rank, workflow_id)):
             raise ValueError("Invalid workflow run rank")
-        newest[name] = max(rank, newest.get(name, rank))
-        candidates.add(row["id"])
-    return candidates - {rank[1] for rank in newest.values()}
+        ids_by_workflow.setdefault(workflow_id, set()).add(row["id"])
+        if workflow_id not in newest or rank > newest[workflow_id][0]:
+            newest[workflow_id] = (rank, row)
+    return {run_id: newest[workflow_id][1] for workflow_id, ids in ids_by_workflow.items()
+            for run_id in ids if run_id != newest[workflow_id][1]["id"]}
+
+
+def _is_superseded(check: dict, older_checks: list, newest_run: dict, newest_checks: list, sha: str) -> bool:
+    """True only when the newest run of the same workflow provably replaces ``check``.
+
+    The newest run must be completed, every check it reported must be completed, and
+    ``check`` itself must be completed. An older pass is then obsolete. An older non-pass
+    (failure, cancelled, skipped, ...) is excused only when the newest run reports every
+    job name the older run had and a same-name ``success``: a skipped, neutral, missing
+    or renamed job never excuses it.
+    """
+    if check.get("status") != "completed" or newest_run.get("status") != "completed":
+        return False
+    if any(c.get("status") != "completed" for c in newest_checks):
+        return False
+    if check.get("conclusion") == "success":
+        return True
+    if {c["name"] for c in older_checks} - {c["name"] for c in newest_checks}:
+        return False
+    return any(c["name"] == check["name"] and c.get("conclusion") == "success"
+               and c.get("head_sha") == sha for c in newest_checks)
 
 
 def _current_checks(repo: str, sha: str, profile_home: str | None, runs: list, receipt: dict) -> list:
-    """Filter before grouping: an obsolete pass cannot supply a required context."""
+    """Drop checks of workflow runs that a newer run of the same workflow replaced.
+
+    Runs BEFORE grouping because ``filter=latest`` is per check suite: a re-trigger that
+    makes a second suite delivers two copies of each job name, and the grouping rules
+    below (a failure blocks whatever the order) cannot tell which run is newer. Each drop
+    is proven by :func:`_is_superseded`; every dropped check stays in the receipt as
+    ``superseded_run``. Anything unproven is kept (fail closed).
+    """
     job_url = re.compile(rf"https://github\.com/{re.escape(repo)}/actions/runs/(\d+)/job/\d+", re.IGNORECASE)
     mapped = {}
+    by_run: dict[int, list] = {}
     for check in runs:
         # Third-party apps control their own details URLs; only trust GitHub Actions.
-        if check.get("head_sha") == sha and (check.get("app") or {}).get("id") == 15368:
+        if check.get("head_sha") == sha and (check.get("app") or {}).get("id") == _GITHUB_ACTIONS_APP_ID:
             match = job_url.fullmatch(check.get("details_url") or "")
             if match:
                 mapped[check["id"]] = int(match[1])
+                by_run.setdefault(int(match[1]), []).append(check)
     if not mapped:
         return runs
     try:
-        older = _older_workflow_ids(repo, sha, profile_home)
+        superseding = _superseding_runs(repo, sha, profile_home)
     except (_GateAuthError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
         # Optional evidence: without a complete listing every check still counts.
         return runs
     current = []
     for check in runs:
         run_id = mapped.get(check["id"])
-        if run_id not in older:
+        newest = superseding.get(run_id) if run_id is not None else None
+        if run_id is None or newest is None or not _is_superseded(check, by_run[run_id], newest, by_run.get(newest["id"], []), sha):
             current.append(check)
             continue
         # Audit only: these entries must not make an otherwise empty check set pass.
         receipt["checks"].append({"name": check["name"], "id": check["id"], "run_id": run_id,
+                                  "superseded_by_run_id": newest["id"],
                                   "url": check["details_url"], "head_sha": sha,
                                   "classification": "superseded_run", "conclusion": check.get("conclusion")})
     return current
@@ -324,9 +369,10 @@ def _record_group(receipt: dict, name: str, checks: list[dict], sha: str, suites
     action_required, stale or still running). GitHub treats a skipped required check as
     passing; a bad sibling means it was skipped for a bad reason. Every other
     classification stands as is, whatever the run order: a failure, cancelled, timed_out
-    or action_required check blocks even when an older or newer same-name run passed
-    (fail closed; re-running the failed job replaces it in its own suite, which
-    ``filter=latest`` then reports instead). Stale and pending checks never upgrade.
+    or action_required check blocks even when another same-name check passed. The one
+    exception is decided BEFORE grouping by :func:`_current_checks`: an older workflow
+    run's check that a newer completed run of the same workflow answered with a
+    same-name success. Stale and pending checks never upgrade.
     """
     classified: list[tuple[dict, str | None, str]] = []
     for check in checks:

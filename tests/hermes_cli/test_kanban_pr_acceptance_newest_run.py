@@ -9,8 +9,9 @@ gh = api.gh
 pytestmark = pytest.mark.platforms("posix")
 SHA = "04ea3128d62f19faedf770d73efae43203d5e9f0"
 OLD, NEW = 49677454666, 49677478285
-OLDER = {"id": OLD, "name": "CI", "head_sha": SHA, "run_number": 10, "run_attempt": 3}
-NEWER = {**OLDER, "id": NEW, "run_number": 11, "run_attempt": 2}
+OLDER = {"id": OLD, "name": "CI", "workflow_id": 134656756, "head_sha": SHA, "status": "completed",
+         "conclusion": "cancelled", "run_number": 10, "run_attempt": 3}
+NEWER = {**OLDER, "id": NEW, "conclusion": "success", "run_number": 11, "run_attempt": 2}
 
 
 def _job(run, job, result):
@@ -39,7 +40,6 @@ def evaluate(request, gh, monkeypatch):
 @pytest.mark.parametrize("old,new,expected", [
     ("cancelled", "success", "success"), ("failure", "success", "success"),
     ("success", "cancelled", "infra"), ("success", "failure", "failure"),
-    ("failure", "pending", "pending"),
 ])
 def test_newest_suite_decides(evaluate, old, new, expected):
     # The older workflow's job id is higher, even though the newer run was retried.
@@ -47,9 +47,79 @@ def test_newest_suite_decides(evaluate, old, new, expected):
     assert receipt["classification"] == expected
     assert receipt["ok"] == (expected == "success")
     checks = {c["id"]: c for c in receipt["checks"]}
-    assert checks[99]["classification"] == "superseded_run"
-    assert checks[99]["run_id"] == OLD and checks[99]["conclusion"] == old
     assert checks[12]["classification"] == expected
+
+
+@pytest.mark.parametrize("old", ["cancelled", "failure"])
+def test_superseded_failure_stays_in_receipt(evaluate, old):
+    receipt = evaluate([_job(OLD, 99, old), _job(NEW, 12, "success")])
+    checks = {c["id"]: c for c in receipt["checks"]}
+    assert checks[99]["classification"] == "superseded_run"
+    assert checks[99]["run_id"] == OLD and checks[99]["superseded_by_run_id"] == NEW
+    assert checks[99]["conclusion"] == old
+
+
+def test_newer_run_pending_blocks(evaluate):
+    pending = {**NEWER, "status": "in_progress", "conclusion": None}
+    receipt = evaluate([_job(OLD, 99, "failure"), _job(NEW, 12, "pending")], [pending, OLDER])
+    assert receipt["ok"] is False
+
+
+@pytest.mark.parametrize("new_run", [
+    {"status": "queued", "conclusion": None}, {"status": "in_progress", "conclusion": None},
+    {"status": "completed", "conclusion": "startup_failure"}, {"status": None},
+])
+def test_newest_run_not_completed_keeps_older_failure(evaluate, new_run):
+    # A queued/in-progress/startup_failure newest run has no jobs to answer with; a
+    # passing check from another workflow must not rescue the head.
+    other = {**_job(777, 7, "success"), "name": "lint"}
+    other_run = {**OLDER, "id": 777, "workflow_id": 2, "run_number": 5, "conclusion": "success"}
+    receipt = evaluate([_job(OLD, 99, "failure"), other], [{**NEWER, **new_run}, OLDER, other_run], 3)
+    assert receipt["ok"] is False
+
+
+@pytest.mark.parametrize("new", ["skipped", "neutral"])
+def test_newer_skipped_job_does_not_excuse_older_failure(evaluate, new):
+    # skipped/neutral is not a success; _skipped_by_filter must not launder the failure.
+    assert evaluate([_job(OLD, 99, "failure"), _job(NEW, 12, new)])["ok"] is False
+
+
+def test_newer_run_with_renamed_job_keeps_older_failure(evaluate):
+    renamed = {**_job(NEW, 12, "success"), "name": "other"}
+    assert evaluate([_job(OLD, 99, "failure"), renamed])["ok"] is False
+
+
+def test_newer_run_must_cover_every_older_job(evaluate):
+    # The older run also had "build" (cancelled); the newest never reported it.
+    build = {**_job(OLD, 98, "cancelled"), "name": "build"}
+    receipt = evaluate([_job(OLD, 99, "failure"), build, _job(NEW, 12, "success")])
+    assert receipt["ok"] is False
+
+
+def test_newer_run_with_unfinished_job_blocks(evaluate):
+    unfinished = {**_job(NEW, 13, "pending"), "name": "x"}
+    assert evaluate([_job(OLD, 99, "failure"), _job(NEW, 12, "success"), unfinished])["ok"] is False
+
+
+def test_same_name_other_workflow_does_not_supersede(evaluate):
+    # run_number counts per workflow file: another workflow sharing the display name
+    # with a higher number must not replace this one.
+    other = {**NEWER, "workflow_id": 42, "run_number": 500}
+    receipt = evaluate([_job(OLD, 99, "failure"), _job(NEW, 12, "success")], [other, OLDER])
+    assert receipt["classification"] == "failure"
+
+
+@pytest.mark.parametrize("drop", ["run_number", "workflow_id"])
+def test_missing_rank_field_keeps_failure(evaluate, drop):
+    broken = {k: v for k, v in NEWER.items() if k != drop}
+    assert evaluate([_job(OLD, 99, "failure"), _job(NEW, 12, "success")], [broken, OLDER])["ok"] is False
+
+
+def test_attempts_of_same_run_id_are_one_run(evaluate):
+    # Two rows share the newest run id (attempts 1 and 2): still one run, older run superseded.
+    rows = [NEWER, {**NEWER, "run_attempt": 1}, OLDER]
+    receipt = evaluate([_job(OLD, 99, "failure"), _job(NEW, 12, "success")], rows, 2)
+    assert receipt["ok"] is True
 
 
 def test_failure_inside_latest_attempt_blocks(evaluate):
@@ -67,7 +137,7 @@ def test_run_number_then_id_not_attempt(evaluate, number, winner):
 
 @pytest.mark.parametrize("workflows,total", [
     (None, 2), ([NEWER, OLDER], 3), ([NEWER], 1),
-    ([NEWER, {**OLDER, "name": "Other"}], 2), ([{**NEWER, "head_sha": "b" * 40}, OLDER], 2),
+    ([NEWER, {**OLDER, "workflow_id": 7}], 2), ([{**NEWER, "head_sha": "b" * 40}, OLDER], 2),
 ])
 def test_unproven_supersession_keeps_failure(evaluate, workflows, total):
     receipt = evaluate([_job(OLD, 99, "failure"), _job(NEW, 12, "success")], workflows, total)
