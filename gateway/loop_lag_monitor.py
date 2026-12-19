@@ -6,9 +6,14 @@ nothing naming the blocker. ``shutdown_watchdog``'s liveness probe acts on stall
 nothing below that. This monitor samples thread CPU and process usage once per beat, with one sleeping
 thread off the loop; it only formats stacks while something is late.
 
-- The loop stamps a beat every ``interval``; a beat later than ``threshold`` logs how late it was.
+- The loop stamps a beat every ``interval``; a beat later than ``threshold`` logs how late it was, then a
+  ``stall evidence`` line: ``wall`` is the time since the last on-time beat and ``loop_cpu`` the loop
+  thread's own CPU time over it (loop_cpu near wall: the loop was computing; near 0: it was waiting, on disk,
+  a lock or a descheduled process), next to the process's page-fault, block-I/O and context-switch deltas.
 - A thread off the loop sees a beat go stale and logs, once per stall while it is still going, the loop
-  thread's current stack and the default executor's state.
+  thread's current stack and the default executor's state, then ``other threads running``: up to
+  ``_MAX_LISTED`` threads with where each is, then `` (+N more)`` for the rest. Idle pool workers and threads
+  parked in a stdlib wait primitive (``_PARKED_FILES``) are not listed: they are not running.
 - The same thread logs, once per episode, a default executor with queued work and no idle thread,
   with what its busy threads are running (that queue delays every ``asyncio.to_thread`` caller).
 """
@@ -20,7 +25,10 @@ import sys
 import threading
 import time
 import traceback
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:  # the runtime import below tolerates platforms without ``resource``
+    from resource import struct_rusage
 
 try:
     import resource
@@ -32,14 +40,35 @@ logger = logging.getLogger(__name__)
 DEFAULT_INTERVAL_S = 1.0
 DEFAULT_THRESHOLD_S = 2.0
 _STACK_FRAMES = 12
+# Most entries either diagnostic line names; the other-threads line says how many more it left out.
+_MAX_LISTED = 8
 # Frames of the pool's own machinery (an idle worker has nothing else on its stack).
 _EXECUTOR_MODULES = ('/concurrent/futures/thread.py', '\\concurrent\\futures\\thread.py', '/threading.py', '\\threading.py')
+# A thread whose innermost frame is in one of these stdlib files is parked on a lock, queue, selector, socket
+# or child wait, not running, and only crowds the other-threads line (live stalls listed 8 of 51-157 threads,
+# nearly all parked). Decided from the frame's file and function name alone: reading source lines would do
+# disk I/O on the monitor thread during a disk-bound stall. A caller blocked in a C call (``readline``,
+# ``time.sleep``, ``os.read``) has its own Python frame innermost, so it stays listed.
+_PARKED_FILES = ('/threading.py', '\\threading.py', '/queue.py', '\\queue.py', '/selectors.py', '\\selectors.py',
+                 '/socket.py', '\\socket.py', '/subprocess.py', '\\subprocess.py')
+# asyncio's child watcher thread blocks in ``os.waitpid`` inside this one function; the rest of the file is
+# loop machinery that can really be running.
+_PARKED_FUNCTIONS = (('/asyncio/unix_events.py', '\\asyncio\\unix_events.py'), '_do_waitpid')
 
 
 class _Sample(NamedTuple):
     wall: float
     cpu: float | None
-    usage: object | None  # Native getrusage result, unavailable on Windows.
+    usage: struct_rusage | None  # Native getrusage result, unavailable on Windows.
+
+
+def _is_parked(frame):
+    """True when the innermost raw frame is a stdlib wait primitive (see ``_PARKED_FILES``)."""
+    code = frame.f_code
+    if code.co_filename.endswith(_PARKED_FILES):
+        return True
+    files, name = _PARKED_FUNCTIONS
+    return code.co_name == name and code.co_filename.endswith(files)
 
 
 def _sample(now):
@@ -93,18 +122,21 @@ def _other_threads(frames, loop_thread):
     # Avoid enumerate()'s registry lock: the stalled loop could hold it.
     active = getattr(threading, '_active', {})
     monitor = threading.get_ident()
-    running = []
+    running, more = [], 0
     for ident, frame in frames.items():
-        if ident in (loop_thread, monitor):
+        if ident in (loop_thread, monitor) or _is_parked(frame):
             continue
         while frame is not None and frame.f_code.co_filename.endswith(_EXECUTOR_MODULES):
             frame = frame.f_back
         if frame is not None:
             thread = active.get(ident)
-            running.append(f'{thread.name if thread else ident} at {_where(frame)}')
-            if len(running) == 8:
-                break
-    return '; '.join(running) or '(none)'
+            if len(running) < _MAX_LISTED:
+                running.append(f'{thread.name if thread else ident} at {_where(frame)}')
+            else:
+                more += 1  # counted, not formatted
+    if not running:
+        return '(none)'
+    return '; '.join(running) + (f' (+{more} more)' if more else '')
 
 
 def _busy_threads(loop):
@@ -138,6 +170,7 @@ class LoopLagMonitor:
         self.loop, self.interval, self.threshold = loop, interval, threshold
         self.loop_thread = None
         self.beat = time.monotonic()
+        self._last_on_time = _sample(self.beat)  # a tick before ``start`` still has a baseline
         self._reported_beat = None
         self._saturated_since = None
         self._saturation_reported = False
@@ -209,7 +242,7 @@ class LoopLagMonitor:
             return
         self._saturation_reported = True
         busy, threads, workers, queued = state
-        running = '; '.join(f'{count}x {where}' for where, count in _busy_threads(self.loop).most_common(8))
+        running = '; '.join(f'{count}x {where}' for where, count in _busy_threads(self.loop).most_common(_MAX_LISTED))
         logger.warning('gateway default executor saturated for %.1fs: busy=%d threads=%d/%d queued=%d; running: %s',
                        now - self._saturated_since, busy, threads, workers, queued, running or '(unknown)')
 
