@@ -87,13 +87,17 @@ class StaleReply(Exception):
     """Another dispatcher or an operator changed the candidate before the claim."""
 
 
-def limit_draft(agent):
+def limit_draft(agent, workspace, source=''):
     """Shorten both loop and shared budget; never increase a smaller profile limit."""
     agent.max_iterations = min(agent.max_iterations, 12)
     agent.iteration_budget.max_total = min(agent.iteration_budget.max_total, agent.max_iterations)
-    # Draft helpers need terminal and scratch text files, not repo edits or delegation.
-    agent.tools = [tool for tool in agent.tools if tool['function']['name'] not in
-                   {'patch', 'delegate_task', 'kanban_create', 'kanban_schedule', 'execute_code'}]
+    from hermes_cli.kanban_reply_tools import draft_guard
+    # Set execution policy and advertised schemas together, before the first prompt.
+    allowed = {'skill_view', 'kanban_block', 'kanban_complete', 'action_item_add', 'terminal', 'write_file'}
+    agent.tools = [tool for tool in agent.tools if tool['function']['name'] in allowed]
+    agent.valid_tool_names = {tool['function']['name'] for tool in agent.tools}
+    agent._cached_system_prompt = agent._cached_system_prompt_static = None
+    agent._reply_guard = draft_guard(workspace, source)
 
 
 def dispatch(conn, settings, trusted, result, kwargs):

@@ -313,10 +313,31 @@ def test_reserved_reply_next_tick(kanban_home, spawns, spawn_fn, monkeypatch, st
         assert any(e.kind == 'claimed' and e.payload['reply_draft'] for e in kb.list_events(conn, draft))
 
 
-def test_draft_budget_only_shrinks():
+def test_draft_budget_only_shrinks(tmp_path):
     from types import SimpleNamespace
     from hermes_cli.kanban_reply_lane import limit_draft
     agent = SimpleNamespace(max_iterations=60, iteration_budget=SimpleNamespace(max_total=8),
                             tools=[{'function': {'name': 'patch'}}])
-    limit_draft(agent)
+    limit_draft(agent, tmp_path)
     assert (agent.max_iterations, agent.iteration_budget.max_total, agent.tools) == (12, 8, [])
+
+
+def test_rate_limited_reply_stays_cooling(kanban_home, spawns, spawn_fn, monkeypatch):
+    import time
+    monkeypatch.setenv('HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS', '300')
+    lane = parse_fast_lane({'created_by': ['message-monitor'], 'reply_only': True, 'max_running': 1})
+    with kbc.connect() as conn:
+        key = 'msg:slack:T:D:1'
+        draft = kb.create_task(conn, title='reply', body=f'[reply-draft] {key}\nSource: [Slack]',
+                               assignee='planner', created_by='message-monitor', idempotency_key=key, model_override='sonnet')
+        kbd.dispatch_once(conn, spawn_fn=spawn_fn, fast_lane=lane)
+        assert spawns == [draft]
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_runs SET outcome='rate_limited', status='rate_limited', ended_at=? WHERE task_id=?",
+                         (int(time.time()), draft))
+            conn.execute("UPDATE tasks SET status='ready', current_run_id=NULL, claim_lock=NULL, claim_expires=NULL, "
+                         "worker_pid=NULL, last_failure_error='rate-limited' WHERE id=?", (draft,))
+        for _ in range(3):
+            result = kbd.dispatch_once(conn, spawn_fn=spawn_fn, fast_lane=lane)
+            assert (draft, 'rate_limit_cooldown') in result.respawn_guarded
+        assert spawns == [draft]

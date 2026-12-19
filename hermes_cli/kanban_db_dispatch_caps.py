@@ -337,7 +337,7 @@ def lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, p
     if kbd._kbdg.hold_card(conn, task_id, assignee, result, disk, dry_run=dry_run):
         return True
     guard_reason = kbd.check_respawn_guard(conn, task_id, lane='ready' if reply else lane)
-    if guard_reason is not None and not (reply and guard_reason in ('active_pr', 'rate_limit_cooldown', 'blocker_auth')):
+    if guard_reason is not None and not (reply and guard_reason == 'active_pr'):
         result.respawn_guarded.append((task_id, guard_reason))
         if not dry_run:
             kbd._kbrc.record_guarded(conn, task_id, guard_reason, lane=lane)

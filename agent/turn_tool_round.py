@@ -93,6 +93,16 @@ def run_tool_round(
     assistant_message.tool_calls = expand_local_tool_batches(
         assistant_message.tool_calls, provider_data=getattr(assistant_message, "provider_data", None))
 
+    # A reserved draft never gets a general shell. Check expanded calls, including
+    # local batches, before staging; a denied batch has no partial side effects.
+    guard = getattr(agent, '_reply_guard', None)
+    if guard is not None and not all(guard(tc.function) for tc in assistant_message.tool_calls):
+        from agent.turn_tool_validation import _append_tool_error_results
+        append_message(messages, agent._build_assistant_message(assistant_message, finish_reason))
+        _append_tool_error_results(messages, assistant_message.tool_calls,
+                                   lambda _: 'Draft only: use the monitor commands and scratch text files.')
+        return _verdict('continue')
+
     # Post-call guardrails.
     assistant_message.tool_calls = agent._deduplicate_tool_calls(
         agent._cap_delegate_task_calls(assistant_message.tool_calls)
