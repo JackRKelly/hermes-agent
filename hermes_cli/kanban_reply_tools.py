@@ -17,6 +17,37 @@ def _scratch(workspace, value):
     return str(path)
 
 
+# Exact flags each emit verb may use: None = plain value, True = scratch data file. argparse
+# also accepts `--flag=value` and unique prefixes (`--messages` for `--messages-file`), which
+# would slip past a token match, so anything outside this table is refused, never parsed.
+_COMMON = ('account', 'ask', 'why', 'risk', 'risk-note', 'deadline', 'last-inbound-at', 'title', 'summary', 'then')
+_EMIT_FLAGS = {
+    'emit-email': {**dict.fromkeys(_COMMON + ('thread', 'draft', 'from-name', 'from-email', 'to', 'cc', 'bcc',
+                                               'subject', 'attachment')),
+                   'body-file': True, 'excerpt-file': True},
+    'emit-message': {**dict.fromkeys(_COMMON + ('channel', 'conversation', 'contact-handle', 'contact-name',
+                                                'contact-team', 'recipient', 'draft-ref')),
+                     'messages-file': True, 'draft-file': True},
+}
+
+
+def _flags(args, table, scratch):
+    # `--tool-args` is the only valueless flag; every other flag takes exactly one value.
+    out, index = [], 0
+    while index < len(args):
+        flag = args[index]
+        name = flag[2:] if flag.startswith('--') else ''
+        if name == 'tool-args':
+            out.append(flag)
+            index += 1
+            continue
+        if name not in table or index + 1 >= len(args) or args[index + 1].startswith('-'):
+            raise ValueError('flag not allowed')
+        out += [flag, scratch(args[index + 1]) if table[name] else args[index + 1]]
+        index += 2
+    return out
+
+
 def _command(workspace, command, source):
     # Never execute the original shell text. Select a trusted interpreter/script
     # and quote each argument afresh, including names and arbitrary reply text.
@@ -35,15 +66,19 @@ def _command(workspace, command, source):
         if len(args) != 4 or args[:3] != ['--source-key', key, '--last-messages-file']:
             raise ValueError('expected source key and scratch output')
         args[3] = _scratch(workspace, args[3])
-    elif script.name == 'action_item.py' and verb in ('emit-email', 'emit-message'):
-        for index, flag in enumerate(args):
-            if flag in ('--messages-file', '--draft-file', '--body-file', '--excerpt-file'):
-                args[index + 1] = _scratch(workspace, args[index + 1])
+    elif script.name == 'action_item.py' and verb in _EMIT_FLAGS:
+        args = _flags(args, _EMIT_FLAGS[verb], lambda value: _scratch(workspace, value))
     elif (script.name, verb) == ('reply_email.py', 'draft'):
         if not source.startswith('email:') or len(args) != 2 or args[0] != '--body-file':
             raise ValueError('expected email card and scratch body')
         args = ['--body-file', _scratch(workspace, args[1]), '--source', source]
-    elif (script.name, verb) != ('email_monitor.py', 'show'):
+    elif (script.name, verb) == ('email_monitor.py', 'show'):
+        # Read only the inbound message that created this card, never another mailbox item.
+        kind, account, _thread, message = (source.split(':') + [''] * 4)[:4]
+        if kind != 'email' or not message or args[:4] != ['--account', account, '--message', message] \
+                or args[4:] not in ([], ['--thread']):
+            raise ValueError('expected the card email')
+    else:
         raise ValueError('not a draft operation')
     return shlex.join([str(python), str(script), verb, *args])
 

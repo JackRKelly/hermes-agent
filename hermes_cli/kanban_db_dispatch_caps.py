@@ -33,8 +33,9 @@ class FastLaneSettings:
     created_by: tuple[str, ...]
     """``tasks.created_by`` values whose ready cards may spawn beyond the caps."""
     max_running: int
-    reply_only: bool = False  # reserve these slots exclusively for stamped inbound drafts
     """Concurrent ``running`` fast-lane cards allowed on the board."""
+    reply_only: bool = False
+    """Reserve these slots exclusively for stamped inbound drafts."""
 
 
 def parse_fast_lane(raw: Any) -> Optional[FastLaneSettings]:

@@ -59,3 +59,27 @@ def test_helper_commands_rebuilt_and_confined(tmp_path, monkeypatch):
     source = 'email:work:abc:123'
     assert tools.draft_guard(tmp_path, source)(draft)
     assert shlex.split(json.loads(draft.arguments)['command'])[-2:] == ['--source', source]
+
+
+def test_emit_flags_exact_and_email_show_bound_to_card(tmp_path, monkeypatch):
+    """`--flag=value`, abbreviations and foreign mail ids must not reach the helpers."""
+    from hermes_cli import kanban_reply_tools as tools
+    monkeypatch.setattr(tools, 'get_default_hermes_root', lambda **kw: tmp_path)
+    guard = tools.draft_guard(tmp_path, 'email:work:thr:msg1')
+
+    def terminal(command):
+        return SimpleNamespace(name='terminal', arguments=json.dumps({'command': command}))
+    emit = f'python3 {tmp_path}/scripts/action_item.py emit-message --channel slack --account T '
+    base = '--conversation D --contact-handle U --last-inbound-at 2026-12-19T00:00:00Z --ask a --why w --risk low --risk-note n '
+    for bad in ('--messages-file=/etc/hosts --draft-file d.txt', '--messages /etc/hosts --draft-file d.txt',
+                '--messages-file /etc/hosts --draft-file d.txt', '--messages-file m.json --draft-file d.txt --draft-fil x',
+                '--messages-file m.json --draft-file d.txt --unknown x', '--messages-file m.json --draft-file d.txt stray'):
+        assert not guard(terminal(emit + base + bad)), bad
+    ok = terminal(emit + base + '--messages-file m.json --draft-file d.txt --tool-args --title t')
+    assert guard(ok)
+    assert str(tmp_path / 'm.json') in json.loads(ok.arguments)['command']
+    show = f'python3 {tmp_path}/scripts/email_monitor.py show '
+    assert guard(terminal(show + '--account work --message msg1 --thread'))
+    for bad in ('--account work --message other', '--account personal --message msg1', '--message msg1 --account work',
+                '--account work --message msg1 --message=other', '--account=work --message msg1'):
+        assert not guard(terminal(show + bad)), bad
