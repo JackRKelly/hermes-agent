@@ -279,3 +279,44 @@ def test_health_snapshot_counts_fast_lane_spawns(kanban_home, spawn_fn):
         res = kbd.dispatch_once(conn, spawn_fn=spawn_fn, max_in_progress=3, fast_lane=DRAFTS)
         section = kbh.dispatch_section(conn, res, None, now=0)
     assert section["fast_lane_spawned"] == 1
+
+
+@pytest.mark.parametrize('status', ['ready', 'scheduled', 'triage'])
+def test_reserved_reply_next_tick(kanban_home, spawns, spawn_fn, monkeypatch, status):
+    from hermes_cli import kanban_provider_holds as holds
+    settings = parse_fast_lane({'created_by': ['message-monitor'], 'reply_only': True, 'max_running': 1})
+    monkeypatch.setattr(kbpb, 'paused', lambda *a, **kw: True)
+    monkeypatch.setattr(kbpb, 'take_probe', lambda *a, **kw: False)
+    monkeypatch.setattr(kbd, 'check_respawn_guard', lambda *a, **kw: 'active_pr')
+    hold = {'set_by': 'claude-rotate-watch+claude-pace'}
+    monkeypatch.setattr(holds, 'hold_for_card', lambda *a: hold)
+    with kbc.connect() as conn:
+        _running_builds(conn, 1, 'planner')
+        other = kb.create_task(conn, title='[reply-draft]', assignee='planner', created_by='message-monitor')
+        key = 'msg:slack:T:D:1'
+        draft = kb.create_task(conn, title='inbound', body=f'[reply-draft] {key}\nSource: [Slack]',
+                               assignee='planner', created_by='message-monitor', idempotency_key=key, model_override='sonnet')
+        if status != 'ready':
+            with kb.write_txn(conn):
+                conn.execute('UPDATE tasks SET status=? WHERE id=?', (status, draft))
+                kb._append_event(conn, draft, 'scheduled' if status == 'scheduled' else 'block_loop_detected',
+                                 {'reason': 'provider backoff'})
+        limits = dict(spawn_fn=spawn_fn, max_in_progress=1, max_spawn=1,
+                      max_in_progress_per_profile=1, fast_lane=settings)
+        hold['exhausted'] = True
+        kbd.dispatch_once(conn, **limits)
+        assert not spawns
+        del hold['exhausted']
+        result = kbd.dispatch_once(conn, **limits)
+        assert spawns == result.fast_lane_spawned == [draft]
+        assert _status(conn, other) == 'ready'
+        assert any(e.kind == 'claimed' and e.payload['reply_draft'] for e in kb.list_events(conn, draft))
+
+
+def test_draft_budget_only_shrinks():
+    from types import SimpleNamespace
+    from hermes_cli.kanban_reply_lane import limit_draft
+    agent = SimpleNamespace(max_iterations=60, iteration_budget=SimpleNamespace(max_total=8),
+                            tools=[{'function': {'name': 'patch'}}])
+    limit_draft(agent)
+    assert (agent.max_iterations, agent.iteration_budget.max_total, agent.tools) == (12, 8, [])

@@ -69,6 +69,7 @@ def build_kanban_policy(connection, params, config):
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
     context['db'] = str(path)
+    context['reply_draft'] = bool(claim.get('reply_draft'))
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
     return replace(policy, source='kanban', platform='cli', toolsets=tuple(sorted(set(policy.toolsets) | {'kanban'})),
@@ -450,6 +451,10 @@ def _run_task_turns(agent, frame, history, context):
     if missing and not loaded:
         return _park_unavailable_skills(context, missing)
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
+    if context.get('reply_draft'):
+        from hermes_cli.kanban_reply_lane import limit_draft
+        limit_draft(agent)
+        return agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 
     def recover(nudge):

@@ -33,6 +33,7 @@ class FastLaneSettings:
     created_by: tuple[str, ...]
     """``tasks.created_by`` values whose ready cards may spawn beyond the caps."""
     max_running: int
+    reply_only: bool = False  # reserve these slots exclusively for stamped inbound drafts
     """Concurrent ``running`` fast-lane cards allowed on the board."""
 
 
@@ -53,7 +54,7 @@ def parse_fast_lane(raw: Any) -> Optional[FastLaneSettings]:
         return None
     from hermes_cli import kanban_db_dispatch as kbd
     return FastLaneSettings(
-        created_by=created_by,
+        created_by=created_by, reply_only=raw.get("reply_only") is True,
         max_running=kbd._positive_int(raw.get("max_running"), DEFAULT_FAST_LANE_MAX_RUNNING),
     )
 
@@ -169,6 +170,9 @@ def run_fast_lane(
     from hermes_cli import kanban_db_dispatch as kbd
 
     trusted = _fast_lane_rows_sql(settings)
+    if settings.reply_only:
+        from hermes_cli.kanban_reply_lane import dispatch
+        return dispatch(conn, settings, trusted, result, lane_kwargs)
     rows = conn.execute(
         "SELECT t.id, t.assignee FROM tasks t WHERE t.status = 'ready' AND t.claim_lock IS NULL "
         f"AND t.assignee IS NOT NULL AND t.assignee != '' AND {trusted} "
@@ -321,3 +325,25 @@ def tick_spawn_budget(
         # worker: ``--ignore-caps`` cannot lift it, so the hold must not be tagged "host".
         result.held_limit = "memory"
     return True, spawn_budget
+
+
+def lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, per_profile_running, disk):
+    """Physical safety guards apply to every lane. Only bounded replies bypass soft throttles."""
+    from hermes_cli import kanban_db_dispatch as kbd
+    reply = lane == 'reply'
+    if not reply and held_for_profile(conn, task_id, assignee, result, dry_run=dry_run,
+                                per_profile_cap=per_profile_cap, per_profile_running=per_profile_running):
+        return True
+    if kbd._kbdg.hold_card(conn, task_id, assignee, result, disk, dry_run=dry_run):
+        return True
+    guard_reason = kbd.check_respawn_guard(conn, task_id, lane='ready' if reply else lane)
+    if guard_reason is not None and not (reply and guard_reason in ('active_pr', 'rate_limit_cooldown', 'blocker_auth')):
+        result.respawn_guarded.append((task_id, guard_reason))
+        if not dry_run:
+            kbd._kbrc.record_guarded(conn, task_id, guard_reason, lane=lane)
+        return True
+    if not reply and not kbd._kbpb.take_probe(conn, assignee, task_id, dry_run=dry_run):
+        result.respawn_guarded.append((task_id, "provider_paused"))
+        return True
+
+    return False
