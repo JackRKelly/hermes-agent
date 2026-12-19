@@ -116,6 +116,7 @@ def _validate(rec: Any, now: int) -> tuple[Optional[dict[str, Any]], str]:
         "reason": rec["reason"] if isinstance(rec.get("reason"), str) else "",
         "since": since, "until": until,
         "set_by": rec["set_by"] if isinstance(rec.get("set_by"), str) else "",
+        **({"exhausted": True} if rec.get("exhausted") is True else {}),
         "exempt": exempt,
     }, problem
 

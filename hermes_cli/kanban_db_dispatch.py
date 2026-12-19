@@ -2141,10 +2141,9 @@ def _dispatch_lane_task(
     (``None`` = guard off).
     """
     task_id = row["id"]
-    # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
-    # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready
-    # forever. Bucketed apart from skipped_unassigned: the operator cannot fix
-    # it by assigning a profile, and health telemetry suppresses "stuck" for it.
+    # Only the reserved lane can request a bounded first draft claim.
+    reply = lane == 'reply'
+    from hermes_cli import kanban_reply_lane
     profile_exists = _profile_exists_fn()
     if profile_exists is not None and not profile_exists(assignee):
         result.skipped_nonspawnable.append(task_id)
@@ -2162,19 +2161,7 @@ def _dispatch_lane_task(
                         or last["payload"] != _kb._json_or_null({"assignee": assignee})):
                     _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
         return False
-    if _kbcaps.held_for_profile(conn, task_id, assignee, result, dry_run=dry_run,
-                                per_profile_cap=per_profile_cap, per_profile_running=per_profile_running):
-        return False
-    if _kbdg.hold_card(conn, task_id, assignee, result, disk, dry_run=dry_run):
-        return False
-    guard_reason = check_respawn_guard(conn, task_id, lane=lane)
-    if guard_reason is not None:
-        result.respawn_guarded.append((task_id, guard_reason))
-        if not dry_run:
-            _kbrc.record_guarded(conn, task_id, guard_reason, lane=lane)
-        return False
-    if not _kbpb.take_probe(conn, assignee, task_id, dry_run=dry_run):
-        result.respawn_guarded.append((task_id, "provider_paused"))
+    if _kbcaps.lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, per_profile_running, disk):
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2187,7 +2174,8 @@ def _dispatch_lane_task(
         result.spawned.append((task_id, assignee, ""))
         _count_spawn(assignee)
         return True
-    claimed = _kbpc.claim_routed(conn, task_id, assignee, lane, ttl_seconds=ttl_seconds)
+    claimed = (kanban_reply_lane.claim(conn, task_id, assignee, ttl_seconds) if reply else
+               _kbpc.claim_routed(conn, task_id, assignee, lane, ttl_seconds=ttl_seconds))
     if claimed is None:
         return False
     try:

@@ -1,0 +1,130 @@
+"""Reserved first dispatch for monitor-stamped inbound reply drafts only."""
+from __future__ import annotations
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_provider_holds as holds
+
+# These writers also create *non*-reply cards. Require their exact source key in
+# the header, outside quoted content, in addition to native creation provenance.
+SOURCES = {'email-monitor': ('email:',), 'slack-support-monitor': ('slack-support:slack:',),
+           'message-monitor': ('msg:slack:', 'msg:imessage:', 'msg:sms:', 'msg:gvoice:', 'msg:linkedin:')}
+ROTATOR = {'claude-rotate-watch', 'claude-pace', 'claude-rotate-watch+claude-pace'}
+
+
+def conversation(row):
+    """Return the transport conversation, shared across the two Slack monitors."""
+    key = row['idempotency_key'] or ''
+    body = row['body'] or ''
+    if body.startswith('[customer-origin] '):
+        body = body.partition('\n')[2]
+    if (row['assignee'] not in ('support-captain', 'main-captain', 'planner')
+            or not key.startswith(SOURCES.get(row['created_by'], ()))
+            or not body.startswith('[reply-draft] ' + key + '\n')):
+        return None
+    thread, _, message = key.rpartition(':')
+    return thread.removeprefix('msg:').removeprefix('slack-support:') if message else None
+
+
+def eligible_rows(conn, settings, trusted):
+    """No second fast claim, including after approval; never resume a human park."""
+    return conn.execute(
+        f"SELECT t.* FROM tasks t WHERE t.status IN ('ready','scheduled','triage','running') AND {trusted} "
+        "AND t.provider_override IS NULL AND t.model_override='sonnet' AND t.workspace_kind='scratch' AND coalesce(t.goal_mode,0)=0 AND (t.status='running' OR "
+        "(t.claim_lock IS NULL AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND "
+        "(e.kind='owner_admitted' OR (e.kind='blocked' AND e.payload LIKE '%[awaiting-approval:%'))))) "
+        "ORDER BY t.created_at, t.id", settings.created_by).fetchall()
+
+
+def resume(conn, row):
+    """Lift only machine backoffs before admission, once, under the board write lock."""
+    if row['status'] == 'ready':
+        return True
+    with kb.write_txn(conn):
+        event = conn.execute('SELECT kind,payload FROM task_events WHERE task_id=? ORDER BY id DESC LIMIT 1',
+                             (row['id'],)).fetchone()
+        if not event or event['kind'] not in ('scheduled', 'block_loop_detected'):
+            return False
+        data = kb._json_dict(event['payload'])
+        if event['kind'] == 'scheduled' and 'backoff' not in str(data.get('reason', '')).lower():
+            return False
+        if '[awaiting-approval:' in str(data):
+            return False
+        if not conn.execute("UPDATE tasks SET status='ready' WHERE id=? AND status=? AND claim_lock IS NULL "
+                            "AND current_run_id IS NULL AND NOT EXISTS (SELECT 1 FROM task_events WHERE "
+                            "task_id=? AND kind='reply_resumed')", (row['id'], row['status'], row['id'])).rowcount:
+            return False
+        kb._append_event(conn, row['id'], 'reply_resumed', {'from': row['status']})
+        return True
+
+
+def capacity(conn, row):
+    """Soft pacing isn't exhaustion. Respect manual stops and the rotator's hard wall."""
+    hold = holds.hold_for_card(conn, row['id'], row['assignee'])
+    return not hold or (hold['set_by'] in ROTATOR and not hold.get('exhausted'))
+
+
+def claim(conn, task_id, assignee, ttl_seconds):
+    """Recheck provenance in the claim transaction and bind the budget to this run only."""
+    from hermes_cli.kanban_db_dispatch_caps import FastLaneSettings, _fast_lane_rows_sql
+    settings = FastLaneSettings(tuple(SOURCES), 1)
+
+    def check(db):
+        rows = eligible_rows(db, settings, _fast_lane_rows_sql(settings))
+        row = next((r for r in rows if r['id'] == task_id and r['status'] == 'ready'), None)
+        if not row or row['assignee'] != assignee or not conversation(row):
+            raise StaleReply
+        if any(r['status'] == 'running' and conversation(r) == conversation(row) for r in rows):
+            raise StaleReply
+        return {'reply_draft': True}
+
+    try:
+        return kb.claim_task(conn, task_id, ttl_seconds=ttl_seconds, before_claim=check)
+    except StaleReply:
+        return None
+
+
+class StaleReply(Exception):
+    """Another dispatcher or an operator changed the candidate before the claim."""
+
+
+def limit_draft(agent, workspace, source=''):
+    """Shorten both loop and shared budget; never increase a smaller profile limit."""
+    agent.max_iterations = min(agent.max_iterations, 12)
+    agent.iteration_budget.max_total = min(agent.iteration_budget.max_total, agent.max_iterations)
+    from hermes_cli.kanban_reply_tools import draft_guard
+    # Set execution policy and advertised schemas together, before the first prompt.
+    allowed = {'skill_view', 'kanban_block', 'kanban_complete', 'action_item_add', 'terminal', 'write_file'}
+    agent.tools = [tool for tool in agent.tools if tool['function']['name'] in allowed]
+    agent.valid_tool_names = {tool['function']['name'] for tool in agent.tools}
+    agent._cached_system_prompt = agent._cached_system_prompt_static = None
+    agent._reply_guard = draft_guard(workspace, source)
+
+
+def dispatch(conn, settings, trusted, result, kwargs):
+    """Reserve this pool before normal caps; never let overflow fall through unbounded."""
+    from hermes_cli import kanban_db_dispatch as kbd
+    from hermes_cli.kanban_db_dispatch_caps import FastLaneOutcome
+    rows = [(row, conversation(row)) for row in eligible_rows(conn, settings, trusted)]
+    busy = [key for row, key in rows if key and row['status'] == 'running']
+    waiting = [(row, key) for row, key in rows if key and row['status'] != 'running']
+    if not waiting:
+        return FastLaneOutcome()
+    pressure = kbd._memory_pressure_level()
+    slots = settings.max_running - len(busy)
+    if pressure in ('critical', 'elevated'):
+        slots = min(slots, int(pressure == 'elevated'))
+    for row, key in waiting:
+        if slots <= 0:
+            break
+        if key in busy or not capacity(conn, row):
+            continue
+        if not kwargs['dry_run'] and not resume(conn, row):
+            continue
+        owner = row['assignee']
+        if kbd._dispatch_lane_task(conn, row, owner, result, lane='reply', **{**kwargs, 'per_profile_cap': None}):
+            busy.append(key)
+            slots -= 1
+            result.fast_lane_spawned.append(row['id'])
+            counts = kwargs['per_profile_running']
+            counts[owner] = counts.get(owner, 0) + 1
+    return FastLaneOutcome(frozenset(row['id'] for row, _ in waiting), pressure)
