@@ -14,6 +14,8 @@ from collections.abc import Iterator
 UNCOUNTED = ("rate_limited", "spawn_failed", "reclaimed")
 # A review approval uses the same completion transition as other finished work.
 PROGRESS = ("review_requested", "changes_requested", "completed")
+# Renewals of one wait in a row that stay free of the daily cap; the next one counts again.
+FREE_RENEWALS = 6
 # Only the structured target survives a renewed wait; timers and notes can change.
 _WAIT = re.compile(
     r"WAKE_WHEN=(?:ci:[\w.-]+/[\w.-]+#\d+@[0-9a-f]{40}|run:[\w.-]+/[\w.-]+/\d+)(?=\s|$)"
@@ -33,8 +35,12 @@ def limits() -> tuple[int, int]:
             _kb._env_int("HERMES_KANBAN_MAX_RUNS_PER_CARD", 40))
 
 
-def _attempts(conn: sqlite3.Connection, task_id: str, reset: int) -> Iterator[int]:
-    """Yield starts of claimed attempts. Unknown outcomes count, including NULL."""
+def _attempts(conn: sqlite3.Connection, task_id: str, reset: int) -> Iterator[tuple[int, bool]]:
+    """Yield ``(start, counts_daily)`` of claimed attempts. Unknown outcomes count, including NULL.
+
+    Every yielded attempt counts toward the total, so a review ping-pong or an endless run of
+    renewed waits still pauses there. ``counts_daily`` is False for progress outcomes and for the
+    first ``FREE_RENEWALS`` renewals of one wait in a row."""
     skip = ",".join("?" * len(UNCOUNTED))
     # Claim events survive imports that scrub locks; locks survive event retention.
     # Synthesized transitions (including the cap's own park) have neither.
@@ -47,19 +53,23 @@ def _attempts(conn: sqlite3.Connection, task_id: str, reset: int) -> Iterator[in
         (task_id, reset, *UNCOUNTED),
     )
     previous = None
+    streak = 0
     for started, outcome, reason in rows:
-        # A wake (including a steer) that just renews the same wait did no work.
+        # A wake (including a steer) that just renews the same wait did no work, but only the
+        # first FREE_RENEWALS in a row are free: a check that never finishes must still pause.
         # A new head or workflow run can represent another failed fix, so charge it.
         marker = _WAIT.match(reason) if reason else None
         target = marker.group() if marker else None
-        renewed = target is not None and target == previous
+        streak = streak + 1 if target is not None and target == previous else 0
         previous = target
-        if outcome not in PROGRESS and not renewed:
-            yield started
+        free_renewal = 0 < streak <= FREE_RENEWALS
+        yield started, outcome not in PROGRESS and not free_renewal
 
 
 def hit(conn: sqlite3.Connection, task_id: str, now: int) -> bool:
-    """Apply both limits to attempts since the newest reset, not to handoffs or verdicts."""
+    """Apply both limits to attempts since the newest reset. The daily cap skips handoffs,
+    verdicts, completions and the first ``FREE_RENEWALS`` renewals of one wait; the total counts
+    every attempt."""
     from hermes_cli import kanban_db as _kb
 
     per_day, per_card = limits()
@@ -71,8 +81,8 @@ def hit(conn: sqlite3.Connection, task_id: str, now: int) -> bool:
         "SELECT created_at FROM task_events WHERE task_id = ? AND kind = 'run_cap_reset'", (task_id,))), default=0)
     # Classify before applying the daily window: a wait may have started yesterday.
     daily = 0
-    for total, started in enumerate(_attempts(conn, task_id, reset), 1):
-        if started >= now - 86400:
+    for total, (started, counts_daily) in enumerate(_attempts(conn, task_id, reset), 1):
+        if counts_daily and started >= now - 86400:
             daily += 1
         if 0 < per_day <= daily or 0 < per_card <= total:
             return True
@@ -88,7 +98,8 @@ def park_reason() -> str:
         f"{per_day} runs in 24 h" if per_day > 0 else "",
         f"{per_card} runs in total" if per_card > 0 else "") if part)
     return (f"{TAG} Too many runs without finishing: this card reached its run cap ({caps}). "
-            "Only attempts without a handoff, verdict or completion counted. Renewing the same CI wait was free. "
+            "The daily count skipped handoffs, verdicts, completions and up to "
+            f"{FREE_RENEWALS} renewals in a row of the same wait; the total counted every run. "
             "Look at why it loops and fix that first. Then give it a "
             "fresh budget with a run_cap_reset event (it restarts both counts; see run_cap_reset in the "
             "Kanban docs' event reference) and unblock it; an unblock without a reset parks it again.")

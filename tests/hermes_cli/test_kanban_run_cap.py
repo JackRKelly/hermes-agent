@@ -203,17 +203,79 @@ def test_wake_that_only_renews_the_same_wait(conn, target):
     assert _guard(conn, tid) == 'run_cap'
 
 
-@pytest.mark.parametrize("outcome", [
-    "rate_limited", "spawn_failed", "reclaimed", "review_requested", "changes_requested", "completed",
-])
-def test_uncounted_outcomes_never_trip_either_cap(conn, outcome):
+def _renewals(conn, tid: str, n: int, target: str, *, first_ago: int = 1000) -> None:
+    """``n`` consecutive scheduled wakes on one wait target, oldest first."""
+    for i in range(n):
+        _runs(conn, tid, 1, ago=first_ago - i, outcome='scheduled', summary=f'WAKE_WHEN={target} wake {i}')
+
+
+def test_a_long_chain_of_the_same_wait_still_pauses(conn):
+    """A check that never finishes wakes the card forever: only FREE_RENEWALS in a row are free."""
+    tid = _card(conn)
+    _runs(conn, tid, 10)
+    target = 'ci:org/repo#1@' + 'a' * 40
+    # 1 first wait + FREE_RENEWALS free renewals = 11 daily attempts: still under the cap.
+    _renewals(conn, tid, 1 + kbrc.FREE_RENEWALS, target)
+    assert _guard(conn, tid) is None
+    _runs(conn, tid, 1, ago=1, outcome='scheduled', summary=f'WAKE_WHEN={target} one too many')
+    assert _guard(conn, tid) == 'run_cap'
+
+
+def test_the_renewal_bound_alone_pauses_a_pure_wait_loop(conn):
+    tid = _card(conn)
+    _renewals(conn, tid, 500, 'run:org/repo/123', first_ago=3000)
+    assert kbrc.hit(conn, tid, int(time.time()))
+
+
+def test_another_target_restarts_the_free_renewals(conn):
+    tid = _card(conn)
+    _runs(conn, tid, 8)
+    _renewals(conn, tid, 1 + kbrc.FREE_RENEWALS, 'run:org/repo/1', first_ago=2000)
+    _renewals(conn, tid, 1 + kbrc.FREE_RENEWALS, 'run:org/repo/2', first_ago=1000)
+    # 8 + 2 first waits + 12 free renewals: 10 daily attempts.
+    assert not kbrc.hit(conn, tid, int(time.time()))
+
+
+@pytest.mark.parametrize("outcome", ["rate_limited", "spawn_failed", "reclaimed"])
+def test_infrastructure_outcomes_never_trip_either_cap(conn, outcome):
     tid = _card(conn)
     _runs(conn, tid, 50, outcome=outcome)
     _runs(conn, tid, 50, ago=3 * DAY, outcome=outcome)
     assert not kbrc.hit(conn, tid, int(time.time()))
+
+
+@pytest.mark.parametrize("outcome", ["review_requested", "changes_requested", "completed"])
+def test_progress_outcomes_skip_the_daily_cap_only(conn, outcome):
+    tid = _card(conn)
+    _runs(conn, tid, 38, outcome=outcome)
+    assert not kbrc.hit(conn, tid, int(time.time()))
     # Completion still triggers the independent recent-success guard.
-    _runs(conn, tid, 1, ago=1)
+    _runs(conn, tid, 1, ago=1)  # 39 attempts in total
     assert _guard(conn, tid) == ("recent_success" if outcome == "completed" else None)
+    # The 40 total counts them, so an endless handoff loop still pauses.
+    _runs(conn, tid, 1, ago=2, outcome=outcome)
+    assert kbrc.hit(conn, tid, int(time.time()))
+
+
+def test_a_review_ping_pong_pauses_at_the_total(conn):
+    tid = _card(conn)
+    for i in range(40):
+        outcome = ("review_requested", "changes_requested")[i % 2]
+        _runs(conn, tid, 1, ago=(40 - i) * 7200, outcome=outcome)
+    assert kbrc.hit(conn, tid, int(time.time()))
+
+
+def test_a_spawn_failure_loop_never_trips_the_run_cap(conn):
+    """Spawn failures keep their own limit elsewhere; they are not runs here."""
+    tid = _card(conn)
+    _runs(conn, tid, 100, outcome="spawn_failed", claimed=False)
+    assert not kbrc.hit(conn, tid, int(time.time()))
+
+
+def test_a_real_loop_of_crashed_runs_still_pauses(conn):
+    tid = _card(conn)
+    _runs(conn, tid, 12, outcome="crashed")
+    assert kbrc.hit(conn, tid, int(time.time()))
 
 
 @pytest.mark.parametrize("outcome", ["timed_out", "gave_up", "unknown", "scheduled"])
@@ -323,7 +385,9 @@ def test_the_park_reason_names_the_configured_caps_in_plain_words(conn, monkeypa
     reason = [e.payload["reason"] for e in kb.list_events(conn, tid) if e.kind == "blocked"][-1]
     assert reason.startswith("[captain:run-cap] ")
     assert "5 runs in 24 h or 30 runs in total" in reason
-    assert "without a handoff, verdict or completion" in reason
+    assert "skipped handoffs, verdicts, completions" in reason
+    assert f"{kbrc.FREE_RENEWALS} renewals in a row" in reason
+    assert "total counted every run" in reason
     assert "run_cap_reset" in reason
     for raw in ("sqlite3", "kanban.db", "~/", "insert", "12 in 24 h", "40"):
         assert raw not in reason
