@@ -3,7 +3,8 @@
 ``check_respawn_guard`` returns ``"run_cap"`` when a card ran ``HERMES_KANBAN_MAX_RUNS_PER_DAY``
 (12) claimed runs in 24 h or ``HERMES_KANBAN_MAX_RUNS_PER_CARD`` (40) since its newest
 ``run_cap_reset`` event; 0 turns a cap off. Only claimed runs count: a run with a claim lock or a
-``claimed`` event, minus infrastructure outcomes, review progress and same-target re-waits. A dispatch
+``claimed`` event, minus infrastructure outcomes. Only the daily cap skips review progress,
+completions and the first six consecutive renewals of the same wait. A dispatch
 pass on a capped ready card parks it ``needs_input`` with a reason starting ``[captain:run-cap]``
 (``kbrc.TAG``) instead of skipping it silently every tick.
 """
@@ -209,31 +210,32 @@ def _renewals(conn, tid: str, n: int, target: str, *, first_ago: int = 1000) -> 
         _runs(conn, tid, 1, ago=first_ago - i, outcome='scheduled', summary=f'WAKE_WHEN={target} wake {i}')
 
 
-def test_a_long_chain_of_the_same_wait_still_pauses(conn):
-    """A check that never finishes wakes the card forever: only FREE_RENEWALS in a row are free."""
+def test_seventh_consecutive_renewal_counts_toward_the_daily_cap(conn):
     tid = _card(conn)
-    _runs(conn, tid, 10)
+    _runs(conn, tid, 10, ago=5000)
     target = 'ci:org/repo#1@' + 'a' * 40
-    # 1 first wait + FREE_RENEWALS free renewals = 11 daily attempts: still under the cap.
-    _renewals(conn, tid, 1 + kbrc.FREE_RENEWALS, target)
+    # Ten crashes precede the first wait and six free renewals: 11 daily, 17 total.
+    _renewals(conn, tid, 7, target, first_ago=1000)
     assert _guard(conn, tid) is None
-    _runs(conn, tid, 1, ago=1, outcome='scheduled', summary=f'WAKE_WHEN={target} one too many')
+    _renewals(conn, tid, 1, target, first_ago=993)
     assert _guard(conn, tid) == 'run_cap'
 
 
-def test_the_renewal_bound_alone_pauses_a_pure_wait_loop(conn):
+@pytest.mark.parametrize('handoff', [True, False], ids=['review_handoff', 'new_head'])
+def test_progress_restarts_the_free_renewals(conn, handoff):
     tid = _card(conn)
-    _renewals(conn, tid, 500, 'run:org/repo/123', first_ago=3000)
-    assert kbrc.hit(conn, tid, int(time.time()))
-
-
-def test_another_target_restarts_the_free_renewals(conn):
-    tid = _card(conn)
-    _runs(conn, tid, 8)
-    _renewals(conn, tid, 1 + kbrc.FREE_RENEWALS, 'run:org/repo/1', first_ago=2000)
-    _renewals(conn, tid, 1 + kbrc.FREE_RENEWALS, 'run:org/repo/2', first_ago=1000)
-    # 8 + 2 first waits + 12 free renewals: 10 daily attempts.
-    assert not kbrc.hit(conn, tid, int(time.time()))
+    _runs(conn, tid, 9, ago=5000)
+    target = 'ci:org/repo#1@' + 'a' * 40
+    _renewals(conn, tid, 7, target, first_ago=2000)
+    if handoff:
+        _runs(conn, tid, 1, ago=1500, outcome='review_requested')
+    else:
+        target = 'ci:org/repo#1@' + 'b' * 40
+    # Each chain charges its first wait and skips exactly six renewals.
+    _renewals(conn, tid, 7, target, first_ago=1000)
+    assert _guard(conn, tid) is None
+    _renewals(conn, tid, 1, target, first_ago=993)
+    assert _guard(conn, tid) == 'run_cap'
 
 
 @pytest.mark.parametrize("outcome", ["rate_limited", "spawn_failed", "reclaimed"])
