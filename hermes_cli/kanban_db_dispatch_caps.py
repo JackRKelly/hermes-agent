@@ -337,11 +337,13 @@ def lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, p
         return True
     if kbd._kbdg.hold_card(conn, task_id, assignee, result, disk, dry_run=dry_run):
         return True
-    guard_reason = kbd.check_respawn_guard(conn, task_id, lane='ready' if reply else lane)
+    # Reply is a dispatch route, not a stored status. Park from the same lane we checked.
+    guard_lane = 'ready' if reply else lane
+    guard_reason = kbd.check_respawn_guard(conn, task_id, lane=guard_lane)
     if guard_reason is not None and not (reply and guard_reason == 'active_pr'):
         result.respawn_guarded.append((task_id, guard_reason))
         if not dry_run:
-            kbd._kbrc.record_guarded(conn, task_id, guard_reason, lane=lane)
+            kbd._kbrc.record_guarded(conn, task_id, guard_reason, lane=guard_lane)
         return True
     if not reply and not kbd._kbpb.take_probe(conn, assignee, task_id, dry_run=dry_run):
         result.respawn_guarded.append((task_id, "provider_paused"))

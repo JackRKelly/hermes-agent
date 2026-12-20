@@ -454,6 +454,7 @@ def _run_task_turns(agent, frame, history, context):
     if context.get('reply_draft'):
         from hermes_cli.kanban_reply_lane import limit_draft
         limit_draft(agent, context['workspace'], context['reply_draft'])
+        # Bounded first draft: no in-place recovery; a failed draft falls back to the normal lane.
         return agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 

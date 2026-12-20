@@ -9,6 +9,12 @@ from hermes_cli import kanban_provider_holds as holds
 SOURCES = {'email-monitor': ('email:',), 'slack-support-monitor': ('slack-support:slack:',),
            'message-monitor': ('msg:slack:', 'msg:imessage:', 'msg:sms:', 'msg:gvoice:', 'msg:linkedin:')}
 ROTATOR = {'claude-rotate-watch', 'claude-pace', 'claude-rotate-watch+claude-pace'}
+# Only the monitors' designated drafters may bypass normal profile caps.
+DRAFT_ASSIGNEES = ('support-captain', 'main-captain', 'planner')
+# Require the monitors' explicit model pin rather than inheriting a profile default.
+DRAFT_MODEL = 'sonnet'
+# Keep a first draft from monopolizing the reserved slot.
+DRAFT_MAX_ITERATIONS = 12
 
 
 def conversation(row):
@@ -17,7 +23,7 @@ def conversation(row):
     body = row['body'] or ''
     if body.startswith('[customer-origin] '):
         body = body.partition('\n')[2]
-    if (row['assignee'] not in ('support-captain', 'main-captain', 'planner')
+    if (row['assignee'] not in DRAFT_ASSIGNEES
             or not key.startswith(SOURCES.get(row['created_by'], ()))
             or not body.startswith('[reply-draft] ' + key + '\n')):
         return None
@@ -29,10 +35,10 @@ def eligible_rows(conn, settings, trusted):
     """No second fast claim, including after approval; never resume a human park."""
     return conn.execute(
         f"SELECT t.* FROM tasks t WHERE t.status IN ('ready','scheduled','triage','running') AND {trusted} "
-        "AND t.provider_override IS NULL AND t.model_override='sonnet' AND t.workspace_kind='scratch' AND coalesce(t.goal_mode,0)=0 AND (t.status='running' OR "
+        "AND t.provider_override IS NULL AND t.model_override=? AND t.workspace_kind='scratch' AND coalesce(t.goal_mode,0)=0 AND (t.status='running' OR "
         "(t.claim_lock IS NULL AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND "
         "(e.kind='owner_admitted' OR (e.kind='blocked' AND e.payload LIKE '%[awaiting-approval:%'))))) "
-        "ORDER BY t.created_at, t.id", settings.created_by).fetchall()
+        "ORDER BY t.created_at, t.id", (*settings.created_by, DRAFT_MODEL)).fetchall()
 
 
 def resume(conn, row):
@@ -89,7 +95,7 @@ class StaleReply(Exception):
 
 def limit_draft(agent, workspace, source=''):
     """Shorten both loop and shared budget; never increase a smaller profile limit."""
-    agent.max_iterations = min(agent.max_iterations, 12)
+    agent.max_iterations = min(agent.max_iterations, DRAFT_MAX_ITERATIONS)
     agent.iteration_budget.max_total = min(agent.iteration_budget.max_total, agent.max_iterations)
     from hermes_cli.kanban_reply_tools import draft_guard
     # Set execution policy and advertised schemas together, before the first prompt.

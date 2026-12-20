@@ -2137,13 +2137,13 @@ def _dispatch_lane_task(
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
-    skip is recorded on ``result``. ``disk`` is the tick's disk-guard reading
-    (``None`` = guard off).
+    skip is recorded on ``result``. ``disk`` is the tick's disk reading (``None`` = guard off).
     """
     task_id = row["id"]
     # Only the reserved lane can request a bounded first draft claim.
     reply = lane == 'reply'
     from hermes_cli import kanban_reply_lane
+    # Control-plane assignees without a profile would loop ready -> crash -> ready.
     profile_exists = _profile_exists_fn()
     if profile_exists is not None and not profile_exists(assignee):
         result.skipped_nonspawnable.append(task_id)
