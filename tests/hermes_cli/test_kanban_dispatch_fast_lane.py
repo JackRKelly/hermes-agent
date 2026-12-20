@@ -322,6 +322,35 @@ def test_draft_budget_only_shrinks(tmp_path):
     assert (agent.max_iterations, agent.iteration_budget.max_total, agent.tools) == (12, 8, [])
 
 
+def test_run_capped_reply_parks_without_stopping_dispatch(kanban_home, spawns, spawn_fn, monkeypatch):
+    import time
+    from hermes_cli import kanban_db_run_cap as kbrc
+
+    monkeypatch.setenv('HERMES_KANBAN_MAX_RUNS_PER_DAY', '1')
+    lane = parse_fast_lane({'created_by': ['message-monitor'], 'reply_only': True, 'max_running': 1})
+    with kbc.connect() as conn:
+        key = 'msg:slack:T:D:1'
+        draft = kb.create_task(conn, title='reply', body=f'[reply-draft] {key}\nSource: [Slack]',
+                               assignee='planner', created_by='message-monitor', idempotency_key=key, model_override='sonnet')
+        first = kbd.dispatch_once(conn, spawn_fn=spawn_fn, fast_lane=lane)
+        assert spawns == first.fast_lane_spawned == [draft]
+        # A crash before owner admission leaves the draft eligible for the reserved lane.
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_runs SET outcome='crashed', status='crashed', ended_at=? WHERE task_id=?",
+                         (int(time.time()), draft))
+            conn.execute("UPDATE tasks SET status='ready', current_run_id=NULL, claim_lock=NULL, claim_expires=NULL, "
+                         "worker_pid=NULL WHERE id=?", (draft,))
+        build = kb.create_task(conn, title='build', assignee='builder')
+        result = kbd.dispatch_once(conn, spawn_fn=spawn_fn, fast_lane=lane)
+        assert (draft, 'run_cap') in result.respawn_guarded
+        task = kb.get_task(conn, draft)
+        assert task is not None
+        assert (task.status, task.block_kind) == ('blocked', 'needs_input')
+        blocked = next(e for e in kb.list_events(conn, draft) if e.kind == 'blocked')
+        assert blocked.payload and blocked.payload['reason'].startswith(kbrc.TAG)
+        assert spawns == [draft, build]
+
+
 def test_rate_limited_reply_stays_cooling(kanban_home, spawns, spawn_fn, monkeypatch):
     import time
     monkeypatch.setenv('HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS', '300')
