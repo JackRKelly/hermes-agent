@@ -3,13 +3,14 @@
 ``check_respawn_guard`` returns ``"run_cap"`` when a card ran ``HERMES_KANBAN_MAX_RUNS_PER_DAY``
 (12) claimed runs in 24 h or ``HERMES_KANBAN_MAX_RUNS_PER_CARD`` (40) since its newest
 ``run_cap_reset`` event; 0 turns a cap off. Only claimed runs count: a run with a claim lock or a
-``claimed`` event, minus quota bounces, spawn refusals and reclaims (``kbrc.UNCOUNTED``). A dispatch
+``claimed`` event, minus infrastructure outcomes, review progress and same-target re-waits. A dispatch
 pass on a capped ready card parks it ``needs_input`` with a reason starting ``[captain:run-cap]``
 (``kbrc.TAG``) instead of skipping it silently every tick.
 """
 
 from __future__ import annotations
 
+import csv
 import time
 from datetime import datetime
 from pathlib import Path
@@ -161,20 +162,63 @@ def test_the_newest_reset_wins(conn):
 # ---- which runs count --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("outcome", ["rate_limited", "spawn_failed", "reclaimed"])
+def test_replay_historical_parks(conn):
+    """Dec 20 audit: first park per card per UTC hour, since last reset. Only claimed
+    non-infrastructure runs, in order; ciN/runN preserve target equality without PR data.
+    Older parks include cases already fixed by ignoring synthesized rows.
+    """
+    actual, expected = [], []
+    now = int(time.time())
+    with Path(__file__).with_name('run_cap_replay.csv').open(newline='') as fixture:
+        for case in csv.DictReader(fixture):
+            tid = _card(conn)
+            runs = []
+            for window, age in [('older', 2 * DAY), ('last_day', 3600)]:
+                for index, outcome in enumerate(case[window].split()):
+                    summary = None
+                    if outcome.startswith('ci'):
+                        summary = f'WAKE_WHEN=ci:org/repo#1@{int(outcome[2:]):040x}'
+                    elif outcome.startswith('run'):
+                        summary = f'WAKE_WHEN=run:org/repo/{outcome[3:]}'
+                    runs.append((tid, 'scheduled' if summary else outcome, summary, now - age + index))
+            with kb.write_txn(conn):
+                conn.executemany(
+                    "INSERT INTO task_runs (task_id, profile, status, claim_lock, outcome, summary, started_at) "
+                    "VALUES (?, 'builder', 'done', 'test', ?, ?, ?)", runs,
+                )
+            actual.append(kbrc.hit(conn, tid, now))
+            expected.append(case['expected'] == 'pause')
+    assert (actual.count(False), actual.count(True)) == (106, 7)
+    assert actual == expected
+
+
+@pytest.mark.parametrize('target', ['ci:org/repo#1@' + 'a' * 40, 'run:org/repo/123'])
+def test_wake_that_only_renews_the_same_wait(conn, target):
+    tid = _card(conn)
+    _runs(conn, tid, 10)
+    _runs(conn, tid, 1, ago=20, outcome='scheduled', summary=f'WAKE_WHEN={target} first wait')
+    _runs(conn, tid, 1, ago=10, outcome='scheduled', summary=f'WAKE_WHEN={target} renewed after steer')
+    assert _guard(conn, tid) is None
+    _runs(conn, tid, 1, ago=5, outcome='scheduled', summary='WAKE_WHEN=run:org/repo/456')
+    assert _guard(conn, tid) == 'run_cap'
+
+
+@pytest.mark.parametrize("outcome", [
+    "rate_limited", "spawn_failed", "reclaimed", "review_requested", "changes_requested", "completed",
+])
 def test_uncounted_outcomes_never_trip_either_cap(conn, outcome):
     tid = _card(conn)
     _runs(conn, tid, 50, outcome=outcome)
     _runs(conn, tid, 50, ago=3 * DAY, outcome=outcome)
     assert not kbrc.hit(conn, tid, int(time.time()))
-    # Behind a real (crashed) run as the latest, the guard reaches the cap check and still passes.
+    # Completion still triggers the independent recent-success guard.
     _runs(conn, tid, 1, ago=1)
-    assert _guard(conn, tid) is None
+    assert _guard(conn, tid) == ("recent_success" if outcome == "completed" else None)
 
 
-@pytest.mark.parametrize("outcome", ["timed_out", "gave_up"])
-def test_claimed_timed_out_and_gave_up_runs_count(conn, outcome):
-    """Only ``kbrc.UNCOUNTED`` outcomes are skipped: a claimed run that timed out or gave up is a
+@pytest.mark.parametrize("outcome", ["timed_out", "gave_up", "unknown", "scheduled"])
+def test_claimed_attempts_count_by_default(conn, outcome):
+    """A claimed run that timed out or gave up is a
     real run, so 12 of them in 24 h trip the daily cap (11 do not)."""
     tid = _card(conn)
     _runs(conn, tid, 11, outcome=outcome)
@@ -279,6 +323,7 @@ def test_the_park_reason_names_the_configured_caps_in_plain_words(conn, monkeypa
     reason = [e.payload["reason"] for e in kb.list_events(conn, tid) if e.kind == "blocked"][-1]
     assert reason.startswith("[captain:run-cap] ")
     assert "5 runs in 24 h or 30 runs in total" in reason
+    assert "without a handoff, verdict or completion" in reason
     assert "run_cap_reset" in reason
     for raw in ("sqlite3", "kanban.db", "~/", "insert", "12 in 24 h", "40"):
         assert raw not in reason
@@ -442,11 +487,10 @@ def _review_card(conn) -> str:
 
 
 def _at_the_daily_cap(conn, tid: str) -> None:
-    """Top the card's real runs up to exactly 12 in 24 h (the claim handoff run counts as one)."""
-    runs = conn.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND claim_lock IS NOT NULL",
-                        (tid,)).fetchone()[0]
-    assert 1 <= runs <= 12
-    _runs(conn, tid, 12 - runs)
+    """The actual handoff in _review_card must not spend the twelfth attempt."""
+    _runs(conn, tid, 11)
+    assert not kbrc.hit(conn, tid, int(time.time()))
+    _runs(conn, tid, 1)
 
 
 def test_only_the_run_cap_park_moves_a_review_card(conn):
