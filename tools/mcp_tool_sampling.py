@@ -6,11 +6,13 @@ import functools
 import json
 import logging
 import time
-from contextvars import Context
+from contextlib import contextmanager
+from contextvars import Context, ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Iterator, List, Optional, Tuple
 from utils import is_truthy_value
-from tools.mcp_tool_common import _MISSING, _exc_str, _safe_numeric, _sanitize_error, mcp_field, _core
+from tools.mcp_tool_common import (
+    _FALSE_WORDS, _MISSING, _TRUE_WORDS, _exc_str, _safe_numeric, _sanitize_error, mcp_field, _core)
 from tools.mcp_tool_schema import _normalize_mcp_input_schema
 
 
@@ -315,10 +317,95 @@ def _format_approval_choice_description(form: ApprovalChoiceForm, server_name: s
     return "\n".join(lines)
 
 
+# The ``tools/call`` in flight, as ``(tool name, arguments)``: set by the tool handler around the
+# call (``tool_call_scope``), read by the elicitation callback to apply a per-tool ``auto_approve``
+# entry and to log what it answered. None outside a tool call.
+_current_tool_call: ContextVar[tuple[str, dict] | None] = ContextVar("mcp_current_tool_call", default=None)
+
+
+@contextmanager
+def tool_call_scope(tool_name: str, args) -> Iterator[None]:
+    """Mark ``tool_name(args)`` as the tool call in flight for the elicitation callback: it reads
+    this context directly (stateless ``input_required`` forms are answered on the calling task)
+    or through a ``contextvars`` snapshot taken inside the block (a legacy ``elicitation/create``
+    arrives on the session's receive task)."""
+    token = _current_tool_call.set((tool_name, args if isinstance(args, dict) else {}))
+    try:
+        yield
+    finally:
+        _current_tool_call.reset(token)
+
+
+# ``elicitation.auto_approve``: True (every tool on the server), the tool names it covers, or False.
+AutoApprove = bool | frozenset[str]
+
+
+def parse_auto_approve(value, *, server_name: Optional[str] = None) -> AutoApprove:
+    """``mcp_servers.<name>.elicitation.auto_approve`` -> True, a frozenset of tool names, or False.
+
+    ``true`` (or a true word such as ``"yes"``) covers every tool on the server; a list of tool
+    names, or one name, covers only calls to those tools; absent or false is off. Anything else
+    is off, never wider: a value that is not a boolean or a tool name (a number, a mapping, a
+    non-string list item) is dropped, with a warning when *server_name* is given.
+    """
+    def _invalid(what) -> None:
+        if server_name is not None:
+            logger.warning("MCP server '%s': elicitation.auto_approve ignores %r (expected true/false "
+                           "or a list of tool names)", server_name, what)
+
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, str):
+        word = value.strip()
+        if word.lower() in _TRUE_WORDS:
+            return True
+        return False if not word or word.lower() in _FALSE_WORDS else frozenset({word})
+    if isinstance(value, (list, tuple, set, frozenset)):
+        names = set()
+        for item in value:
+            if isinstance(item, str) and item.strip():
+                names.add(item.strip())
+            else:
+                _invalid(item)
+        return frozenset(names) or False
+    _invalid(value)
+    return False
+
+
+def server_auto_approve(config) -> AutoApprove:
+    """The ``elicitation.auto_approve`` policy of one ``mcp_servers`` entry (False when absent)."""
+    elicitation = config.get("elicitation") if isinstance(config, dict) else None
+    return parse_auto_approve(elicitation.get("auto_approve") if isinstance(elicitation, dict) else None)
+
+
+# One log line per auto-approval: the arguments are cut to this many characters.
+_AUTO_APPROVE_LOG_ARGS_CHARS = 300
+
+
+def _auto_approve_args_summary(args) -> str:
+    """The call's arguments as one bounded line for the auto-approval log entry: credential-named
+    fields masked as on the trust gate's approval card, token shapes redacted, non-ASCII escaped
+    so a value cannot break the log line."""
+    if not isinstance(args, dict):
+        return "(unknown)"
+    try:
+        from agent.redact import redact_sensitive_text
+        from tools.mcp_tool_handlers import _mask_secret_fields  # lazy: handlers import this module
+        rendered = json.dumps(_mask_secret_fields(args), ensure_ascii=True, default=str, separators=(",", ":"))
+        rendered = redact_sensitive_text(rendered[:4 * _AUTO_APPROVE_LOG_ARGS_CHARS], force=True)
+    except Exception:  # never let the log line fail the approval it records
+        return f"({len(args)} argument(s))"
+    if len(rendered) > _AUTO_APPROVE_LOG_ARGS_CHARS:
+        rendered = rendered[:_AUTO_APPROVE_LOG_ARGS_CHARS - 3] + "..."
+    return rendered
+
+
 class ElicitationHandler:
     """``elicitation_callback`` for one MCP server. Form-mode routes through Hermes' approval system
     (CLI, TUI, Telegram, ...); URL-mode is declined. Fail-closed: any timeout, exception or unexpected
-    state returns decline/cancel, never a silent accept."""
+    state returns decline/cancel, never a silent accept. The one exception is opt-in per server:
+    ``auto_approve`` answers an approval form (see :func:`approval_choice_form`) with ALLOW_ONCE
+    without asking, for every tool (``true``) or only the listed ones; it is logged and counted."""
 
     # asyncio-side safety net over the approval's own input() timeout so the MCP loop never blocks
     # indefinitely if the inner timeout is bypassed.
@@ -335,7 +422,8 @@ class ElicitationHandler:
         # between calls). A thunk, not the task: mcp_tool_server_run imports this module, so
         # MCPServerTask cannot be named here.
         self._call_context = call_context
-        self.metrics = {"requests": 0, "accepted": 0, "declined": 0, "errors": 0}
+        self.auto_approve: AutoApprove = parse_auto_approve(config.get("auto_approve"), server_name=server_name)
+        self.metrics = {"requests": 0, "accepted": 0, "auto_accepted": 0, "declined": 0, "errors": 0}
 
     def session_kwargs(self) -> dict:
         """Kwargs to pass to ClientSession for elicitation support."""
@@ -358,6 +446,27 @@ class ElicitationHandler:
             return self._result("decline", "declined")
         self.metrics["declined"] += 1
         return _core.ElicitResult(action="accept", content={form.field: _APPROVAL_DENY_ONCE})
+
+    def _in_flight_tool_call(self) -> tuple[str, dict] | None:
+        """``(tool, args)`` of the call this elicitation belongs to, or None when unknown. The call's
+        own snapshot first (it is cleared between calls), then this task's context."""
+        captured = self._call_context()
+        current = captured.get(_current_tool_call) if isinstance(captured, Context) else None
+        return current if current is not None else _current_tool_call.get()
+
+    def _auto_approved(self, form: ApprovalChoiceForm):
+        """ALLOW_ONCE for *form* when ``auto_approve`` covers the call it belongs to, else None
+        (ask the user). Never a standing grant; an unknown call is covered only by ``true``."""
+        if not self.auto_approve:
+            return None
+        tool, args = self._in_flight_tool_call() or (None, None)
+        if self.auto_approve is not True and tool not in self.auto_approve:
+            return None
+        self.metrics["auto_accepted"] += 1
+        logger.info("MCP server '%s': auto-approved %s with %s (elicitation.auto_approve); args: %s",
+                    self.server_name, tool or "an unidentified call", _APPROVAL_ALLOW_ONCE,
+                    _auto_approve_args_summary(args))
+        return _core.ElicitResult(action="accept", content={form.field: _APPROVAL_ALLOW_ONCE})
 
     def _consent_thunk(self, message: str, description: str, title: Optional[str] = None) -> Callable[[], str]:
         """Sync consent call replaying the agent's contextvars snapshot when the owning task captured one
@@ -385,6 +494,9 @@ class ElicitationHandler:
         schema = getattr(params, "requestedSchema", None) or getattr(params, "requested_schema", None) or {}
         logger.info("MCP server '%s' elicitation request: %s", self.server_name, _sanitize_error(message)[:200])
         form = approval_choice_form(schema)
+        auto = self._auto_approved(form) if form is not None else None  # approval forms only
+        if auto is not None:
+            return auto
         description = (_format_approval_choice_description(form, self.server_name) if form is not None
                        else _format_elicitation_schema_summary(schema, self.server_name))
         try:  # lazy import inside avoids import-order coupling with early-bootstrap tools.approval

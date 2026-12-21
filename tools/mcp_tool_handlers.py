@@ -18,6 +18,7 @@ from tools.ansi_strip import strip_unicode_tags
 from tools.mcp_tool_common import _exc_str, _sanitize_error, mcp_field, _core
 from tools import mcp_tool_loop as _loop
 from tools import mcp_tool_input_required as _input_required
+from tools import mcp_tool_sampling as _sampling
 from tools.mcp_tool_content import (
     _MCP_HARD_RESULT_CAP_CHARS, _cache_mcp_audio_block, _cache_mcp_image_block, _mcp_result_with_native_images,
     _render_mcp_dropped_block_notice, _render_mcp_resource_block, _strip_reserved_meta_keys,
@@ -730,12 +731,15 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
 
         async def _call():
             async with server._rpc_lock, _track_inflight_rpc(server, server_name, op, retry_safe=read_only):
-                server._pending_call_context = contextvars.copy_context()  # for the elicitation callback
-                try:
-                    result = await _call_tool_racing_stdio_death(
-                        server, server_name, tool_name, args, _on_progress if report is not None else None)
-                finally:
-                    server._pending_call_context = None
+                # The elicitation callback reads the call it answers for (``auto_approve``, its log line)
+                # from this scope, directly or via the snapshot taken inside it.
+                with _sampling.tool_call_scope(tool_name, args):
+                    server._pending_call_context = contextvars.copy_context()  # for the elicitation callback
+                    try:
+                        result = await _call_tool_racing_stdio_death(
+                            server, server_name, tool_name, args, _on_progress if report is not None else None)
+                    finally:
+                        server._pending_call_context = None
             if getattr(server, "_mark_session_proven", None) is not None:  # round-trip done: transport healthy
                 server._mark_session_proven()
             image_paths.clear()

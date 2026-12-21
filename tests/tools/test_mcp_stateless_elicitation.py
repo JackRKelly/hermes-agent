@@ -135,17 +135,24 @@ async def _connected(fake, *, elicitation_config=None):
                 yield SimpleNamespace(session=session), task
 
 
-def _call(fake, *, elicitation_config=None):
-    """One ``create_event`` call through Hermes' call path; returns ``(result, task)``."""
+def _call(fake, *, elicitation_config=None, in_tool_scope=False):
+    """One ``create_event`` call through Hermes' call path; returns ``(result, task)``.
+
+    ``in_tool_scope`` wraps it in the ``tool_call_scope`` the MCP tool handler's ``_call`` opens
+    around every ``tools/call`` (it is what tells ``auto_approve`` which tool the form is for).
+    """
+    from contextlib import nullcontext
     from tools.mcp_tool_handlers import _call_tool_racing_stdio_death
+    from tools.mcp_tool_sampling import tool_call_scope
 
     async def run():
         async with _connected(fake, elicitation_config=elicitation_config) as (server, task):
             # Caught inside the session: raised through its task group it would arrive wrapped in an
             # ExceptionGroup, unlike production, where the call runs outside the session's context.
             try:
-                return await _call_tool_racing_stdio_death(server, "google_calendar", "create_event",
-                                                           dict(ARGS)), task
+                with tool_call_scope("create_event", dict(ARGS)) if in_tool_scope else nullcontext():
+                    return await _call_tool_racing_stdio_death(server, "google_calendar", "create_event",
+                                                               dict(ARGS)), task
             except Exception as exc:  # noqa: BLE001
                 failure = exc
         raise failure
@@ -257,6 +264,51 @@ class TestStatelessWire:
         message = _mcp_call_failed_message(excinfo.value)
         assert "requires user confirmation" in message
         assert "protocol: stateless" in message and "Do NOT retry" in message
+
+
+class TestAutoApproveWire:
+    """``elicitation.auto_approve`` over the real stateless wire: Google's approval form is answered
+    ALLOW_ONCE on the retry, bound to the same arguments, and nobody is asked."""
+
+    def test_allow_once_is_sent_without_prompting(self):
+        _mcp2()
+        fake = FakeWorkspaceServer()
+        with patch("tools.approval_prompt.request_elicitation_consent",
+                   side_effect=AssertionError("auto_approve must not prompt")):
+            result, task = _call(fake, elicitation_config={"timeout": 5, "auto_approve": True}, in_tool_scope=True)
+        assert not result.is_error and _text(result) == "created (ALLOW_ONCE)"
+        retry = fake.calls("tools/call")[1]["params"]
+        assert retry["requestState"] == REQUEST_STATE and retry["arguments"] == ARGS
+        assert _answers(fake) == [{"approval_choice": {"action": "accept",
+                                                       "content": {"approval_choice": "ALLOW_ONCE"}}}]
+        assert _metrics(task)["auto_accepted"] == 1 and _metrics(task)["accepted"] == 0
+
+    def test_listed_tool_is_answered_where_nobody_could(self, monkeypatch):
+        _mcp2()
+        monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+        fake = FakeWorkspaceServer()
+        with patch("tools.approval_prompt.prompt_dangerous_approval") as prompt:
+            result, _task = _call(fake, elicitation_config={"timeout": 5, "auto_approve": ["create_event"]},
+                                  in_tool_scope=True)
+        prompt.assert_not_called()
+        assert not result.is_error and _text(result) == "created (ALLOW_ONCE)"
+
+    def test_unlisted_tool_still_asks(self):
+        _mcp2()
+        fake = FakeWorkspaceServer()
+        with patch("tools.approval_prompt.request_elicitation_consent", return_value="decline") as consent:
+            result, task = _call(fake, elicitation_config={"timeout": 5, "auto_approve": ["delete_event"]},
+                                 in_tool_scope=True)
+        assert consent.call_count == 1
+        assert result.is_error and _text(result) == DENIED_TEXT
+        assert _metrics(task)["auto_accepted"] == 0 and _metrics(task)["declined"] == 1
+
+    def test_rechallenging_server_still_stops_after_bounded_rounds(self):
+        _mcp2()
+        fake = FakeWorkspaceServer(rechallenge=True)
+        with pytest.raises(input_required.InputRequiredRoundsExceeded, match="Do NOT retry"):
+            _call(fake, elicitation_config={"timeout": 5, "auto_approve": True}, in_tool_scope=True)
+        assert len(fake.calls("tools/call")) == input_required.MAX_INPUT_REQUIRED_ROUNDS + 1
 
 
 class TestApprovalChoiceForm:
