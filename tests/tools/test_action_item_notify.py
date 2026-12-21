@@ -22,6 +22,25 @@ GOOD = {"link": "t_1a2b3c4d", "title": "Your tap is waiting", "body": "Merge win
         "dedupe_key": "t_1a2b3c4d-merge"}
 
 
+@pytest.fixture(autouse=True)
+def push_log(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    return tmp_path / "action-items" / "push-log.jsonl"
+
+
+def assert_failure(out, push_log, step):
+    assert out["error"].startswith("notify_jack:")
+    line, = push_log.read_text().splitlines()
+    row = json.loads(line)
+    assert row["event"] == "refused" and row["rule"] == "agent"
+    assert row["sender"] == "crew-pilot-captain" and row["item"] == GOOD["link"]
+    assert row["tag"] == f"agent:crew-pilot-captain:{GOOD['dedupe_key']}"
+    assert row["at"] and row["time"] and 0 < len(row["reason"]) <= 200
+    for private in (GOOD["title"], GOOD["body"], "private-token", "https://push.example", "malformed install record"):
+        assert private not in line
+    assert out["error"].endswith(step)
+
+
 @pytest.fixture
 def script(tmp_path, monkeypatch):
     path = tmp_path / "scripts" / "notify_jack.py"
@@ -64,8 +83,15 @@ def call(**overrides) -> dict:
 def test_registered_in_action_item_toolset_for_every_profile(script):
     assert registry.get_toolset_for_tool("notify_jack") == "action_item"
     schema = registry.get_schema("notify_jack")
+    assert schema is not None
     assert schema["parameters"]["required"] == ["link", "title", "body", "dedupe_key"]
     assert "sender" not in schema["parameters"]["properties"]
+    description = schema["description"].lower()
+    assert "rate limit" not in description and "rate-limit" not in description
+    assert "sender and dedupe_key for six hours" in description
+    assert "urgent is only for a release or a deadline within 2 hours" in description
+    assert "action item or card that waits for him, never for routine status" in description
+    assert "question mark is refused" in description and "pushes go out at any hour" in description
 
 
 def test_argv_is_exact_and_sender_comes_from_the_session(script, runs):
@@ -97,10 +123,27 @@ def test_urgent_adds_the_flag_and_an_action_item_id_is_accepted(script, runs):
     assert "--urgent" in argv and "--link=crew:t_1a2b3c4d@4521" in argv and argv[-1] == "--json"
 
 
-def test_a_sender_argument_is_refused_and_nothing_runs(script, runs):
-    out = call(sender="main-captain")
+def test_a_sender_argument_is_refused_and_nothing_runs(script, runs, push_log):
+    out = call(sender="main-captain", **{"private-token": True})
     assert "unknown parameter" in out["error"] and "sender" in out["error"]
+    assert_failure(out, push_log, "Remove the unknown parameters and retry.")
     assert runs.calls == []
+
+
+def test_invalid_shape_logs_once(script, runs, push_log):
+    assert_failure(call(urgent=1), push_log, "Fix the argument shown and retry.")
+
+
+@pytest.mark.parametrize("key", ["https://push.example/private-token", "private-token"])
+def test_invalid_identifiers_are_not_logged(script, runs, push_log, key):
+    assert "error" in call(link="private-token", dedupe_key=key, urgent=1)
+    line, = push_log.read_text().splitlines()
+    assert "private-token" not in line and "push.example" not in line
+
+
+def test_log_write_failure_preserves_error(script, runs, push_log):
+    push_log.mkdir(parents=True)
+    assert call(urgent=1)["error"] == "notify_jack: urgent must be true or false. Fix the argument shown and retry."
 
 
 def test_a_title_starting_with_a_dash_stays_a_value(script, runs):
@@ -127,11 +170,13 @@ def test_held_is_passed_through_as_success(script, runs):
     assert call() == {"sent": 0, "held": True, "refused": None}
 
 
-def test_a_refusal_is_a_tool_error_with_the_scripts_reason(script, runs):
+def test_a_refusal_is_a_tool_error_with_the_scripts_reason(script, runs, push_log):
+    reason = "already sent for dedupe key 'merge'; wait until the six-hour window ends before reminding"
     runs.state["answer"] = (json.dumps({"sent": 0, "held": False, "retry_at": 99, "retry_in_seconds": 600,
-                                        "refused": "rate limit: 3 pushes per hour per sender"}), 2)
+                                        "refused": reason}), 2)
     out = call()
-    assert "rate limit: 3 pushes per hour per sender" in out["error"] and out["retry_in_seconds"] == 600
+    assert reason in out["error"] and out["retry_in_seconds"] == 600 and out["retry_at"] == 99
+    assert not push_log.exists()  # the script already logged this refusal
 
 
 @pytest.mark.parametrize("reason", ["no_subscription", "delivery_failed"])
@@ -140,22 +185,37 @@ def test_nothing_delivered_is_an_error_too(script, runs, reason):
     assert reason in call()["error"]
 
 
-def test_a_missing_script_is_a_clear_error(tmp_path, monkeypatch, runs):
-    monkeypatch.setattr(notify, "script_path", lambda: tmp_path / "scripts" / "notify_jack.py")
+def test_a_missing_script_is_a_clear_error(script, runs, push_log):
+    script.unlink()
     out = call()
     assert "missing" in out["error"] and "install" in out["error"]
+    assert_failure(out, push_log, "Run the assistant install and retry.")
     assert runs.calls == []
 
 
-def test_non_json_output_and_a_timeout_are_errors(script, runs, monkeypatch):
-    runs.state["answer"] = ("Traceback...", 1)
-    assert "without a JSON answer" in call()["error"]
+def test_non_json_output(script, runs, push_log):
+    runs.state["answer"] = ("Traceback... https://push.example/private-token", 1)
+    out = call()
+    assert "without a JSON answer" in out["error"] and "private-token" not in out["error"]
+    assert_failure(out, push_log, "Check push-log.jsonl before retrying with the same key.")
 
+
+def test_timeout(script, monkeypatch, push_log):
     def hang(argv, **kwargs):
         raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
     monkeypatch.setattr(notify.subprocess, "run", hang)
-    assert "did not finish" in call()["error"]
+    out = call()
+    assert "did not finish" in out["error"]
+    assert_failure(out, push_log, "Check push-log.jsonl before retrying with the same key.")
+
+
+def test_os_error(script, monkeypatch, push_log):
+    def fail(argv, **kwargs):
+        raise OSError("private-token")
+
+    monkeypatch.setattr(notify.subprocess, "run", fail)
+    assert_failure(call(), push_log, "Retry once with the same key.")
 
 
 def test_script_path_is_under_the_hermes_root_scripts_dir(tmp_path, monkeypatch):
@@ -197,18 +257,20 @@ def test_a_non_pm_install_keeps_the_running_interpreter(real_selection, runs):
     assert runs.calls[0]["argv"][0] == sys.executable
 
 
-def test_c_a_missing_env_interpreter_is_an_error_and_nothing_runs(real_selection, runs, tmp_path):
+def test_c_a_missing_env_interpreter_is_an_error_and_nothing_runs(real_selection, runs, tmp_path, push_log):
     missing = tmp_path / "gone" / "bin" / "python"
     real_selection(tmp_path / "store" / "bin" / "python3", missing)
     out = call()
     assert f"dependency environment interpreter is missing: {missing}" in out["error"]
+    assert_failure(out, push_log, "Repair the Hermes dependency environment and retry.")
     assert "Nothing was sent" in out["error"] and runs.calls == []
 
 
-def test_c_a_malformed_pm_record_is_an_error_and_nothing_runs(real_selection, runs, tmp_path):
+def test_c_a_malformed_pm_record_is_an_error_and_nothing_runs(real_selection, runs, tmp_path, push_log):
     real_selection(tmp_path / "store" / "bin" / "python3", RuntimeError("malformed install record"))
     out = call()
     assert "malformed install record" in out["error"] and "Nothing was sent" in out["error"]
+    assert_failure(out, push_log, "Repair the Hermes dependency environment and retry.")
     assert runs.calls == []
 
 
