@@ -15,6 +15,7 @@ from tools import mcp_tool_config as _config
 from tools import mcp_tool_events as _events
 from tools import mcp_tool_handlers as _handlers
 from tools import mcp_tool_schema as _schema
+from tools.mcp_tool_sampling import server_auto_approve
 from tools.mcp_tool_handlers import (
     _make_check_fn, _make_get_prompt_handler, _make_list_prompts_handler,
     _make_list_resources_handler, _make_read_resource_handler)
@@ -520,6 +521,10 @@ def _same_server_route(server: Any, config: dict, *, cross_profile: bool = False
         return False
     if not cross_profile:
         return True
+    # The connection answers approval forms with its owner's ``elicitation.auto_approve``: a profile
+    # whose own policy differs must not borrow it, or the owner's policy would approve its calls.
+    if server_auto_approve(getattr(server, "_config", {}) or {}) != server_auto_approve(config):
+        return False
     # Identities match, so both sides carry the same normalised auth type.
     recorded = getattr(server, "_resolved_identity", None)
     return (_auth_type(config) != "oauth" and recorded is not None

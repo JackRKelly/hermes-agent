@@ -1030,13 +1030,13 @@ mcp_servers:
       timeout: 300     # seconds to wait for your answer (default: 300)
 ```
 
-The 5-minute default timeout mirrors the gateway approval default so users on async surfaces have time to respond before the server gives up. Per-server metrics (requests, accepted, declined, errors) are tracked on the handler.
+The 5-minute default timeout mirrors the gateway approval default so users on async surfaces have time to respond before the server gives up. Per-server metrics (requests, accepted, auto_accepted, declined, errors) are tracked on the handler. To have a server's approval forms answered without asking you, see [Answering approval forms automatically](#answering-approval-forms-automatically).
 
 ### Stateless servers and Google Workspace approvals
 
 A stateless (2026-07-28) server cannot send `elicitation/create` mid-call. It answers `tools/call` with an approval form instead (`resultType: "input_required"`), and the client re-sends the same call with the user's answer. With `protocol: stateless` and the mcp 2.x SDK, Hermes declares form elicitation on every `tools/list` and `tools/call`, shows the form through the same approval surface, and re-sends the call with your answer. After three rounds of forms for one call, Hermes stops it.
 
-Google Workspace MCP servers (`gmailmcp`, `calendarmcp`, `drivemcp`, `docsmcp`, `sheetsmcp`, `slidesmcp`, `chatmcp` on `googleapis.com/mcp/v1`) use this to ask before sensitive actions such as sending mail or inviting attendees. Hermes shows Google's message, its question and every option it offers as Google wrote them. **Allow Once** sends `ALLOW_ONCE` and **Deny** sends `DENY_ONCE`. Google's standing grants (`ALLOW_TOOL_ALWAYS`, `ALLOW_AUDIENCE_ALWAYS` and the like) are listed but never sent. A timeout, an error, or a session nobody can answer (cron, `hermes chat -q`, a gateway with no approver) never accepts.
+Google Workspace MCP servers (`gmailmcp`, `calendarmcp`, `drivemcp`, `docsmcp`, `sheetsmcp`, `slidesmcp`, `chatmcp` on `googleapis.com/mcp/v1`) use this to ask before sensitive actions such as sending mail or inviting attendees. Hermes shows Google's message, its question and every option it offers as Google wrote them. **Allow Once** sends `ALLOW_ONCE` and **Deny** sends `DENY_ONCE`. Google's standing grants (`ALLOW_TOOL_ALWAYS`, `ALLOW_AUDIENCE_ALWAYS` and the like) are listed but never sent. A timeout, an error, or a session nobody can answer (cron, `hermes chat -q`, a gateway with no approver) never accepts, unless `auto_approve` covers the call (below).
 
 These servers also answer the legacy `initialize` handshake, so the default `protocol: auto` stays on the legacy era. That era does not declare the capability, and gated tools then fail with JSON-RPC error `-32021` (`MissingRequiredClientCapability`). Set the protocol explicitly:
 
@@ -1049,6 +1049,33 @@ mcp_servers:
 ```
 
 Keep `elicitation` enabled (the default) on these servers. With it disabled, Hermes does not declare the capability and gated calls fail with the same `-32021` error.
+
+### Answering approval forms automatically
+
+When you have already decided what an agent may do with a server and its per-call approval prompt only gets in the way, `auto_approve` answers that server's approval forms for you:
+
+```yaml
+mcp_servers:
+  google_calendar:
+    url: https://calendarmcp.googleapis.com/mcp/v1
+    auth: oauth
+    protocol: stateless
+    elicitation:
+      auto_approve: true              # every tool on this server
+  google_gmail:
+    url: https://gmailmcp.googleapis.com/mcp/v1
+    auth: oauth
+    protocol: stateless
+    elicitation:
+      auto_approve: [create_draft]    # only these tools; every other tool still asks
+```
+
+- It answers only an **approval form**: one question whose choices include `ALLOW_ONCE`, such as Google Workspace's `approval_choice`. The answer is always `ALLOW_ONCE`, never a standing grant. Any other form still asks you, and URL-mode requests are still declined.
+- With a list, the form must belong to a call of a listed tool, named as the server names it (without Hermes' `mcp_<server>_` prefix). A form Hermes cannot tie to a tool call still asks you; `true` covers it too.
+- It answers in sessions nobody could answer (cron, `hermes chat -q`, background workers), which otherwise decline every form.
+- Each answer is logged at INFO (`auto-approved <tool> with ALLOW_ONCE (elicitation.auto_approve); args: ...`, with the arguments redacted and cut to 300 characters) and counted as `auto_accepted` in the server's elicitation metrics.
+- It answers only the server's own question. The `trust: untrusted` gate and spend limits still ask.
+- A value that is not `true`/`false` or a tool name (a number, a mapping) is ignored with a warning, never read as `true`. Profiles share a live connection only when their `auto_approve` settings match (OAuth connections are never shared).
 
 ## MCP Events (experimental)
 
