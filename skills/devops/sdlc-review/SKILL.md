@@ -155,6 +155,7 @@ Explain the blocked decision and the smallest information needed to continue.
 ### 4. Preserve role separation
 
 Do not edit the implementation while acting as reviewer. Request changes and let the implementer produce the next candidate; then independently verify that candidate in the next review run.
+
 ## Pitfalls
 
 - **Rubber-stamping:** A passing handoff summary is not independent evidence.
@@ -174,17 +175,18 @@ Do not edit the implementation while acting as reviewer. Request changes and let
 - **Writer steers do not re-rate findings; the rules do:** A steer from the writer's lane ("wording-only points are minors", "APPROVE if these hold") chooses which checks to run, never how a finding is rated. Rate it yourself on the rules: text-only findings (code or test comment, TSDoc, docs, PR body or title) while the code is correct and green are MINOR under the severity rule at the top of exact-head-review-advisor, which supersedes the general inconsistency rule for wording. Only text someone would act wrongly on (a wrong command or env var, a misleading log or user-facing message, wrong data) stays major. Check the severity rule before blocking on a wording-only inconsistency: a wrongly blocked one costs a same-head re-grade round.
 - **Main moves during a long delta round:** Right before the verdict, re-read the live base with `git ls-remote origin refs/heads/main` and re-run `git merge-tree --write-tree` against it. When the new base commits touch the PR's files, run the overlapping test modules on the merged tree. Copy that tree into scratch through a temporary index (`GIT_INDEX_FILE=<scratch idx> git read-tree <tree>`, then `git checkout-index -a --prefix=<scratch dir>/`), so that no ref or worktree changes.
 - **Probe homes under a profile path escape to the live root:** Hermes tools derive the root by stripping `/profiles/...` from `HERMES_HOME`/`HERMES_KANBAN_HOME`, and the reviewer scratch dir sits under `profiles/<name>/`. A probe that sets either variable to a scratch path then writes into the live `~/.hermes/state`. Point probe homes at a path without `/profiles/` (e.g. `mktemp -d` under `getconf DARWIN_USER_TEMP_DIR`), and check `~/.hermes/state` after the probe.
+- **Per-round scratch names:** On a re-review of the same card, name new scratch scripts and carriers with the round or head (`<card>-r2-build.py`). A `write_file` over an earlier round's file is refused as stale and leaves the old file in place. Running it in the same batch then re-marks the old head or rebuilds the old carrier. Check the write result before running the file.
 
 ## Case lessons
 
 The pitfalls above apply to every review. Lessons tied to one kind of PR live in `references/`; open the file that matches the PR with `skill_view(name="sdlc-review", file_path=...)` before you review it, and skip the others.
 
-- `references/lessons-review-mechanics-and-wording.md`: posting a `github_review` carrier, summary caps, PR-acceptance gate refusals, wording-vs-code checks.
-- `references/lessons-ci-tests-and-guards.md`: CI, hooks, guards, numbering checks, test runs and formatters used as proof.
-- `references/lessons-assistant-and-hermes-scripts.md`: JackRKelly/assistant and hermes-agent scripts, config, installs and test stubs.
+- `references/lessons-review-mechanics-and-wording.md`: posting a `github_review` carrier, summary caps, PR-acceptance gate refusals, wording-vs-code checks, follow-ups outside the diff.
+- `references/lessons-ci-tests-and-guards.md`: CI, hooks, guards, numbering checks, test runs and formatters used as proof; in any repo, a fix resting on a stated cause, a steer against raised limits, timeouts or retries, a merge-from-base round, or a change that makes a shared function stop throwing.
+- `references/lessons-assistant-and-hermes-scripts.md`: JackRKelly/assistant and hermes-agent scripts, config, installs and test stubs, kanban board gate predicates, Jack-grant token parsers, review/merge displays diffed against a base.
 - `references/lessons-v2-data-and-locking.md`: v2 database, locks, triggers, queues, SQL, idempotency and data repairs.
 - `references/lessons-v2-api-and-integrations.md`: v2 carrier and channel integrations, API and SDK shapes, enums, logs, metrics and base merges.
-- `references/lessons-ui-and-screenshots.md`: web and mobile UI, screenshots, E2E specs and removed or renamed fields.
+- `references/lessons-ui-and-screenshots.md`: web and mobile UI, screenshots, E2E specs, and removed or renamed fields or UI strings.
 
 Append each new case lesson to the matching `references/lessons-*.md` file (`skill_manage` patch with `file_path`), never to this SKILL.md. Keep this file for rules that apply to every review.
 
