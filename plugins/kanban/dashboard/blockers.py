@@ -23,8 +23,8 @@ _PR = re.compile(
     rf"https?://github\.com/(?P<url_repo>{_REPO})/pull/(?P<url_num>\d+)\S*"
     rf"|(?<![\w./-])(?P<repo>{_REPO})#(?P<num>\d+)"
     rf"|(?<![\w./-])(?P<short>{'|'.join(map(re.escape, _SHORT_REPOS))})#(?P<short_num>\d+)"
-    # Bare `#n` defaults to the main repo only when no name precedes it.
-    r"|(?<![\w-])#(?P<bare_num>\d+)"
+    # Both `PR#n` and bare `#n` default to the main repo.
+    r"|(?<![\w-])(?i:pr)?#(?P<bare_num>\d+)"
 )
 _CARD = re.compile(r"\bt_[a-zA-Z0-9]{8}\b")
 
@@ -65,6 +65,7 @@ def sanitize(text, titles=None):
     """Only substitute already cleaned titles; cyclic title references terminate here."""
     text = re.sub(r'\[[^\]]*(?:\]|$)|`|\b[\w.-]+=(?:"[^"]*"|\S*)', " ", text)
     text = re.sub(r"https?://mail\.google\.com/\S*", "email draft", text)
+    text = re.sub(r"[\w.%+'-]{1,64}@[\w-]+(?:\.[\w-]+)+", "(email)", text)
     text = _PR.sub(lambda m: _pr(m)[0], text)
     text = re.sub(
         # The last branch drops 16-hex mail thread ids; the digit lookahead spares words.
@@ -158,7 +159,8 @@ def _classify(row, reason, parents, titles, pr, run, now):
     if row["status"] == "blocked" and "[needs-attention" in reason:
         failure = "Needs attention"
     ci = "WAKE_WHEN=ci:" in reason
-    release = re.search(
+    # A release mentioned in the wake instructions isn't the triggering event.
+    release = "WAKE_WHEN=done:" not in reason and re.search(
         r"WAKE_WHEN=merged:|release PR\b|release\b.*?(?:main|prod)",
         reason,
         re.IGNORECASE,
@@ -308,7 +310,7 @@ def read_blockers(conn, board):
     rows = {
         r["id"]: r
         for r in conn.execute("""
-        SELECT t.id,t.status,t.title,t.assignee,t.block_kind,t.consecutive_failures,t.last_failure_error,
+        SELECT t.id,t.status,t.title,t.assignee,t.block_kind,t.consecutive_failures,
                e.id AS event_id,coalesce(e.created_at,t.created_at) AS since,
                CASE WHEN t.status IN ('blocked','scheduled') AND json_valid(e.payload)
                     THEN json_extract(e.payload,'$.reason') END AS reason

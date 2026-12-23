@@ -124,6 +124,18 @@ def test_endpoint_read_only(db):
         ("scheduled", "mobile freeze", "Holds", "freeze"),
         ("scheduled", "WAKE_WHEN=done:t_12345678", "Waiting on another card", "Parent"),
         (
+            "scheduled",
+            "WAKE_WHEN=done:t_12345678 On wake: confirm merge + prod release",
+            "Waiting on another card",
+            "Parent",
+        ),
+        (
+            "scheduled",
+            "WAKE_WHEN=done:t_12345678 On wake: confirm release to prod",
+            "Waiting on another card",
+            "Parent",
+        ),
+        (
             "blocked",
             "[captain:dependency] t_12345678",
             "Waiting on another card",
@@ -213,6 +225,8 @@ def test_run_and_pr_links(db):
             "https://github.com/cybership-io/v2/pull/5404",
         ),
         ("Merge #77 first", "#77", "https://github.com/cybership-io/v2/pull/77"),
+        ("Merge PR#77 first", "#77", "https://github.com/cybership-io/v2/pull/77"),
+        ("Merge pR#77 first", "#77", "https://github.com/cybership-io/v2/pull/77"),
     ],
 )
 def test_pr_reference_keeps_the_named_repo(db, reason, label, url):
@@ -264,6 +278,11 @@ def test_stale_failure_error_does_not_hide_a_human_wait(db):
 def test_fresh_ready_card_is_not_other(db):
     insert(db, "fresh", "ready")
     assert read(db)["fresh"]["group"] == "Ready to start"
+
+
+def test_free_text_reason_redacts_email_addresses(db):
+    insert(db, "mail", "blocked", "Ask a.b+ops@example.org, cc team@sub.example.com.")
+    assert read(db)["mail"]["reason"] == "Ask (email), cc (email)."
 
 
 def test_sanitize_drops_mail_thread_ids():
