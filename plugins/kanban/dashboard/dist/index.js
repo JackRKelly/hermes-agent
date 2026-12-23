@@ -715,7 +715,209 @@
   // Root page
   // -------------------------------------------------------------------------
 
+  // Blocking view: mount instead of the grid so no editing or dispatch actions run.
+  const waitColors = { todo: 'var(--color-muted-foreground)', scheduled: '#4887d6', blocked: 'var(--color-destructive)', triage: '#b47dd6', ready: '#d4a335', running: '#3fb97d' };
+  const waitLabel = { todo: 'To do', scheduled: 'Scheduled', blocked: 'Blocked', triage: 'Triage', ready: 'Ready', running: 'Running' };
+  const impact = n => `Blocks ${n} card${n === 1 ? '' : 's'}`;
+
+  function boardHref(taskId) {
+    const url = new URL(location.href);
+    url.searchParams.delete('view');
+    url.searchParams.set('task', taskId);
+    return url.pathname + url.search + url.hash;
+  }
+
+  function BlockingPage() {
+    const [board, setBoard] = useState(initialBoard);
+    const [boards, setBoards] = useState([]);
+    const [selected, open] = useState(readTaskParam);
+    const [data, setData] = useState(null);
+    const [error, setError] = useState(false);
+    const [refresh, reload] = useState(0);
+    useEffect(() => { writeTaskParam(selected); }, [selected]);
+    useEffect(() => {
+      let active = true;
+      setError(false);
+      SDK.fetchJSON(withBoard(`${API}/boards`, board)).then(result => {
+        if (!active) return;
+        setBoards(result.boards);
+        const slug = board || result.current || 'default';
+        if (!board) { setBoard(slug); return; }
+        if (slug !== 'default' && !result.boards.some(b => b.slug === slug)) {
+          switchTo('default'); return;
+        }
+        syncBoardParam(slug);
+        return SDK.fetchJSON(withBoard(`${API}/blockers`, slug)).then(value => {
+          if (active) setData(value);
+        });
+      }).catch(() => { if (active) setError(true); });
+      return () => { active = false; };
+    }, [board, refresh]);
+    function switchTo(slug) {
+      setData(null); open(null); writeSelectedBoard(slug); setBoard(slug);
+    }
+    return h('div', { className: 'hermes-kanban kb-waits' },
+      h(BoardSwitcher, { board, boardList: boards, onSwitch: switchTo, readOnly: true }),
+      h('div', { className: 'kb-line' }, h('h2', null, 'Blocker summary'),
+        h('button', { onClick: () => reload(n => n + 1) }, 'Refresh')),
+      error ? h('p', { role: 'alert' }, 'Could not load this board. Try refreshing or choose another board.') :
+        data ? h(WaitSummary, { data, open, selected }) : h('p', null, 'Loading cards…'));
+  }
+
+  function WaitSummary({ data, open, selected }) {
+    const [statuses, setStatuses] = useState([]);
+    const [owner, setOwner] = useState('');
+    const [wide, setWide] = useState(() => matchMedia('(min-width: 900px)').matches);
+    useEffect(() => {
+      const query = matchMedia('(min-width: 900px)');
+      const update = () => setWide(query.matches);
+      query.addEventListener('change', update);
+      return () => query.removeEventListener('change', update);
+    }, []);
+    const all = Object.values(data.cards);
+    const owners = Array.from(new Set(all.map(c => c.assignee))).sort();
+    // Running cards stay as graph context, so a status filter never cuts the chain.
+    const visible = all.filter(c => (!owner || owner === c.assignee) && (!statuses.length || c.status === 'running' || statuses.includes(c.status)));
+    const groups = new Map();
+    for (const card of visible.sort((a,b) => b.radius - a.radius || a.title.localeCompare(b.title))) {
+      if (card.status === 'running') continue; // Graph context only.
+      if (!groups.has(card.group)) groups.set(card.group, { name: card.group, cards: [], total: 0 });
+      const group = groups.get(card.group);
+      group.cards.push(card);
+      group.total += card.radius;
+    }
+    const current = data.cards[selected];
+    return h(React.Fragment, null,
+      h('div', { className: 'kb-filters' },
+        Object.keys(waitColors).filter(s => s !== 'running').map(s => h('button', {
+          key: s, 'aria-pressed': statuses.includes(s),
+          onClick: () => setStatuses(statuses.includes(s) ? statuses.filter(x => x !== s) : statuses.concat(s)),
+        }, h('i', { style: { background: waitColors[s] } }), waitLabel[s])),
+        h('select', { value: owner, 'aria-label': 'Assignee', onChange: e => setOwner(e.target.value) },
+          h('option', { value: '' }, 'All assignees'), owners.map(o => h('option', { key: o }, o)))),
+      !groups.size ? h('p', null, 'No waiting cards match.') :
+        h('small', null, 'Totals add up each card’s impact. Shared dependencies can count more than once.'),
+      h('div', null, Array.from(groups.values()).sort((a,b) => b.total - a.total).map(group =>
+        h(WaitGroup, { key: group.name, group, data, open }))),
+      wide && h(WaitGraph, { visible, data, open }),
+      selected && h(TaskDrawer, { taskId: selected, readOnly: true, onClose: () => open(null) },
+        h('div', { className: 'hermes-kanban-drawer-body' }, current ? h(React.Fragment, null,
+          h('h2', null, current.title), h('p', null, current.group),
+          h(WaitCard, { card: current, data, open, detail: true }),
+          // Navigation only: the board view carries the full card and its controls.
+          h('p', { className: 'kb-open' }, h('a', { href: boardHref(selected) }, 'Open on board')),
+          data.edges.filter(([,b]) => b === selected).map(([a]) => h('button', { key: a, onClick: () => open(a) }, 'Parent: ', data.cards[a].title))) : 'This card is no longer in the summary.')));
+  }
+
+  function WaitGroup({ group, open, data }) {
+    // Don't mount hundreds of rows for closed groups.
+    const [expanded, expand] = useState(false);
+    return h('section', { className: 'kb-group' },
+      h('button', { className: 'kb-line', 'aria-expanded': expanded, onClick: () => expand(!expanded) },
+        h('span', null, expanded ? '▾ ' : '▸ ', group.name, h('strong', null, group.cards.length)),
+        h('small', null, `${group.total.toLocaleString()} downstream`)),
+      expanded && group.cards.map(card => h(WaitCard, { key: card.id, card, open, data })));
+  }
+
+  function WaitCard({ card, open, data, detail }) {
+    const [expanded, expand] = useState(false);
+    const behind = new Set();
+    if (expanded || detail) {
+      // Visit each downstream card just once, even in diamonds or cycles.
+      const children = new Map();
+      for (const [a,b] of data.edges) {
+        if (!children.has(a)) children.set(a, []);
+        children.get(a).push(b);
+      }
+      behind.add(card.id);
+      for (const id of behind) for (const child of children.get(id) || []) behind.add(child);
+      behind.delete(card.id);
+    }
+    return h('div', { className: 'kb-row' },
+      h(detail ? 'div' : 'button', detail ? {} : { onClick: () => open(card.id) },
+        !detail && h('b', null, card.title), h('span', null, card.reason),
+        h('small', null, waitLabel[card.status], ' · ', card.assignee)),
+      h('div', { className: 'kb-links' }, card.links.map(link => h('a', { key: link.url, href: link.url }, link.label)),
+        card.radius && !detail ? h('button', { 'aria-expanded': expanded, onClick: () => expand(!expanded) }, impact(card.radius), expanded ? ' ▴' : ' ▾') : h('small', null, impact(card.radius))),
+      Array.from(behind, id => h('button', { key: id, className: 'kb-child', onClick: () => open(id) }, '↳ ', data.cards[id].title)));
+  }
+
+  function WaitGraph({ visible, data, open }) {
+    const [limit, setLimit] = useState(3);
+    const ids = new Set(visible.map(c => c.id));
+    const parts = new Map();
+    for (const [a,b] of data.edges) {
+      if (!ids.has(a) || !ids.has(b)) continue;
+      const index = data.cards[a].component;
+      if (!parts.has(index)) parts.set(index, { nodes: new Set(), edges: [] });
+      const part = parts.get(index);
+      part.nodes.add(data.cards[a]).add(data.cards[b]);
+      part.edges.push([a,b]);
+    }
+    const sorted = Array.from(parts.values()).sort((a,b) => b.nodes.size - a.nodes.size);
+    return h('section', { className: 'kb-graph' }, h('h2', null, 'Dependency graph'),
+      h('p', null, 'Arrows point to cards that wait. Rings mark the first blockers.'),
+      h('div', { className: 'kb-filters' }, Object.keys(waitColors).map(s => h('span', { key: s },
+        h('i', { style: { background: waitColors[s] } }), waitLabel[s]))),
+      !sorted.length && 'No links between these cards.',
+      sorted.slice(0,limit).map(part => h(WaitPart, { key: part.edges[0][0], part, open })),
+      sorted.length > limit && h('button', { onClick: () => setLimit(limit + 3) }, 'Show more'));
+  }
+
+  function WaitPart({ part, open }) {
+    const nodes = Array.from(part.nodes).sort((a,b) => a.layer - b.layer || a.order - b.order);
+    const positions = new Map();
+    const counts = new Map();
+    // Compact empty slots after filtering, preserving server layer and order.
+    for (const c of nodes) counts.set(c.layer, (counts.get(c.layer) || 0) + 1);
+    const rows = Math.max(...counts.values());
+    let column = -1, row = 0, previous;
+    for (const c of nodes) {
+      if (previous !== c.layer) { previous = c.layer; column++; row = 0; }
+      positions.set(c.id, [110 + column * 242, 50 + 90 * (row++ + (rows - counts.get(c.layer)) / 2)]);
+    }
+    const marker = 'kb-arrow-' + nodes[0].component;
+    return h('div', { className: 'kb-scroll', tabIndex: 0 },
+      h('svg', { width: 220 + column * 242, height: rows * 90 + 10 },
+        h('defs', null, h('marker', { id: marker, markerWidth: 7, markerHeight: 7, refX: 6, refY: 3, orient: 'auto' },
+          h('path', { d: 'M0 0L6 3L0 6Z', fill: 'var(--color-muted-foreground)' }))),
+        part.edges.map(([a,b]) => {
+          const [x,y] = positions.get(a), [u,v] = positions.get(b);
+          const d = u > x ? `M${x+88} ${y} C${x+124} ${y} ${u-124} ${v} ${u-90} ${v}` :
+            `M${x} ${y-28} C${x} ${y-50} ${u-50} ${v-50} ${u-50} ${v-30}`;
+          return h('path', { key: a+b, d, markerEnd: `url(#${marker})`, fill: 'none', stroke: 'var(--color-muted-foreground)', strokeWidth: 1.5 });
+        }),
+        nodes.map(c => {
+          const [x,y] = positions.get(c.id);
+          const label = `${c.title} · ${waitLabel[c.status]} · ${impact(c.radius)}`;
+          return h('g', { key: c.id, transform: `translate(${x},${y})`, role: 'button', tabIndex: 0,
+            'aria-label': label, onClick: () => open(c.id), onKeyDown: e => { if (e.key === 'Enter') open(c.id); },
+            style: { color: waitColors[c.status] } }, h('title', null, label),
+            c.root && h('rect', { x: -99, y: -36, width: 198, height: 72, rx: 14, strokeWidth: 2, fill: 'none' }),
+            h('rect', { x: -88, y: -28, width: 176, height: 56, rx: 9 }),
+            h('text', { y: -4 }, c.title.length > 23 ? c.title.slice(0,22)+'…' : c.title),
+            h('text', { y: 15 }, c.root ? impact(c.radius) : waitLabel[c.status]));
+        })));
+  }
+
   function KanbanPage() {
+    const [blocking, setBlocking] = useState(() => new URLSearchParams(location.search).get("view") === "blocking");
+    function changeView(next) {
+      const url = new URL(location.href);
+      if (next) url.searchParams.set("view", "blocking");
+      else url.searchParams.delete("view");
+      history.replaceState(history.state, "", url);
+      setBlocking(next);
+    }
+    return h(ErrorBoundary, null,
+      h("nav", { className: "kb-tabs", "aria-label": "Kanban view" },
+        ["Board", "What's blocking what"].map((label, i) => h("button", {
+          key: label, "aria-pressed": blocking === !!i, onClick: () => changeView(!!i),
+        }, label))),
+      h(blocking ? BlockingPage : ColumnPage));
+  }
+
+  function ColumnPage() {
     const { t } = useI18n();
     const kanbanDialogs = useKanbanDialogs(t);
     const [board, setBoard] = useState(initialBoard);
@@ -2241,7 +2443,7 @@
     // OR when any non-default board exists.
     const totalAcrossAllBoards = list.reduce(function (n, b) { return n + (b.total || 0); }, 0);
     const shouldShow = hasMultipleBoards || totalAcrossAllBoards > 0;
-    if (!shouldShow) {
+    if (!shouldShow && !props.readOnly) {
       return h("div", {
         className: "hermes-kanban-boardswitcher-compact",
         title: tx(t, "boardSwitcherHint", "Boards let you separate unrelated streams of work"),
@@ -2284,10 +2486,11 @@
             ),
             h("span", { className: "text-xs text-muted-foreground" },
               `${currentTotal || 0} task${currentTotal === 1 ? "" : "s"}`),
-            h(BoardProjectBadge, { board: current, onUnbind: props.onUnbindProject }),
+            !props.readOnly && h(BoardProjectBadge, { board: current, onUnbind: props.onUnbindProject }),
           ),
         ),
         h("div", { className: "flex-1" }),
+        !props.readOnly && h(React.Fragment, null,
         h(DocsLink, null),
         h(Button, {
           onClick: props.onSettingsClick,
@@ -2328,6 +2531,7 @@
             title: tx(t, "archiveBoardTitle", "Archive this board"),
           }, tx(t, "archive", "Archive"))
           : null,
+        ),
       ),
     );
   }
@@ -3722,8 +3926,8 @@
     // Reload when the WS stream reports new events for this task id
     // (completion, block, crash, etc. — anything that'd make the drawer
     // show stale data if we only loaded on mount).
-    useEffect(function () { load(); }, [load, props.eventTick]);
-    useEffect(function () { loadHomeChannels(); }, [loadHomeChannels]);
+    useEffect(function () { if (!props.readOnly) load(); }, [load, props.eventTick, props.readOnly]);
+    useEffect(function () { if (!props.readOnly) loadHomeChannels(); }, [loadHomeChannels, props.readOnly]);
     useEffect(function () {
       function onKey(e) { if (e.key === "Escape" && !editing) props.onClose(); }
       window.addEventListener("keydown", onKey);
@@ -3967,7 +4171,7 @@
         onClick: function (e) { e.stopPropagation(); },
       },
         h("div", { className: "hermes-kanban-drawer-head" },
-          h("span", { className: "text-xs text-muted-foreground" }, props.taskId),
+          h("span", { className: "text-xs text-muted-foreground" }, props.readOnly ? "Card details" : props.taskId),
           h("button", {
             type: "button",
             onClick: props.onClose,
@@ -3975,7 +4179,7 @@
             title: tx(t, "close", "Close (Esc)"),
           }, "×"),
         ),
-        loading ? h("div", { className: "p-4 text-sm text-muted-foreground" },
+        props.readOnly ? props.children : loading ? h("div", { className: "p-4 text-sm text-muted-foreground" },
           tx(t, "loadingDetail", "Loading…")) :
         err ? h("div", { className: "p-4 text-sm text-destructive" }, err) :
         data ? h(TaskDetail, {
