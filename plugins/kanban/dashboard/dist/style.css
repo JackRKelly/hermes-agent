@@ -1635,3 +1635,49 @@
 .hermes-kanban-trash-label {
   font-weight: 500;
 }
+
+/* What's blocking what */
+.kb-tabs, .kb-filters, .kb-line, .kb-links {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+}
+.kb-tabs { margin-bottom: 14px; }
+.kb-tabs button, .kb-waits button, .kb-waits select {
+  border: 1px solid var(--color-border); border-radius: 8px; padding: 7px 12px;
+  font-size: 14px; cursor: pointer; color: inherit; background: var(--color-card);
+}
+.kb-tabs button[aria-pressed=true], .kb-filters button[aria-pressed=true] {
+  background: var(--color-primary); color: var(--color-primary-foreground);
+}
+.kb-waits { display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; }
+.kb-waits h2 { font-size: 19px; font-weight: 650; }
+.kb-line { justify-content: space-between; }
+.kb-waits small, .kb-graph p { color: var(--color-muted-foreground); font-size: 13px; }
+.kb-filters i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
+.kb-filters select { max-width: 100%; margin-left: auto; }
+.kb-group { margin-bottom: 5px; }
+.kb-group .kb-line { width: 100%; padding: 12px; font-weight: 600; text-align: left; flex-wrap: nowrap; }
+.kb-line small { white-space: nowrap; font-weight: 500; }
+.kb-line strong { display: inline-block; padding: 1px 8px; background: var(--color-muted); border-radius: 15px; font-size: 13px; margin-left: 6px; }
+.kb-waits button:hover, .kb-tabs button:hover { border-color: var(--color-ring); }
+.kb-row { display: grid; padding: 10px 12px; gap: 6px; border-bottom: 1px solid var(--color-border); overflow-wrap: anywhere; }
+.kb-row > button { background: transparent; text-align: left; padding: 4px; border-color: transparent; }
+.kb-row span, .kb-row small { display: block; }
+.kb-links a { color: var(--color-foreground); text-decoration: underline; text-underline-offset: 3px; }
+.kb-links > :last-child { margin-left: auto; }
+.kb-row .kb-child { padding-left: 20px; }
+.kb-graph .kb-filters { gap: 16px; font-size: 13px; margin: 12px 0; }
+.kb-scroll { max-height: 55vh; overflow: auto; border-radius: 10px; margin-bottom: 12px; border: 1px solid var(--color-border); background: var(--color-card); }
+.kb-scroll svg { display: block; max-width: none; }
+.kb-scroll g { cursor: pointer; }
+.kb-scroll rect { stroke: currentColor; }
+.kb-scroll rect:last-of-type { fill: color-mix(in srgb, currentColor 12%, var(--color-card)); }
+.kb-scroll g:is(:hover,:focus) rect { stroke-width: 3; }
+.kb-scroll text { font-size: 12px; text-anchor: middle; fill: var(--color-foreground); }
+.kb-scroll text:first-of-type { font-weight: 600; }
+@media (max-width: 899px) {
+  .kb-filters select { margin-left: 0; }
+  .kb-waits .hermes-kanban-boardswitcher-inner .flex { min-width: 0; flex-wrap: wrap; }
+  .kb-waits .hermes-kanban-boardswitcher-inner select { min-width: 0; max-width: 100%; }
+  .kb-waits .kb-line { padding-inline: 8px; }
+  .kb-waits .kb-line small { font-size: 12px; }
+}

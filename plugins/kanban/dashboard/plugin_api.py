@@ -25,7 +25,7 @@ from typing import Any, Callable, Iterator, Optional
 
 from fastapi import (
     APIRouter, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect, status as http_status)
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from hermes_cli import kanban_db
@@ -389,6 +389,28 @@ def get_board(
 
 
 _read_board = coalesced_read(get_board)
+
+
+def get_blockers(board: str):
+    from plugins.kanban.dashboard.blockers import read_blockers
+
+    slug = _resolve_board(board) or kanban_db.DEFAULT_BOARD
+    path = kanban_db.kanban_db_path(board=slug)
+    if not path.exists():
+        return {"cards": {}, "edges": []}
+    # Unlike _board_conn, never create, migrate or repair a DB on this read.
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        return read_blockers(conn, slug)
+
+
+_read_blockers = coalesced_read(get_blockers)
+
+
+@router.get("/blockers")
+async def get_blockers_endpoint(board: Optional[str] = _BOARD_Q):
+    return JSONResponse(await _read_blockers(board=board or kanban_db.get_current_board()))
 
 
 @router.get("/board")
