@@ -1664,6 +1664,7 @@
 .kb-row span, .kb-row small { display: block; }
 .kb-links a { color: var(--color-foreground); text-decoration: underline; text-underline-offset: 3px; }
 .kb-links > :last-child { margin-left: auto; }
+.kb-open a { color: var(--color-foreground); text-decoration: underline; text-underline-offset: 3px; }
 .kb-row .kb-child { padding-left: 20px; }
 .kb-graph .kb-filters { gap: 16px; font-size: 13px; margin: 12px 0; }
 .kb-scroll { max-height: 55vh; overflow: auto; border-radius: 10px; margin-bottom: 12px; border: 1px solid var(--color-border); background: var(--color-card); }

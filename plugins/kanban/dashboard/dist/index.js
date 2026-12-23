@@ -720,6 +720,13 @@
   const waitLabel = { todo: 'To do', scheduled: 'Scheduled', blocked: 'Blocked', triage: 'Triage', ready: 'Ready', running: 'Running' };
   const impact = n => `Blocks ${n} card${n === 1 ? '' : 's'}`;
 
+  function boardHref(taskId) {
+    const url = new URL(location.href);
+    url.searchParams.delete('view');
+    url.searchParams.set('task', taskId);
+    return url.pathname + url.search + url.hash;
+  }
+
   function BlockingPage() {
     const [board, setBoard] = useState(initialBoard);
     const [boards, setBoards] = useState([]);
@@ -769,7 +776,8 @@
     }, []);
     const all = Object.values(data.cards);
     const owners = Array.from(new Set(all.map(c => c.assignee))).sort();
-    const visible = all.filter(c => (!owner || owner === c.assignee) && (!statuses.length || statuses.includes(c.status)));
+    // Running cards stay as graph context, so a status filter never cuts the chain.
+    const visible = all.filter(c => (!owner || owner === c.assignee) && (!statuses.length || c.status === 'running' || statuses.includes(c.status)));
     const groups = new Map();
     for (const card of visible.sort((a,b) => b.radius - a.radius || a.title.localeCompare(b.title))) {
       if (card.status === 'running') continue; // Graph context only.
@@ -796,6 +804,8 @@
         h('div', { className: 'hermes-kanban-drawer-body' }, current ? h(React.Fragment, null,
           h('h2', null, current.title), h('p', null, current.group),
           h(WaitCard, { card: current, data, open, detail: true }),
+          // Navigation only: the board view carries the full card and its controls.
+          h('p', { className: 'kb-open' }, h('a', { href: boardHref(selected) }, 'Open on board')),
           data.edges.filter(([,b]) => b === selected).map(([a]) => h('button', { key: a, onClick: () => open(a) }, 'Parent: ', data.cards[a].title))) : 'This card is no longer in the summary.')));
   }
 

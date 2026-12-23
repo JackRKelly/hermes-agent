@@ -5,21 +5,58 @@ import re
 import time
 from collections import Counter, defaultdict, deque
 from datetime import datetime
+from typing import TypedDict
 from urllib.parse import quote
 
 from hermes_platform.host.facts import os_family
 
 _DEFAULT_REPO = "cybership-io/v2"
 _REPO = r"[\w.-]{1,100}/[\w.-]{1,100}"
+# Short names card text uses for the repos on this board. An unknown `name#n`
+# stays plain text instead of being guessed as the default repo.
+_SHORT_REPOS = {
+    "v2": _DEFAULT_REPO,
+    "assistant": "JackRKelly/assistant",
+    "hermes-agent": "JackRKelly/hermes-agent",
+}
 _PR = re.compile(
-    rf"(?:https?://github\.com/({_REPO})/pull/(\d+)\S*|(?:(?<![\w./-])({_REPO}))?#(\d+))"
+    rf"https?://github\.com/(?P<url_repo>{_REPO})/pull/(?P<url_num>\d+)\S*"
+    rf"|(?<![\w./-])(?P<repo>{_REPO})#(?P<num>\d+)"
+    rf"|(?<![\w./-])(?P<short>{'|'.join(map(re.escape, _SHORT_REPOS))})#(?P<short_num>\d+)"
+    # Bare `#n` defaults to the main repo only when no name precedes it.
+    r"|(?<![\w-])#(?P<bare_num>\d+)"
 )
 _CARD = re.compile(r"\bt_[a-zA-Z0-9]{8}\b")
 
 
+class _CardBase(TypedDict):
+    id: str
+    title: str
+    assignee: str
+    status: str
+    group: str
+    reason: str
+    links: list[dict[str, str]]
+
+
+class BlockerCard(_CardBase, total=False):
+    """One card as the dashboard JS reads it; layout keys come from `_layout`."""
+
+    radius: int
+    root: bool
+    component: int
+    layer: int
+    order: int
+
+
 def _pr(match):
-    repo = match[1] or match[3] or _DEFAULT_REPO
-    number = match[2] or match[4]
+    repo = (
+        match["url_repo"]
+        or match["repo"]
+        or _SHORT_REPOS.get(match["short"])
+        or _DEFAULT_REPO
+    )
+    number = match["url_num"] or match["num"] or match["short_num"] or match["bare_num"]
     label = ("" if repo == _DEFAULT_REPO else repo) + "#" + number
     return label, f"https://github.com/{repo}/pull/{number}"
 
@@ -30,7 +67,11 @@ def sanitize(text, titles=None):
     text = re.sub(r"https?://mail\.google\.com/\S*", "email draft", text)
     text = _PR.sub(lambda m: _pr(m)[0], text)
     text = re.sub(
-        r"https?://\S+|(?:~|\$HOME|\.{1,2}|(?<![\w.-]))/\S+|[a-fA-F0-9]{40,}", " ", text
+        # The last branch drops 16-hex mail thread ids; the digit lookahead spares words.
+        r"https?://\S+|(?:~|\$HOME|\.{1,2}|(?<![\w.-]))/\S+|[a-fA-F0-9]{40,}"
+        r"|\b(?=[a-f]*\d)[a-f\d]{16}\b",
+        " ",
+        text,
     )
     text = _CARD.sub(lambda m: (titles or {}).get(m[0], ""), text)
     return " ".join(text.split()).strip(" ,;:·—-")
@@ -111,10 +152,14 @@ def _classify(row, reason, parents, titles, pr, run, now):
     until = _deadline(reason)
     hold = re.search(r"\[hold:([\w-]+)", reason)
     captain = re.search(r"\[captain(?:-op)?:([\w-]+)", reason)
-    failure = (row["consecutive_failures"] or 0) > 0 or row["last_failure_error"]
+    # A stale last_failure_error alone (quota-wall requeues keep one at 0 failures)
+    # must not hide a real wait.
+    failure = (row["consecutive_failures"] or 0) > 0 and "Last attempt failed"
+    if row["status"] == "blocked" and "[needs-attention" in reason:
+        failure = "Needs attention"
     ci = "WAKE_WHEN=ci:" in reason
     release = re.search(
-        r"WAKE_WHEN=merged:|release PR\b|release .*?(?:main|prod)",
+        r"WAKE_WHEN=merged:|release PR\b|release\b.*?(?:main|prod)",
         reason,
         re.IGNORECASE,
     )
@@ -122,7 +167,7 @@ def _classify(row, reason, parents, titles, pr, run, now):
     rules = [
         (
             "Crashed or stuck",
-            failure and "Last attempt failed",
+            failure,
         ),  # Explicit failures override waits.
         (
             "Waiting on Jack",
@@ -173,6 +218,10 @@ def _classify(row, reason, parents, titles, pr, run, now):
             until and "WAKE_WHEN=" not in reason and f"Re-check {until:%b} {until.day}",
         ),  # Date only.
         (
+            "Ready to start",
+            row["status"] == "ready" and "Ready to start",
+        ),  # Fresh ready cards are not blocked, just queued.
+        (
             "Other",
             sanitize(reason, titles)
             or {
@@ -185,7 +234,7 @@ def _classify(row, reason, parents, titles, pr, run, now):
     return next((group, line) for group, line in rules if line)
 
 
-def _card(row, parents, titles, board, now):
+def _card(row, parents, titles, board, now) -> BlockerCard:
     reason = str(row["reason"] or "")
     run = re.search(rf"WAKE_WHEN=run:(?:({_REPO})/)?(\d+)", reason)
     links = _references(reason + " " + row["title"], run)
@@ -197,7 +246,7 @@ def _card(row, parents, titles, board, now):
         links["Action Items"] = "/action-items?i=" + quote(
             f"{board}:{key}@{row['event_id']}"
         )
-    return dict(
+    return BlockerCard(
         id=key,
         title=(
             sanitize(row["title"], titles)

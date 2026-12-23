@@ -183,6 +183,97 @@ def test_run_and_pr_links(db):
     )
 
 
+@pytest.mark.parametrize(
+    "reason,label,url",
+    [
+        # Reason shapes copied from live cards, with ids and hashes made up.
+        (
+            "tip 563dfead; waits for the bot body editor install (assistant#1107), then TL;DR",
+            "JackRKelly/assistant#1107",
+            "https://github.com/JackRKelly/assistant/pull/1107",
+        ),
+        (
+            "[captain:apply-triage] 1 CLI op: its work is done: assistant#1202 merged b4872492",
+            "JackRKelly/assistant#1202",
+            "https://github.com/JackRKelly/assistant/pull/1202",
+        ),
+        (
+            "WAKE_WHEN=merged:JackRKelly/assistant#1220",
+            "JackRKelly/assistant#1220",
+            "https://github.com/JackRKelly/assistant/pull/1220",
+        ),
+        (
+            "waiting on hermes-agent#130 review",
+            "JackRKelly/hermes-agent#130",
+            "https://github.com/JackRKelly/hermes-agent/pull/130",
+        ),
+        (
+            "Merge after v2#5404 lands",
+            "#5404",
+            "https://github.com/cybership-io/v2/pull/5404",
+        ),
+        ("Merge #77 first", "#77", "https://github.com/cybership-io/v2/pull/77"),
+    ],
+)
+def test_pr_reference_keeps_the_named_repo(db, reason, label, url):
+    insert(db, "ref", "scheduled", reason)
+    card = read(db)["ref"]
+    assert [(link["label"], link["url"]) for link in card["links"]] == [(label, url)]
+
+
+def test_unknown_short_repo_is_not_linked(db):
+    insert(db, "ref", "scheduled", "see widgets#12 and (#5)")
+    card = read(db)["ref"]
+    assert [link["label"] for link in card["links"]] == ["#5"]
+    assert "widgets#12" in card["reason"]
+
+
+def test_headline_uses_the_named_repo(db):
+    insert(db, "ref", "blocked", "[awaiting-approval:merge] assistant#1202")
+    insert(db, "ci", "scheduled", "WAKE_WHEN=ci:hermes-agent#130@" + "a" * 40)
+    cards = read(db)
+    assert cards["ref"]["reason"] == "Merge PR JackRKelly/assistant#1202"
+    assert cards["ci"]["reason"] == "Checks for JackRKelly/hermes-agent#130"
+
+
+def test_release_without_pr_is_a_release_wait(db):
+    insert(
+        db,
+        "rel",
+        "blocked",
+        "Waiting for release: merge tip not on staging or main",
+    )
+    assert read(db)["rel"]["group"] == "Waiting on a merge or release"
+
+
+def test_stale_failure_error_does_not_hide_a_human_wait(db):
+    insert(
+        db,
+        "quota",
+        "blocked",
+        "[needs-jack:decision]",
+        consecutive_failures=0,
+        last_failure_error="rate limit reached; retry after the quota window",
+    )
+    insert(db, "broken", "ready", "", consecutive_failures=2)
+    cards = read(db)
+    assert cards["quota"]["group"] == "Waiting on Jack"
+    assert cards["broken"]["group"] == "Crashed or stuck"
+
+
+def test_fresh_ready_card_is_not_other(db):
+    insert(db, "fresh", "ready")
+    assert read(db)["fresh"]["group"] == "Ready to start"
+
+
+def test_sanitize_drops_mail_thread_ids():
+    from plugins.kanban.dashboard.blockers import sanitize
+
+    assert sanitize("reply in 19f3a1c0b7d2e456 now; deadbeefdeadbeef stays") == (
+        "reply in now; deadbeefdeadbeef stays"
+    )
+
+
 def test_sanitize():
     from plugins.kanban.dashboard.blockers import sanitize
 
