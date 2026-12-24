@@ -863,7 +863,7 @@ def _add_worktree(root: Path, target: Path, branch: str) -> None:
                         pipe.close()
             _cleanup_add(root, target, owned)
         except Exception as cleanup:
-            raise RuntimeError(f"{exc}; cleanup failed for {target}: {cleanup}") from exc
+            raise RuntimeError(f"{exc}; cleanup failed for {target}: {cleanup}") from cleanup
         raise
 
 
