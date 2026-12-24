@@ -527,6 +527,9 @@ def _copy_worktree_includes(repo_root: str, wt_path: Path) -> None:
         logger.debug("Error copying .worktreeinclude entries: %s", e)
 
 
+PARALLEL_CHECKOUT = ("-c", "checkout.workers=8", "-c", "checkout.thresholdForParallelism=100")
+
+
 def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str, base_label: str):
     """``git worktree add`` with a local-HEAD retry -> ``(base_ref, base_label)``, or None on failure.
 
@@ -547,7 +550,7 @@ def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str
 
     # checkout.workers parallelizes materialization; older git ignores unknown -c keys.
     try:
-        result = _add(["-c", "checkout.workers=8", "-c", "checkout.thresholdForParallelism=100"])
+        result = _add(PARALLEL_CHECKOUT)
         if result.returncode != 0:
             if base_ref != "HEAD":
                 # A partial fetch can leave the remote ref unusable; never hard-fail on a sync hiccup.
