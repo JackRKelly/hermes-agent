@@ -749,6 +749,20 @@ def _remove_partial(root: Path, target: Path, locked: bool) -> None:
 
 
 def _reuse_worktree(target: Path, root: Path | None = None) -> None:
+    """Return only if ``target`` is safe to hand to a worker; else rebuild it or raise.
+
+    States, checked in order:
+    - not the top of a linked worktree of this repo (a bare directory): raise;
+    - index present and lock is not ``initializing``: healthy, reuse untouched
+      (a worker's uncommitted edits stay);
+    - a live process uses the tree: raise, change nothing;
+    - detached HEAD: raise (no branch owns its commits);
+    - index present, ``initializing`` lock, clean status: unlock and reuse;
+    - no index and every file equals HEAD's (missing is fine): remove and
+      re-add on the same branch;
+    - anything else (edit, untracked, per-worktree refs, check error): raise
+      with the tree unchanged.
+    """
     from hermes_cli.worktree_retention import private_worktree_refs
     from hermes_cli.worktree_sweep import live_process_pids
 
@@ -831,8 +845,10 @@ def _add_worktree(root: Path, target: Path, branch: str) -> None:
     env["LC_ALL"] = "C"  # Git translates the initializing lock reason.
     args = [str(target), branch] if _git_branch_exists(root, branch) else ["-b", branch, str(target), "HEAD"]
     registry = _worktree_registry(str(root))
-    if registry is None or os.path.normcase(os.path.realpath(target)) in registry[0]:
+    if registry is None:
         raise RuntimeError(f"Cannot verify {target} is unregistered")
+    if os.path.normcase(os.path.realpath(target)) in registry[0]:
+        raise RuntimeError(f"{target} is registered but missing; run `git worktree prune` in {root}")
     # Exclusive creation gives only this launch permission to clean up on failure.
     target.mkdir(parents=True)
     owned = target.lstat()
@@ -923,9 +939,11 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
     requested_resolved = requested.resolve(strict=False)
 
     if requested.exists() and _is_linked_worktree_checkout(requested):
-        _reuse_worktree(requested)
         actual_branch = _git_current_branch(requested)
         if actual_branch == branch_name:
+            # Checked only where the tree is really reused: a sibling's unfinished
+            # tree must not fail this task, which falls back to its own below.
+            _reuse_worktree(requested)
             return requested_resolved, actual_branch
         # The requested path is an existing checkout of a DIFFERENT task's
         # branch (decompose children inherit the root's workspace_path
@@ -940,6 +958,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
                 return fallback.resolve(strict=False), branch_name
         # No repo to anchor a fallback on (or the occupied path IS this task's
         # own canonical worktree): keep the legacy reuse rather than fail dispatch.
+        _reuse_worktree(requested)
         return requested_resolved, actual_branch or branch_name
 
     repo_root = _git_toplevel(requested)

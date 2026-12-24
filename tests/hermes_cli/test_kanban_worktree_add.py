@@ -205,3 +205,17 @@ esac
     ws._ensure_git_worktree(repo, target, 'topic')
     assert git(target, 'branch', '--show-current') == 'topic'
     assert git(target, 'status', '--porcelain') == ''
+
+
+def test_sibling_fallback_ignores_unfinished_tree(repo):
+    # A decompose child pointed at another task's broken tree uses its own worktree.
+    parent = repo / '.worktrees' / 'parent'
+    admin = checkout(repo, parent)
+    (admin / 'index').unlink()
+    (parent / 'tracked').write_text('parent edit')
+    task = SimpleNamespace(workspace_path=str(parent), id='child', branch_name='child-branch')
+    child = repo / '.worktrees' / 'child'
+    assert ws._resolve_worktree_workspace(task) == (child, 'child-branch')
+    assert git(child, 'branch', '--show-current') == 'child-branch'
+    assert (parent / 'tracked').read_text() == 'parent edit'
+    assert not (admin / 'index').exists()
