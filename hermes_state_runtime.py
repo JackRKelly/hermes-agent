@@ -221,6 +221,34 @@ def latest_native_envelope(db, *, session_id: str):
 _ANY_HEAD = object()
 
 
+def is_kanban_wake(row) -> bool:
+    """A Kanban push wake (``admit_route_wake``, producer ``kanban-wake``). Read from the stored,
+    gateway-set principal and request id, never from text: a person typing ``[kanban] ...`` is
+    admitted under a ``messaging:`` principal and stays a person."""
+    if not row['principal_id'].startswith('automation:') or not row['request_id'].startswith('['):
+        return False
+    try:
+        identity = json.loads(row['request_id'])
+    except ValueError:
+        return False
+    return isinstance(identity, list) and identity[:1] == ['kanban-wake']
+
+
+def select_queue_head(queued):
+    """The row a FIFO claims next from its *queued* rows (``seq`` order). Strictly the oldest, except
+    that a person's message (``messaging:`` principal) passes the Kanban wakes queued ahead of it:
+    the first row that is not a wake is taken when it is a person's. A wake never passes anything but
+    wakes, and a non-wake automation row ahead of the person keeps its place. The claim and its
+    preclaim read both use this, or the claim's head check never agrees with the read."""
+    first = queued[0] if queued else None
+    if first is None or not is_kanban_wake(first):
+        return first
+    for row in queued[1:]:
+        if not is_kanban_wake(row):
+            return row if row['principal_id'].startswith('messaging:') else first
+    return first
+
+
 def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_ANY_HEAD) -> dict | bool | None:
     """Claim the FIFO head. ``_guard(conn)`` (owner admission gate) raises to refuse inside the
     write transaction, so a drain that began while this waited on the writer still wins.
@@ -241,7 +269,7 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
             raise RuntimeStoreError('unknown_execution')
         if blocked or workers:
             return None
-        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY seq LIMIT 1", (session_id,)).fetchone()
+        row = select_queue_head(conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY seq", (session_id,)).fetchall())
         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
             return False
         if row is None:
