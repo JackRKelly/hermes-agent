@@ -70,6 +70,31 @@ _RESPAWN_BLOCKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Names a launch error quotes. ``\b`` matches at a hyphen, so a card named
+# ``doc-audit-billing`` would otherwise read as a billing error on every pass.
+_QUOTED_COMMAND_RE = re.compile(
+    r"Command\s+'.*?(?= timed out after| returned non-zero exit status| died with|\Z)", re.DOTALL)
+_URL_RE = re.compile(r"\b[a-z][a-z0-9+.\-]*://[^\s'\"]+", re.IGNORECASE)
+# Quoted paths may hold spaces; unquoted ones end at whitespace or a quote.
+_QUOTED_PATH_RE = re.compile(r"(['\"])(?:~/|/)[^'\"]*\1")
+_BARE_PATH_RE = re.compile(r"(?<![\w/.:~\-])(?:~/|/)[^\s'\"]+")
+_QUOTED_SLASH_TOKEN_RE = re.compile(r"(['\"])[^\s'\"]*/[^\s'\"]*\1")
+
+
+def _strip_names_from_error(err: str, workspace_path: Optional[str], branch_name: Optional[str]) -> str:
+    """Drop quoted commands, this card's path/branch, URLs and paths before the blocker search.
+
+    Provider messages (``{'message': 'quota exceeded'}``) and words that merely contain a slash
+    (``billing/quota``) are kept: they are the signal.
+    """
+    err = _QUOTED_COMMAND_RE.sub(" ", err)
+    for literal in sorted(filter(None, (workspace_path, branch_name)), key=len, reverse=True):
+        err = err.replace(literal, " ")
+    for pattern in (_URL_RE, _QUOTED_PATH_RE, _BARE_PATH_RE, _QUOTED_SLASH_TOKEN_RE):
+        err = pattern.sub(" ", err)
+    return err
+
+
 # Within this window a completed run counts as "recent proof"; don't re-spawn.
 _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 
@@ -1619,7 +1644,7 @@ def check_respawn_guard(
     checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
     ``last_failure_error`` that would otherwise park the task forever — that
     path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually), then for the
+    (quota/auth pattern in the error with quoted commands, this card's path/branch, URLs and paths removed; the breaker still trips eventually), then for the
     ready lane only ``"recent_success"`` (completed run within the window, unless
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (this card's own PR in a recent comment; a duplicate PR risk — unless a
@@ -1629,7 +1654,7 @@ def check_respawn_guard(
     passes own those.
     """
     row = conn.execute(
-        "SELECT last_failure_error FROM tasks WHERE id = ?",
+        "SELECT last_failure_error, workspace_path, branch_name FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
@@ -1678,9 +1703,10 @@ def check_respawn_guard(
 
     # 2. Quota / auth blocker: retrying will not help. Judged on the latest ended run's own error: the column
     #    outlives the run that stamped it, so a later handoff or stale run inherited it forever (#119070); the
-    #    column speaks only when no run has ended. Not after a crash, whose text is captured output (#117097).
+    #    column speaks only when no run has ended. Names are stripped first. Not after a crash, whose text is captured output (#117097).
     err = _kb._lossy_text(row["last_failure_error"] if latest_run is None else latest_run["error"])
-    if err and (latest_run is None or latest_run["outcome"] != "crashed") and _RESPAWN_BLOCKER_RE.search(err):
+    if err and (latest_run is None or latest_run["outcome"] != "crashed") and _RESPAWN_BLOCKER_RE.search(
+            _strip_names_from_error(err, row["workspace_path"], row["branch_name"])):
         return "blocker_auth"
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL

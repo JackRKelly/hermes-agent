@@ -95,3 +95,75 @@ def test_quota_failure_after_the_handoff_still_guards(kanban_home):
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET last_failure_error=? WHERE id=?", (quota, tid))
         assert kbd.check_respawn_guard(conn, tid, lane="review") == "blocker_auth"
+
+
+# --- names a launch error quotes must not read as auth/billing -----------------------------------
+
+V2 = "/Users/jack/Code/Cybership/v2"
+BILLING_WT = f"{V2}/.worktrees/doc-audit-billing"
+T54601459 = (
+    f"workspace: Command '['git', '-C', '{V2}', 'worktree', 'add', '{BILLING_WT}', "
+    "'crew/doc-audit-billing']' timed out after 60 seconds"
+)
+LONG_CMD = "workspace: Command '" + ", ".join(f"'--opt-{i}'" for i in range(60)) + ", 'x-billing'"
+
+
+def _guard_after_spawn_failure(conn, error, *, lane="ready", workspace=BILLING_WT, branch="crew/doc-audit-billing"):
+    """Real ended ``spawn_failed`` run on a worktree card; returns the guard verdict."""
+    tid = kb.create_task(
+        conn, title="launch", assignee="builder", workspace_kind="worktree",
+        workspace_path=workspace, branch_name=branch,
+    )
+    kb.claim_task(conn, tid)
+    run = kb.get_task(conn, tid).current_run_id
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE task_runs SET outcome='spawn_failed', status='spawn_failed', ended_at=?, error=? WHERE id=?",
+            (int(time.time()) - 5, error, run),
+        )
+        conn.execute(
+            "UPDATE tasks SET status=?, current_run_id=NULL, claim_lock=NULL, claim_expires=NULL, "
+            "worker_pid=NULL, last_failure_error=? WHERE id=?",
+            ("review" if lane == "review" else "ready", error, tid),
+        )
+    return kbd.check_respawn_guard(conn, tid, lane=lane)
+
+
+@pytest.mark.parametrize("lane", ["review", "ready"])
+def test_quoted_launch_command_with_billing_branch_is_not_a_blocker(kanban_home, lane):
+    with kbc.connect() as conn:
+        assert _guard_after_spawn_failure(conn, T54601459, lane=lane) is None
+
+
+@pytest.mark.parametrize("name,error,workspace,branch", [
+    ("cannot_reuse", f"Cannot reuse worktree {V2}/.worktrees/x-billing: not a git checkout",
+     f"{V2}/.worktrees/x-billing", "crew/x-billing"),
+    ("git_add_failed",
+     f"git worktree add failed for {V2}/.worktrees/x-billing on branch crew/x-billing: Preparing worktree "
+     f"(checking out 'crew/x-billing')\nfatal: 'crew/x-billing' is already used by worktree at "
+     f"'{V2}/.worktrees/other-auth'", f"{V2}/.worktrees/x-billing", "crew/x-billing"),
+    ("cut_at_500", LONG_CMD, f"{V2}/.worktrees/y", "crew/y"),
+    ("slash_free_branch", "git worktree add failed on branch wt-billing: exists", f"{V2}/.worktrees/y", "wt-billing"),
+    ("path_with_space", "Cannot reuse worktree /Users/jack/My Code/v2/.worktrees/x-billing: gone",
+     "/Users/jack/My Code/v2/.worktrees/x-billing", "crew/y"),
+    ("other_cards_quoted_path", "fatal: '/Users/jack/My Code/.worktrees/z-auth' is a worktree",
+     f"{V2}/.worktrees/y", "crew/y"),
+])
+def test_names_in_launch_errors_are_not_blockers(kanban_home, name, error, workspace, branch):
+    with kbc.connect() as conn:
+        assert _guard_after_spawn_failure(conn, error, workspace=workspace, branch=branch) is None
+
+
+@pytest.mark.parametrize("error", [
+    "provider authentication failed",
+    "provider returned 429: quota exceeded",
+    "billing/quota error",
+    "provider error {'message': 'quota exceeded', 'code': 'x'}",
+    'provider error {"error": {"message": "request failed with 403"}}',
+    f"git worktree add failed for {V2}/.worktrees/x on branch crew/x: "
+    "fatal: Authentication failed for 'https://github.com/o/r.git/'",
+    T54601459 + ": fatal: Authentication failed",
+])
+def test_real_auth_and_quota_errors_still_block(kanban_home, error):
+    with kbc.connect() as conn:
+        assert _guard_after_spawn_failure(conn, error, workspace=f"{V2}/.worktrees/x", branch="crew/x") == "blocker_auth"
