@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import time
 import unicodedata
@@ -18,7 +19,9 @@ from typing import Optional
 from typing import TYPE_CHECKING
 import contextlib
 
-from hermes_cli.worktree_ops import release_lsp_clients, remove_worktree_atomically
+from hermes_cli.worktree_ops import (
+    PARALLEL_CHECKOUT, _worktree_registry, release_lsp_clients, remove_worktree_atomically,
+)
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -684,23 +687,209 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
+# 24 v2 launches took 45–59s under disk contention. Launches serialize in
+# the dispatcher tick, so stay well below DEFAULT_CLAIM_TTL_SECONDS (900s).
+WORKTREE_ADD_TIMEOUT = 300
+
+
+def _checked_git(root: Path, *args: str) -> str:
+    result = _git(root, *args, timeout=30)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or f"git {args[0]} failed")
+    return result.stdout.strip()
+
+
+def _check_partial_files(target: Path) -> None:
+    """Without an index, compare present files directly to HEAD, including ignored files."""
+    import hashlib
+
+    # A fresh temporary index and `status` would honor clean filters, ignore
+    # rules and filemode settings. Only allow byte-for-byte Git blobs here.
+    entries = {}
+    for row in _checked_git(target, "ls-tree", "-rz", "HEAD").split("\0"):
+        if row:
+            meta, name = row.split("\t", 1)
+            mode, _, oid = meta.split()
+            entries[name] = mode, oid
+    pending = [target]
+    while pending:
+        for path in pending.pop().iterdir():
+            if path == target / ".git":
+                continue
+            bits = path.lstat().st_mode
+            name = path.relative_to(target).as_posix()
+            if stat.S_ISDIR(bits):
+                if name in entries:
+                    raise RuntimeError(f"directory replaces tracked file {name}")
+                pending.append(path)
+                continue
+            if name not in entries:
+                raise RuntimeError(f"untracked file {name}")
+            mode, oid = entries[name]
+            if stat.S_ISLNK(bits):
+                actual, data = "120000", os.fsencode(os.readlink(path))
+            elif stat.S_ISREG(bits):
+                actual = "100755" if bits & stat.S_IXUSR else "100644"
+                data = path.read_bytes()
+            else:
+                raise RuntimeError(f"unexpected file type {name}")
+            digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", f"blob {len(data)}\0".encode())
+            digest.update(data)
+            if mode != actual or digest.hexdigest() != oid:
+                raise RuntimeError(f"{name} differs from HEAD")
+
+
+def _remove_partial(root: Path, target: Path, locked: bool) -> None:
+    if locked:
+        _checked_git(root, "worktree", "unlock", str(target))
+    # Missing index makes even an untouched partial checkout look dirty.
+    failure = remove_worktree_atomically(str(root), target, force=True, check_in_use=True)
+    if failure:
+        raise RuntimeError(failure)
+
+
+def _reuse_worktree(target: Path, root: Path | None = None) -> None:
+    """Return only if ``target`` is safe to hand to a worker; else rebuild it or raise.
+
+    States, checked in order:
+    - not the top of a linked worktree of this repo (a bare directory): raise;
+    - index present and lock is not ``initializing``: healthy, reuse untouched
+      (a worker's uncommitted edits stay);
+    - a live process uses the tree: raise, change nothing;
+    - detached HEAD: raise (no branch owns its commits);
+    - index present, ``initializing`` lock, clean status: unlock and reuse;
+    - no index and every file equals HEAD's (missing is fine): remove and
+      re-add on the same branch;
+    - anything else (edit, untracked, per-worktree refs, check error): raise
+      with the tree unchanged.
+    """
+    from hermes_cli.worktree_retention import private_worktree_refs
+    from hermes_cli.worktree_sweep import live_process_pids
+
+    try:
+        common = _git_common_dir(target)
+        admin = _git_abs_path(target, "--git-dir")
+        if (not common or not admin or admin.parent != common / "worktrees"
+                or _path_key(_git_toplevel(target)) != _path_key(target.resolve())
+                or (root and _path_key(_git_common_dir(root)) != _path_key(common))):
+            raise RuntimeError("not the root of a linked worktree of this repository")
+        try:
+            lock = (admin / "locked").read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            lock = None
+        # is_file() also returns False on I/O errors; only ENOENT permits a rebuild.
+        try:
+            if not stat.S_ISREG((admin / "index").lstat().st_mode):
+                raise RuntimeError("invalid index file")
+            indexed = True
+        except FileNotFoundError:
+            indexed = False
+        if indexed and lock != "initializing":
+            return
+        pids = live_process_pids([str(target), str(admin)])
+        if pids:
+            raise RuntimeError(f"in use by live processes: {pids}")
+        branch = _checked_git(target, "branch", "--show-current")
+        if not branch:
+            raise RuntimeError("detached HEAD; cannot verify branch ownership")
+        if indexed:
+            if _checked_git(target, "--no-optional-locks", "status", "--porcelain", "-uall", "--ignored"):
+                raise RuntimeError("initializing checkout is dirty")
+            _checked_git(target, "worktree", "unlock", str(target))
+            return
+        if private_worktree_refs(target):
+            raise RuntimeError("per-worktree refs hold commits")
+        original = target.lstat()
+        _check_partial_files(target)
+        # Run from the main checkout: the linked checkout is about to disappear.
+        if common.name != ".git" or _git_common_dir(common.parent) != common:
+            raise RuntimeError("cannot locate main checkout")
+        # A checkout can finish (or be replaced) during a large file scan.
+        if not os.path.samestat(original, target.lstat()) or os.path.lexists(admin / "index"):
+            raise RuntimeError("checkout changed during verification")
+        _remove_partial(common.parent, target, lock is not None)
+    except Exception as exc:
+        raise RuntimeError(f"Cannot reuse worktree {target}: {exc}") from exc
+    _add_worktree(common.parent, target, branch)
+
+
+def _cleanup_add(root: Path, target: Path, owned: os.stat_result) -> None:
+    registry = _worktree_registry(str(root))
+    if registry is None:
+        raise RuntimeError("cannot check worktree registration")
+    key = os.path.normcase(os.path.realpath(target))
+    if not os.path.lexists(target):
+        if key in registry[0]:
+            if key in registry[1]:
+                _checked_git(root, "worktree", "unlock", str(target))
+            _checked_git(root, "worktree", "prune")
+            after = _worktree_registry(str(root))
+            if after is None or key in after[0]:
+                raise RuntimeError("cannot confirm prune")
+        return
+    if not os.path.samestat(owned, target.lstat()):
+        raise RuntimeError("target replaced during add")
+    if key in registry[0]:
+        _remove_partial(root, target, key in registry[1])
+    else:
+        target.rmdir()  # failed before registration; never recursively delete an unknown directory
+
+
+def _add_worktree(root: Path, target: Path, branch: str) -> None:
+    from hermes_cli._subprocess_compat import FILTER_DISCOVERY_FAILED, kill_process_tree, noninteractive_repo_git_env
+    from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned, stop_owned_group_survivors
+
+    env = noninteractive_repo_git_env(root)
+    if env is None:
+        raise RuntimeError(f"Cannot add {target}: {FILTER_DISCOVERY_FAILED}")
+    env["LC_ALL"] = "C"  # Git translates the initializing lock reason.
+    args = [str(target), branch] if _git_branch_exists(root, branch) else ["-b", branch, str(target), "HEAD"]
+    registry = _worktree_registry(str(root))
+    if registry is None:
+        raise RuntimeError(f"Cannot verify {target} is unregistered")
+    if os.path.normcase(os.path.realpath(target)) in registry[0]:
+        raise RuntimeError(f"{target} is registered but missing; run `git worktree prune` in {root}")
+    # Exclusive creation gives only this launch permission to clean up on failure.
+    target.mkdir(parents=True)
+    owned = target.lstat()
+    proc = None
+    try:
+        proc = spawn_owned(
+            ["git", "-C", str(root), *PARALLEL_CHECKOUT, "worktree", "add", *args],
+            purpose="git worktree add", env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        out, err = proc.communicate(timeout=WORKTREE_ADD_TIMEOUT)
+        if proc.returncode:
+            detail = (err or out).decode("utf-8", "replace").strip()
+            raise RuntimeError(f"git worktree add failed for {target} on branch {branch}: {detail}")
+        release_process_group_once_empty(proc.pid, proc=proc)
+    except BaseException as exc:
+        try:
+            # Even after Git exits its checkout workers can still be writing.
+            if proc is not None:
+                if os.name == "posix":
+                    if not stop_owned_group_survivors(proc.pid, proc=proc):
+                        raise RuntimeError("git process group still alive")
+                else:
+                    kill_process_tree(proc)
+                proc.wait(timeout=5)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+            _cleanup_add(root, target, owned)
+        except Exception as cleanup:
+            raise RuntimeError(f"{exc}; cleanup failed for {target}: {cleanup}") from cleanup
+        raise
+
+
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
     target = target.expanduser()
-    repo_common = _git_common_dir(repo_root)
-    if target.exists() and repo_common is not None and _path_key(_git_common_dir(target)) == _path_key(repo_common):
-        return
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if _git_branch_exists(repo_root, branch_name):
-        args = ["worktree", "add", str(target), branch_name]
+    if os.path.lexists(target):
+        _reuse_worktree(target, repo_root)
     else:
-        args = ["worktree", "add", "-b", branch_name, str(target), "HEAD"]
-    result = _git(repo_root, *args, timeout=60)
-    if result.returncode != 0:
-        stderr = (result.stderr or result.stdout or "").strip()
-        raise RuntimeError(
-            f"git worktree add failed for {target} on branch {branch_name}: {stderr}"
-        )
+        _add_worktree(repo_root, target, branch_name)
 
 
 def _anchored_worktree(repo_root: Path, task_id: str, branch_name: str) -> tuple[Path, str]:
@@ -752,6 +941,9 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
     if requested.exists() and _is_linked_worktree_checkout(requested):
         actual_branch = _git_current_branch(requested)
         if actual_branch == branch_name:
+            # Checked only where the tree is really reused: a sibling's unfinished
+            # tree must not fail this task, which falls back to its own below.
+            _reuse_worktree(requested)
             return requested_resolved, actual_branch
         # The requested path is an existing checkout of a DIFFERENT task's
         # branch (decompose children inherit the root's workspace_path
@@ -766,6 +958,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
                 return fallback.resolve(strict=False), branch_name
         # No repo to anchor a fallback on (or the occupied path IS this task's
         # own canonical worktree): keep the legacy reuse rather than fail dispatch.
+        _reuse_worktree(requested)
         return requested_resolved, actual_branch or branch_name
 
     repo_root = _git_toplevel(requested)
