@@ -596,6 +596,8 @@ def _iso_in(seconds):
     "WAKE_WHEN=ci:o/r#2@abc123",  # head needs 7-40 hex digits
     "WAKE_WHEN=done:t_xyz",
     "WAKE_WHEN=merged:o/r#2@abcdef1",  # merged takes no head
+    "WAKE_WHEN=merged:o/r|soon",  # every `|` part malformed
+    "WAKE_WHEN=merged:o/r|done:t_xyz|",
     "SCHEDULED_UNTIL=never",
     "SCHEDULED_UNTIL=2099-01-01T00:00:00Z",  # far future: beyond the 24h bound
     "SCHEDULED_UNTIL=2020-01-01T00:00:00Z",  # already past
@@ -624,6 +626,11 @@ def test_schedule_goal_mode_junk_marker_refused(monkeypatch, tmp_path, reason):
     "WAKE_WHEN=merged:o/r#2",
     "WAKE_WHEN=exited:123@1797000000",
     "WAKE_WHEN=run:o/r/987654",
+    "WAKE_WHEN=merged:o/r#2|merged:o/r#3",
+    "WAKE_WHEN=merged:o/r#2|done:t_0123abcd",
+    "WAKE_WHEN=merged:o/r#2|merged:o/r#3.",  # trailing prose punctuation after the last part
+    "WAKE_WHEN=merged:o/r#2|soon",  # one good part, one bad part
+    "WAKE_WHEN=merged:o/r|done:t_0123abcd",  # bad first part, good later part
 ])
 def test_schedule_goal_mode_valid_wake_when_allowed(monkeypatch, tmp_path, reason):
     from tools import kanban_tools as kt

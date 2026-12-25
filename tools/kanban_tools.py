@@ -456,7 +456,11 @@ _GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input"})
 # ``wake_conditions``, ``scheduled_until``) re-gates a scheduled card on. It lives in another
 # repo, so the shapes are mirrored here: a marker the autopilot cannot parse is "no wake"
 # there, and a goal_mode card parked on one would skip the completion judge and wait for nothing.
+# A marker may join several conditions with ``|`` (``merged:A|merged:B``, any one wakes the card):
+# the first part takes the marker's kind, each later part is a full ``<kind>:<target>``, and the
+# marker is valid when at least one part is well formed (``marker_parts`` / ``wake_conditions``).
 _WAKE_WHEN_RE = re.compile(r"WAKE_WHEN\s*=\s*(?P<kind>[a-z-]+):(?P<target>\S+)", re.IGNORECASE)
+_WAKE_PART_RE = re.compile(r"(?P<kind>[a-z-]+):(?P<target>.+)", re.IGNORECASE)  # a `|` part after the first
 _SCHEDULED_UNTIL_RE = re.compile(r"SCHEDULED_UNTIL\s*=\s*(?P<at>\S+)")
 _WAKE_TRAILING = ".,;:)]}>\"'"  # punctuation a marker may be followed by in prose
 # Target shape per WAKE_WHEN kind: merged/ci name a PR (ci may pin a 7-40 hex head), done/unblocked
@@ -478,9 +482,15 @@ _MAX_WAIT_SECONDS = 24 * 3600
 def _wake_when_valid(reason: str) -> bool:
     """True when ``reason`` holds a ``WAKE_WHEN=<kind>:<target>`` the autopilot can parse."""
     for match in _WAKE_WHEN_RE.finditer(reason):
-        target_re = _WAKE_TARGET_RES.get(match["kind"].lower())
-        if target_re and target_re.fullmatch(match["target"].rstrip(_WAKE_TRAILING)):
-            return True
+        head, *rest = match["target"].split("|")
+        parts = [(match["kind"].lower(), head)]
+        for segment in rest:
+            full = _WAKE_PART_RE.fullmatch(segment)
+            parts.append((full["kind"].lower(), full["target"]) if full else ("", segment))
+        for kind, target in parts:
+            target_re = _WAKE_TARGET_RES.get(kind)
+            if target_re and target_re.fullmatch(target.rstrip(_WAKE_TRAILING)):
+                return True
     return False
 
 
