@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass
 from dataclasses import field
 from agent.deadline import poll_until
+from hermes_cli import kanban_db_integrity_stamp as _integrity_stamp
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from pathlib import Path
 from typing import Any
@@ -522,9 +523,16 @@ def _guard_existing_db_is_healthy(path: Path) -> None:
         return
     if _missing_or_empty(resolved) or str(resolved) in _INITIALIZED_PATHS:
         return
+    # Runs under the init lock, so a worker that waited for another's check
+    # sees that worker's stamp and skips the multi-second full check.
+    if _integrity_stamp.stamp_is_fresh(resolved):
+        return
     messages, reason = _probe_for_corruption(resolved)
     if reason is None:
+        _integrity_stamp.write_stamp(resolved)
         return
+    # Never leave a stamp that vouches for a file we just found damaged.
+    _integrity_stamp.drop_stamp(resolved)
     # Quarantine FIRST — both the repair and fail-closed paths preserve the
     # pre-touch bytes before anything mutates the file.
     backup = _backup_corrupt_db(resolved)
@@ -542,6 +550,7 @@ def _guard_existing_db_is_healthy(path: Path) -> None:
                 "integrity_check now clean. Pre-repair copy kept at %s.",
                 resolved, ", ".join(index_names), _backup_label(backup),
             )
+            _integrity_stamp.write_stamp(resolved)
             return
         reason = (
             f"{reason}; REINDEX auto-repair attempted but integrity_check "
@@ -586,19 +595,26 @@ def repair_db(db_path: Optional[Path] = None, *, board: Optional[str] = None) ->
         if messages is None:
             # Same quarantine the connect-time guard takes when sqlite
             # refuses to open the file at all.
+            _integrity_stamp.drop_stamp(resolved)
             return RepairResult(
                 status="corrupt", db_path=resolved, messages=[str(reason)],
                 backup_path=_backup_corrupt_db(resolved),
             )
         if reason is None:
+            _integrity_stamp.write_stamp(resolved)
             return RepairResult(status="ok", db_path=resolved, messages=messages)
 
+        # Repair always runs the full check (never consults the stamp) and
+        # drops it on damage; a clean re-check below re-stamps.
+        _integrity_stamp.drop_stamp(resolved)
         # Quarantine FIRST — identical policy to the connect-time guard.
         backup = _backup_corrupt_db(resolved)
         index_names = _repairable_index_names(messages)
         if not index_names:
             return RepairResult(status="corrupt", db_path=resolved, messages=messages, backup_path=backup)
         repaired, post = _attempt_index_reindex_repair(resolved, index_names)
+        if repaired:
+            _integrity_stamp.write_stamp(resolved)
         # The file changed on disk; force the next connect() in this process
         # to re-probe instead of trusting the stale healthy-path cache.
         with _INIT_LOCK:
