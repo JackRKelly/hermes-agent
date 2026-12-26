@@ -21,10 +21,20 @@ import logging
 import os
 import time
 from pathlib import Path
+from typing import TypedDict
 
 _log = logging.getLogger(__name__)
 
 STAMP_MAX_AGE_SECONDS = 3600.0
+
+
+class _Stamp(TypedDict):
+    """On-disk stamp shape; the writer and the reader share these keys."""
+
+    dev: int
+    ino: int
+    size: int
+    checked_at: float
 
 
 def stamp_path(db_path: Path) -> Path:
@@ -40,7 +50,7 @@ def stamp_is_fresh(db_path: Path, *, now: float | None = None) -> bool:
     """
     try:
         st = db_path.stat()
-        data = json.loads(stamp_path(db_path).read_text(encoding="utf-8"))
+        data: _Stamp = json.loads(stamp_path(db_path).read_text(encoding="utf-8"))
         checked_at = float(data["checked_at"])
         stamped_dev, stamped_ino, stamped_size = int(data["dev"]), int(data["ino"]), int(data["size"])
     except (OSError, ValueError, KeyError, TypeError):
@@ -65,7 +75,7 @@ def write_stamp(db_path: Path) -> None:
     tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     try:
         st = db_path.stat()
-        payload = {"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size, "checked_at": time.time()}
+        payload = _Stamp(dev=st.st_dev, ino=st.st_ino, size=st.st_size, checked_at=time.time())
         tmp.write_text(json.dumps(payload), encoding="utf-8")
         os.replace(tmp, target)
     except (OSError, ValueError) as exc:

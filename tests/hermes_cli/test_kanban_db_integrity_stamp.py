@@ -159,7 +159,7 @@ def _integrity(db_path: Path) -> list[str]:
         conn.close()
 
 
-def test_repair_db_ignores_a_fresh_stamp_and_drops_it_on_damage(stamped_db, full_checks):
+def test_repair_db_ignores_a_fresh_stamp_and_runs_the_full_check(stamped_db, full_checks):
     assert kbc.repair_db(stamped_db).status == "ok"
     assert len(full_checks) == 1
 
@@ -174,6 +174,31 @@ def test_repair_db_ignores_a_fresh_stamp_and_drops_it_on_damage(stamped_db, full
     assert stamp.stamp_is_fresh(damaged.resolve())
     assert kbc.repair_db(damaged).status == "repaired"
     assert len(full_checks) == 1
+
+
+def test_repair_db_drops_the_stamp_on_unrepairable_damage(tmp_path, full_checks):
+    # A board that still opens but has table-page damage REINDEX cannot fix.
+    import sqlite3
+
+    from tests.hermes_cli.test_kanban_db_repair import _build_board_db
+
+    db_path = tmp_path / "kanban.db"
+    _build_board_db(db_path, tasks=200)
+    conn = sqlite3.connect(db_path)
+    root = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='tasks'").fetchone()[0]
+    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    conn.close()
+    data = bytearray(db_path.read_bytes())
+    start = (root - 1) * page_size
+    data[start + 12 : start + 14] = b"\xff\xf0"  # interior-page cell pointer lands outside the page
+    db_path.write_bytes(bytes(data))
+    resolved = db_path.resolve()
+    stamp.write_stamp(resolved)  # fresh stamp that wrongly vouches for the damaged file
+    assert stamp.stamp_is_fresh(resolved)
+
+    result = kbc.repair_db(db_path)
+    assert result.messages and result.status == "corrupt"  # opened, so not the refuse-to-open path
+    assert not stamp.stamp_path(resolved).exists()
 
 
 def test_repair_db_drops_the_stamp_on_corruption(stamped_db):
