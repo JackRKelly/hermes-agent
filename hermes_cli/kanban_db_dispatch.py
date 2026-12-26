@@ -2176,7 +2176,7 @@ def _dispatch_lane_task(
         _count_spawn(assignee)
         return True
     claimed = (kanban_reply_lane.claim(conn, task_id, assignee, ttl_seconds) if reply else
-               _kbpc.claim_routed(conn, task_id, assignee, lane, ttl_seconds=ttl_seconds))
+               _kbpc.claim_routed(conn, task_id, assignee, "ready" if lane == "send" else lane, ttl_seconds=ttl_seconds))
     if claimed is None:
         return False
     try:
@@ -2403,7 +2403,7 @@ def _dispatch_once_locked(
     spawn_budget = _kbcaps.budget_after_fast_lane(result, spawn_budget, fast, dry_run=dry_run)
     # The fast lane already spawned or recorded the rows it tried.
     rows = _dispatch_rows(conn, include_review=review_dispatch_enabled())
-    rows = [r for r in rows if not (r["status"] == "ready" and r["id"] in fast.tried)]
+    rows = _kbcaps.rows_after_fast_lane(rows, fast)
     if not may_spawn:
         result.held_cap = sum(1 for r in rows if r["status"] == "ready")  # attributed via result.held_limit (host/max_spawn/memory)
         return result

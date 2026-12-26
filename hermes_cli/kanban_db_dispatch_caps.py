@@ -36,26 +36,30 @@ class FastLaneSettings:
     """Concurrent ``running`` fast-lane cards allowed on the board."""
     reply_only: bool = False
     """Reserve these slots exclusively for stamped inbound drafts."""
+    approved_sends: int = 0
+    """Slots for cards whose send Jack approved (``fast_lane.approved_sends.max_running``); 0 = off."""
 
 
 def parse_fast_lane(raw: Any) -> Optional[FastLaneSettings]:
     """``kanban.fast_lane`` as settings, or ``None`` when absent, malformed or empty (feature off).
 
-    ``created_by`` takes a list of names or one comma-separated string.
+    ``created_by`` takes a list of names or one comma-separated string. ``approved_sends`` is its
+    own lane and works with no ``created_by`` at all.
     """
     if not isinstance(raw, dict):
         return None
     names = raw.get("created_by")
     if isinstance(names, str):
         names = names.split(",")
-    if not isinstance(names, (list, tuple)):
-        return None
-    created_by = tuple(dict.fromkeys(n.strip() for n in names if isinstance(n, str) and n.strip()))
-    if not created_by:
-        return None
+    created_by = tuple(dict.fromkeys(
+        n.strip() for n in names if isinstance(n, str) and n.strip())) if isinstance(names, (list, tuple)) else ()
     from hermes_cli import kanban_db_dispatch as kbd
+    sends = raw.get("approved_sends")
+    approved = kbd._positive_int(sends.get("max_running"), 1) if isinstance(sends, dict) else 0
+    if not created_by and not approved:
+        return None
     return FastLaneSettings(
-        created_by=created_by, reply_only=raw.get("reply_only") is True,
+        created_by=created_by, reply_only=raw.get("reply_only") is True, approved_sends=approved,
         max_running=kbd._positive_int(raw.get("max_running"), DEFAULT_FAST_LANE_MAX_RUNNING),
     )
 
@@ -147,12 +151,39 @@ class FastLaneOutcome:
     its later sample may disagree. :func:`budget_after_fast_lane` reads this lane-local copy so an
     elevated slot spent here still holds the normal lanes.
     """
+    first: tuple[str, ...] = ()
+    """Approved sends that missed a slot: the normal lanes try them before other ready work."""
+
+
+def rows_after_fast_lane(rows: list, lane: FastLaneOutcome) -> list:
+    """The normal loop's rows: drop what the lane tried, put approved sends that missed a slot first."""
+    rows = [r for r in rows if not (r["status"] == "ready" and r["id"] in lane.tried)]
+    return sorted(rows, key=lambda r: r["id"] not in lane.first)  # stable: priority order otherwise
 
 
 def run_fast_lane(
     conn: sqlite3.Connection,
     result: DispatchResult,
     settings: Optional[FastLaneSettings],
+    lane_kwargs: dict[str, Any],
+) -> FastLaneOutcome:
+    """Both reserved lanes: ``created_by`` cards, then approved sends (which count the first lane's
+    spawns against elevated memory pressure's one worker per tick)."""
+    if settings is None:
+        return FastLaneOutcome()
+    outcome = _run_created_by_lane(conn, result, settings, lane_kwargs) if settings.created_by else FastLaneOutcome()
+    if not settings.approved_sends:
+        return outcome
+    from hermes_cli.kanban_approved_send_lane import dispatch
+    sends = dispatch(conn, settings.approved_sends, result, lane_kwargs)
+    return FastLaneOutcome(tried=outcome.tried | sends.tried, pressure=outcome.pressure or sends.pressure,
+                           first=sends.first)
+
+
+def _run_created_by_lane(
+    conn: sqlite3.Connection,
+    result: DispatchResult,
+    settings: FastLaneSettings,
     lane_kwargs: dict[str, Any],
 ) -> FastLaneOutcome:
     """Spawn ready fast-lane cards ahead of, and beyond, the normal caps.
@@ -166,8 +197,6 @@ def run_fast_lane(
 
     Unassigned cards are not tried; the normal loop applies ``kanban.default_assignee`` to them.
     """
-    if settings is None:
-        return FastLaneOutcome()
     from hermes_cli import kanban_db_dispatch as kbd
 
     trusted = _fast_lane_rows_sql(settings)
@@ -338,9 +367,10 @@ def lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, p
     if kbd._kbdg.hold_card(conn, task_id, assignee, result, disk, dry_run=dry_run):
         return True
     # Reply is a dispatch route, not a stored status. Park from the same lane we checked.
-    guard_lane = 'ready' if reply else lane
+    guard_lane = 'ready' if reply or lane == 'send' else lane
     guard_reason = kbd.check_respawn_guard(conn, task_id, lane=guard_lane)
-    if guard_reason is not None and not (reply and guard_reason == 'active_pr'):
+    # A raw PR link in an approved send's text must not hold the send back (as for a reply).
+    if guard_reason is not None and not ((reply or lane == 'send') and guard_reason == 'active_pr'):
         result.respawn_guarded.append((task_id, guard_reason))
         if not dry_run:
             kbd._kbrc.record_guarded(conn, task_id, guard_reason, lane=guard_lane)

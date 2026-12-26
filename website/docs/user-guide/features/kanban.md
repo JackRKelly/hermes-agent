@@ -1037,7 +1037,11 @@ kanban:
   fast_lane:
     created_by: [email-monitor]   # tasks.created_by values; empty or absent = off
     max_running: 2                # fast-lane cards running at once, beyond the caps
+    approved_sends:               # optional; absent = off
+      max_running: 1              # approved send cards running at once, beyond the caps
 ```
+
+**Approved sends.** `kanban.fast_lane.approved_sends` reserves its own slot (it works with `created_by` empty) for a `ready` card whose latest park is a `send-email` or `send-message` approval gate that a later `action-items` comment approved with `source=webapp:`, with no later `[action-done`, `[action-failed`, `[jack-rejected` or `[action-item-withdrawn` comment (a scheduled send qualifies once it wakes). It skips `max_in_progress`, `max_spawn` and the per-profile cap, and a raw PR link does not hold it; memory pressure (critical spawns nothing), disk holds, the respawn guard, provider holds and the normal claim still apply. The lane only decides who runs first, never whether the send is approved: the worker verifies the approval itself. One card per tick uses the slot; extra approved sends take a normal slot ahead of other ready work. The worker has its normal tools and step limit. The reply lane (`reply_only`) is unchanged and still refuses any card that was parked for approval. Read at gateway start, so a change needs a gateway restart.
 
 #### Changing concurrency live (no restart)
 
