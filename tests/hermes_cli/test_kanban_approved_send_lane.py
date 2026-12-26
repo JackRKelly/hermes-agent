@@ -215,6 +215,9 @@ def test_setting_absent_changes_nothing(kanban_home, spawns, spawn_fn):
     assert parse_fast_lane({"approved_sends": {}}) == FastLaneSettings(created_by=(), max_running=2, approved_sends=1)
     assert parse_fast_lane({"approved_sends": {"max_running": 3}}).approved_sends == 3
     assert parse_fast_lane({"approved_sends": None}) is None
+    # A present non-positive or invalid max_running is an explicit off, never one slot.
+    for off in (0, -1, "off"):
+        assert parse_fast_lane({"approved_sends": {"max_running": off}}) is None
     with kbc.connect() as conn:
         _builds(conn, 2)
         send = _send(conn)
@@ -234,3 +237,14 @@ def test_reply_lane_is_unchanged_and_still_refuses_an_approved_send(kanban_home,
         assert res.fast_lane_spawned == [send]
         assert parse_fast_lane({"created_by": ["email-monitor"], "reply_only": True}) == \
             FastLaneSettings(created_by=("email-monitor",), max_running=2, reply_only=True)
+
+
+def test_a_scheduled_send_qualifies_once_it_wakes(kanban_home, spawns, spawn_fn):
+    with kbc.connect() as conn:
+        _builds(conn, 2)
+        send = _send(conn)
+        assert kb.schedule_task(conn, send, reason="send at 9am")
+        assert _tick(conn, spawn_fn, max_in_progress=2).fast_lane_spawned == []
+        assert kb.unblock_task(conn, send)
+        assert _tick(conn, spawn_fn, max_in_progress=2).fast_lane_spawned == [send]
+        assert spawns == [send]

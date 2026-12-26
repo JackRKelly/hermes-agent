@@ -55,7 +55,11 @@ def parse_fast_lane(raw: Any) -> Optional[FastLaneSettings]:
         n.strip() for n in names if isinstance(n, str) and n.strip())) if isinstance(names, (list, tuple)) else ()
     from hermes_cli import kanban_db_dispatch as kbd
     sends = raw.get("approved_sends")
-    approved = kbd._positive_int(sends.get("max_running"), 1) if isinstance(sends, dict) else 0
+    approved = 0
+    if isinstance(sends, dict):
+        # A block without max_running means one slot; a present non-positive value is an explicit off,
+        # because this lane spawns past the caps and must not turn on when an operator writes 0.
+        approved = 1 if "max_running" not in sends else (kbd._positive_int(sends["max_running"]) or 0)
     if not created_by and not approved:
         return None
     return FastLaneSettings(
@@ -366,7 +370,7 @@ def lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, p
         return True
     if kbd._kbdg.hold_card(conn, task_id, assignee, result, disk, dry_run=dry_run):
         return True
-    # Reply is a dispatch route, not a stored status. Park from the same lane we checked.
+    # Reply and send are dispatch routes, not stored statuses. Park from the same lane we checked.
     guard_lane = 'ready' if reply or lane == 'send' else lane
     guard_reason = kbd.check_respawn_guard(conn, task_id, lane=guard_lane)
     # A raw PR link in an approved send's text must not hold the send back (as for a reply).
