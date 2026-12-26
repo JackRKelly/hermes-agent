@@ -92,22 +92,25 @@ def test_fresh_stamp_skips_the_check(stamped_db, full_checks):
     assert full_checks == []
 
 
-@pytest.mark.parametrize("breakage", ["missing", "unreadable", "old", "future", "new_inode", "smaller"])
+def _replace_file(db_path: Path) -> None:
+    replacement = db_path.with_name("replacement.db")
+    replacement.write_bytes(db_path.read_bytes())
+    os.replace(replacement, db_path)
+
+
+_BREAKAGES = {
+    "missing": lambda db: stamp.stamp_path(db).unlink(),
+    "unreadable": lambda db: stamp.stamp_path(db).write_text("{not json"),
+    "old": lambda db: _rewrite_stamp(db, checked_at=time.time() - 3601),
+    "future": lambda db: _rewrite_stamp(db, checked_at=time.time() + 600),
+    "new_inode": _replace_file,
+    "smaller": lambda db: _rewrite_stamp(db, size=db.stat().st_size + 4096),
+}
+
+
+@pytest.mark.parametrize("breakage", sorted(_BREAKAGES))
 def test_every_other_case_runs_the_full_check(stamped_db, full_checks, breakage):
-    if breakage == "missing":
-        stamp.stamp_path(stamped_db).unlink()
-    elif breakage == "unreadable":
-        stamp.stamp_path(stamped_db).write_text("{not json")
-    elif breakage == "old":
-        _rewrite_stamp(stamped_db, checked_at=time.time() - 3601)
-    elif breakage == "future":
-        _rewrite_stamp(stamped_db, checked_at=time.time() + 600)
-    elif breakage == "new_inode":
-        replacement = stamped_db.with_name("replacement.db")
-        replacement.write_bytes(stamped_db.read_bytes())
-        os.replace(replacement, stamped_db)
-    else:
-        _rewrite_stamp(stamped_db, size=stamped_db.stat().st_size + 4096)
+    _BREAKAGES[breakage](stamped_db)
     _reconnect(stamped_db)
     assert len(full_checks) == 1
     # A clean full check re-stamps, so the next start is cheap again.
