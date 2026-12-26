@@ -105,7 +105,11 @@ T54601459 = (
     f"workspace: Command '['git', '-C', '{V2}', 'worktree', 'add', '{BILLING_WT}', "
     "'crew/doc-audit-billing']' timed out after 60 seconds"
 )
-LONG_CMD = "workspace: Command '" + ", ".join(f"'--opt-{i}'" for i in range(60)) + ", 'x-billing'"
+# Stored errors are cut at 500 characters: the slash-free word sits early and the command has no ending.
+LONG_CMD = ("workspace: Command 'x-billing', " + ", ".join(f"'--opt-{i}'" for i in range(60)))[:500]
+WIN = r"C:\Users\jack\Code\v2\.worktrees\x-billing"
+MY_CODE = "/Users/jack/My Code/v2/.worktrees/x-billing"
+MY_AUTH = "/Users/jack/My auth/.worktrees/wt"
 
 
 def _guard_after_spawn_failure(conn, error, *, lane="ready", workspace=BILLING_WT, branch="crew/doc-audit-billing"):
@@ -143,6 +147,18 @@ def test_quoted_launch_command_with_billing_branch_is_not_a_blocker(kanban_home,
      f"(checking out 'crew/x-billing')\nfatal: 'crew/x-billing' is already used by worktree at "
      f"'{V2}/.worktrees/other-auth'", f"{V2}/.worktrees/x-billing", "crew/x-billing"),
     ("cut_at_500", LONG_CMD, f"{V2}/.worktrees/y", "crew/y"),
+    ("own_branch_in_longer_branch", "fatal: a branch named 'crew/doc-audit-billing' already exists",
+     f"{V2}/.worktrees/doc-audit", "crew/doc-audit"),
+    ("own_path_in_longer_path", f"Cannot reuse worktree {V2}/.worktrees/doc-audit-billing: gone",
+     f"{V2}/.worktrees/doc-audit", "crew/doc-audit"),
+    ("text_before_own_branch", "fatal: 'billing-crew/doc' already exists", f"{V2}/.worktrees/doc", "crew/doc"),
+    ("windows_quoted_backslash", f"fatal: '{WIN}' is a worktree", f"{V2}/.worktrees/y", "crew/y"),
+    ("windows_quoted_space", "fatal: 'C:/My Code/v2/.worktrees/x-billing' is a worktree", f"{V2}/.worktrees/y", "crew/y"),
+    ("windows_bare_slash", "Cannot reuse worktree C:/Code/v2/.worktrees/x-billing: gone", f"{V2}/.worktrees/y", "crew/y"),
+    ("windows_bare_backslash", f"Cannot reuse worktree {WIN}: gone", f"{V2}/.worktrees/y", "crew/y"),
+    ("own_path_inside_longer_path", f"Unable to create {MY_CODE}/.git/index.lock", MY_CODE, "crew/y"),
+    ("own_branch_inside_ref", "cannot lock ref refs/heads/crew/x-billing: exists", f"{V2}/.worktrees/y", "crew/x-billing"),
+    ("branch_ending_path_keeps_whole_path", f"Cannot reuse worktree {MY_AUTH}: gone", MY_AUTH, "wt"),
     ("slash_free_branch", "git worktree add failed on branch wt-billing: exists", f"{V2}/.worktrees/y", "wt-billing"),
     ("path_with_space", "Cannot reuse worktree /Users/jack/My Code/v2/.worktrees/x-billing: gone",
      "/Users/jack/My Code/v2/.worktrees/x-billing", "crew/y"),
@@ -159,6 +175,7 @@ def test_names_in_launch_errors_are_not_blockers(kanban_home, name, error, works
     "provider returned 429: quota exceeded",
     "billing/quota error",
     "provider error {'message': 'quota exceeded', 'code': 'x'}",
+    "provider error {'code': 'insufficient-quota'}",
     'provider error {"error": {"message": "request failed with 403"}}',
     f"git worktree add failed for {V2}/.worktrees/x on branch crew/x: "
     "fatal: Authentication failed for 'https://github.com/o/r.git/'",
@@ -167,3 +184,7 @@ def test_names_in_launch_errors_are_not_blockers(kanban_home, name, error, works
 def test_real_auth_and_quota_errors_still_block(kanban_home, error):
     with kbc.connect() as conn:
         assert _guard_after_spawn_failure(conn, error, workspace=f"{V2}/.worktrees/x", branch="crew/x") == "blocker_auth"
+
+
+def test_cut_at_500_test_text_is_what_the_guard_stores():
+    assert len(LONG_CMD) == 500 and "x-billing" in LONG_CMD
