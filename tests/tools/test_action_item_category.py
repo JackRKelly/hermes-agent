@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import pytest
 
-from tests.tools.test_action_item_tools import (  # noqa: F401
-    HEAD, MERGE, as_worker, board, call, card_state, make_card,
-)
+from tests.tools import test_action_item_tools as shared
+from tests.tools.test_action_item_tools import HEAD, MERGE, as_worker, call, card_state, make_card
 from tools.action_item_kinds import category as categories
+
+board = shared.board  # the shared temp-board fixture, assigned so a test's `board` argument is not an F811
 
 HUMAN = {"title": "Sign in to Linear", "summary": "Linear needs a sign in only Jack can do.",
          "ask": "Sign in to Linear?", "why": "The import waits on it.", "risk": {"level": "low", "note": "No data."}}
