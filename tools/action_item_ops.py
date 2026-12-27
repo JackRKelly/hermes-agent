@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from typing import Any, Optional
 
 from agent.redact import redact_sensitive_text
+from tools.action_item_kinds import category as categories
 from tools.action_item_kinds import readability
 from tools.action_item_kinds.core import (
     WITHDRAWN_PREFIX, SchemaError, canonical_json, check_text, comment_body, comment_hash16,
@@ -133,9 +134,11 @@ def _park(kb, conn, task, caller: Caller, reason: str, current: Optional[ItemVie
 
 
 def _write(kb, conn, board: str, task, caller: Caller, env: dict,
-           current: Optional[ItemView] = None) -> dict:
+           current: Optional[ItemView] = None, category: Optional[str] = None) -> dict:
     body, reason = _prepare(env)
     _refuse_duplicate(kb, conn, task.id, body)
+    if category is not None:  # after every refusal check; just before the item comment, outside the binding hash
+        kb.add_comment(conn, task.id, author=caller.profile, body=categories.comment_body(category))
     kb.add_comment(conn, task.id, author=caller.profile, body=body)
     event_id = _park(kb, conn, task, caller, reason, current)
     if event_id is None:
@@ -143,9 +146,10 @@ def _write(kb, conn, board: str, task, caller: Caller, env: dict,
                           "but no park binds it, so it is never shown. Nothing else changed")
     spec = spec_for(env["kind"])
     landed = kb.get_task(conn, task.id)
-    return {"ok": True, "id": item_id(board, task.id, event_id), "binding_hash": spec.binding_hash(env),
-            "render_as": spec.kind, "item": reason.rsplit("item=", 1)[1], "requested_by": caller.profile,
-            "card": task.id, "card_status": landed.status if landed else None, "park_reason": reason}
+    result = {"ok": True, "id": item_id(board, task.id, event_id), "binding_hash": spec.binding_hash(env),
+              "render_as": spec.kind, "item": reason.rsplit("item=", 1)[1], "requested_by": caller.profile,
+              "card": task.id, "card_status": landed.status if landed else None, "park_reason": reason}
+    return {**result, "category": category} if category is not None else result
 
 
 def _envelope_args(args: dict) -> dict:
@@ -173,6 +177,7 @@ def add_item(args: dict, *, sources: Optional[LiveSources] = None) -> dict:
     if fields.get("deadline") is None:  # an explicit deadline from the agent always wins
         fields["deadline"] = _card_deadline(args.get("board"), card)
     env = build_envelope(args.get("kind"), payload=args.get("payload"), sources=sources, card=card, **fields)
+    category = categories.validate(env["kind"], args.get("category"), required=True)
     with _board(args.get("board")) as (kb, conn):
         task = kb.get_task(conn, card)
         if task is None:
@@ -185,7 +190,7 @@ def add_item(args: dict, *, sources: Optional[LiveSources] = None) -> dict:
             raise ItemRefused(f"card {card} is {task.status}: items are added to a card you are running, "
                               "or a ready card you own; a parked card is changed with action_item_update")
         stale = _refuse_second_open_item(conn, board, task, env)
-        result = _write(kb, conn, board, task, caller, env, current=legacy)
+        result = _write(kb, conn, board, task, caller, env, current=legacy, category=category)
         if legacy is not None:
             result["migrated_from"] = legacy.id
         result = _with_warnings(_hand_back_if_carried(kb, conn, board, task, caller, result), env)
@@ -289,12 +294,17 @@ def update_item(args: dict, *, sources: Optional[LiveSources] = None) -> dict:
         payload.update(args.get("payload") or {})
         fields = {key: (args[key] if key in args else old.get(key)) for key in ENVELOPE_ARGS}
         env = build_envelope(old["kind"], payload=payload, sources=sources, card=task.id, **fields)
+        category = categories.validate(old["kind"], args.get("category"), required=False)
         if canonical_json(env) == canonical_json(old):
+            if category is not None:  # a re-park would void Jack's approval for a label that is not in the item
+                raise ItemRefused(f"nothing changed in the item, and a category alone is not worth a re-park (it "
+                                  f"would void any approval of {view.id}): add the card comment "
+                                  f"`{categories.comment_body(category)}` instead")
             raise ItemRefused("nothing changed: the new item is identical to the current one")
         if task.status not in ("blocked", *ADDABLE_STATUSES) or \
                 (task.status == "running" and caller.env_task != task.id):
             raise ItemRefused(f"card {task.id} is {task.status}; it cannot be re-parked now")
-        result = _write(kb, conn, board, task, caller, env, current=view)
+        result = _write(kb, conn, board, task, caller, env, current=view, category=category)
         return _with_warnings(_hand_back_if_carried(kb, conn, board, task, caller,
                                                     {**result, "replaces": view.id}), env)
 

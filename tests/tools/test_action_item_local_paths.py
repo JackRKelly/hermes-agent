@@ -140,7 +140,7 @@ def test_a_send_draft_is_the_message_and_is_not_checked_here(root):
 # --- through the tool: the card the worker runs is the one whose files it may name -----------------
 
 def _post(image) -> dict:
-    return {"kind": "other", "payload": {"title": "LinkedIn post", "body": post_body(image), "links": []}, **ENV}
+    return {"kind": "other", "payload": {"title": "LinkedIn post", "body": post_body(image), "links": []}, "category": "linkedin", **ENV}
 
 
 def test_the_tool_accepts_its_own_cards_image_and_refuses_another_cards(board, monkeypatch):  # noqa: F811
