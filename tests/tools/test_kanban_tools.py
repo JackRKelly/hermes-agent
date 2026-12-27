@@ -629,6 +629,8 @@ def test_schedule_goal_mode_junk_marker_refused(monkeypatch, tmp_path, reason):
     "WAKE_WHEN=merged:o/r#2|merged:o/r#3",
     "WAKE_WHEN=merged:o/r#2|done:t_0123abcd",
     "WAKE_WHEN=merged:o/r#2|merged:o/r#3.",  # trailing prose punctuation after the last part
+    # Only the later part is valid, and only once its trailing dot is stripped.
+    "WAKE_WHEN=merged:o/r|merged:o/r#3.",
     "WAKE_WHEN=merged:o/r#2|soon",  # one good part, one bad part
     "WAKE_WHEN=merged:o/r|done:t_0123abcd",  # bad first part, good later part
 ])
