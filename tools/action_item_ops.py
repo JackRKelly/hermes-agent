@@ -30,6 +30,7 @@ from tools.action_item_kinds.spec import LiveSources
 from tools.action_item_view import (
     ItemRefused, ItemView, binding_problems, item_id, load_item, parse_item_id,
 )
+from tools.registry import registry
 
 ADDABLE_STATUSES = ("running", "ready")
 # E.164 handles are payload data the redactor would mask; mask them first so the secret check
@@ -168,6 +169,14 @@ def _card_deadline(board: Any, card: str) -> Optional[str]:
     return datetime.fromtimestamp(due_at, UTC).isoformat() if due_at is not None else None
 
 
+def _category_offered() -> bool:
+    """Whether this process's ``action_item_add`` takes ``category``. The tool module imports this one on first
+    use, so a process that started before a deploy runs it under its old schema, which refuses the argument:
+    requiring a category there would leave no way to park a ``user_task`` or ``other``."""
+    schema = registry.get_schema("action_item_add") or {}
+    return "category" in schema.get("parameters", {}).get("properties", {})
+
+
 def add_item(args: dict, *, sources: Optional[LiveSources] = None) -> dict:
     from tools.kanban_tools import _board
 
@@ -177,7 +186,7 @@ def add_item(args: dict, *, sources: Optional[LiveSources] = None) -> dict:
     if fields.get("deadline") is None:  # an explicit deadline from the agent always wins
         fields["deadline"] = _card_deadline(args.get("board"), card)
     env = build_envelope(args.get("kind"), payload=args.get("payload"), sources=sources, card=card, **fields)
-    category = categories.validate(env["kind"], args.get("category"), required=True)
+    category = categories.validate(env["kind"], args.get("category"), required=_category_offered())
     with _board(args.get("board")) as (kb, conn):
         task = kb.get_task(conn, card)
         if task is None:

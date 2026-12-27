@@ -11,6 +11,7 @@ import pytest
 from tests.tools import test_action_item_tools as shared
 from tests.tools.test_action_item_tools import HEAD, MERGE, as_worker, call, card_state, make_card
 from tools.action_item_kinds import category as categories
+from tools.action_item_tools import ACTION_ITEM_ADD_SCHEMA
 
 board = shared.board  # the shared temp-board fixture, assigned so a test's `board` argument is not an F811
 
@@ -43,6 +44,18 @@ def test_category_is_required_for_user_task_and_other(board, monkeypatch, kind):
     assert "Nothing was written" in out["error"] and nothing_written(tid)
     for value in categories.allowed(kind):  # every allowed value comes with its meaning
         assert f"{value.value} = {value.meaning}" in out["error"]
+
+
+@pytest.mark.parametrize("kind", ["user_task", "other"])
+def test_a_process_with_the_older_schema_still_parks_without_a_category(board, monkeypatch, kind):
+    """The tool module loads the write module on first use, so a process started before the deploy runs the new
+    rule under a schema that refuses ``category``: it must park as before, not refuse both ways."""
+    monkeypatch.delitem(ACTION_ITEM_ADD_SCHEMA["parameters"]["properties"], "category")
+    tid = worker(monkeypatch)
+    assert "unknown parameter(s): category" in call("action_item_add", **ITEMS[kind], category="money")["error"]
+    out = call("action_item_add", **ITEMS[kind])
+    assert out["ok"], out
+    assert [c.body[:16] for c in card_state(tid)[1]] == ["[action-item:v1]"]  # no category comment
 
 
 @pytest.mark.parametrize("kind, value", VALUES)
@@ -148,7 +161,7 @@ def test_update_of_a_fixed_kind_writes_no_category_comment(board, monkeypatch):
 
 
 def test_the_tool_text_comes_from_the_table():
-    from tools.action_item_tools import ACTION_ITEM_ADD_SCHEMA, ACTION_ITEM_UPDATE_SCHEMA
+    from tools.action_item_tools import ACTION_ITEM_UPDATE_SCHEMA
     text = ACTION_ITEM_ADD_SCHEMA["parameters"]["properties"]["category"]["description"]
     for cat in categories.CATEGORIES:
         if set(cat.kinds) & set(categories.REQUIRED_KINDS):
