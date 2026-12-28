@@ -195,7 +195,8 @@ def _handler(tool_name: str, op: Callable[[dict], dict]) -> Callable:
             existing = getattr(exc, "existing", None)
             extra = {"existing_id": existing.id, "existing_card": existing.card, "existing_board": existing.board,
                      "how_to_clear": existing.how_to_clear()} if existing is not None else {}
-            return tool_error(f"{tool_name} refused: {exc}. Nothing was written.", **extra)
+            tail = "" if getattr(exc, "written", False) else " Nothing was written."
+            return tool_error(f"{tool_name} refused: {exc}.{tail}", **extra)
         except Exception as exc:  # health: allow BLE001 -- tool boundary: logged with traceback, returned as a tool error
             logger.exception("%s failed", tool_name)
             return tool_error(f"{tool_name}: {exc}")

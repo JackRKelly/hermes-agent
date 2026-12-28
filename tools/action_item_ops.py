@@ -143,8 +143,10 @@ def _write(kb, conn, board: str, task, caller: Caller, env: dict,
     kb.add_comment(conn, task.id, author=caller.profile, body=body)
     event_id = _park(kb, conn, task, caller, reason, current)
     if event_id is None:
-        raise ItemRefused(f"could not park {task.id} (its status changed); the item comment was written "
-                          "but no park binds it, so it is never shown. Nothing else changed")
+        written = "the category comment and the item comment were" if category is not None \
+            else "the item comment was"
+        raise ItemRefused(f"could not park {task.id} (its status changed); {written} written but no park "
+                          "binds the item, so it is never shown", written=True)
     spec = spec_for(env["kind"])
     landed = kb.get_task(conn, task.id)
     result = {"ok": True, "id": item_id(board, task.id, event_id), "binding_hash": spec.binding_hash(env),
@@ -172,9 +174,10 @@ def _card_deadline(board: Any, card: str) -> Optional[str]:
 def _category_offered() -> bool:
     """Whether this process's ``action_item_add`` takes ``category``. The tool module imports this one on first
     use, so a process that started before a deploy runs it under its old schema, which refuses the argument:
-    requiring a category there would leave no way to park a ``user_task`` or ``other``."""
-    schema = registry.get_schema("action_item_add") or {}
-    return "category" in schema.get("parameters", {}).get("properties", {})
+    requiring a category there would leave no way to park a ``user_task`` or ``other``. A process that never
+    registered the tool (a script importing this module) has no old schema to honour, so it requires one."""
+    schema = registry.get_schema("action_item_add")
+    return schema is None or "category" in schema.get("parameters", {}).get("properties", {})
 
 
 def add_item(args: dict, *, sources: Optional[LiveSources] = None) -> dict:
