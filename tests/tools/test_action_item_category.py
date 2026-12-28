@@ -168,3 +168,75 @@ def test_the_tool_text_comes_from_the_table():
             assert f"{cat.value} = {cat.meaning}" in text
     assert "category" in ACTION_ITEM_UPDATE_SCHEMA["parameters"]["properties"]
     assert HEAD  # imported fixtures stay used
+
+
+# --- refusals after validation write no category comment -------------------------------------------
+
+def category_comments(tid):
+    return [c.body for c in card_state(tid)[1] if c.body.startswith("[action-category]")]
+
+
+def test_an_update_whose_item_comment_already_exists_writes_no_category_comment(board, monkeypatch):
+    """Changing the ask and then changing it back rebuilds an earlier item comment: a duplicate, refused
+    before the write, so the category comment must not land either."""
+    tid, item = parked(monkeypatch)
+    second = call("action_item_update", id=item, ask="Sign in to Linear today?")
+    assert second["ok"], second
+    out = call("action_item_update", id=second["id"], ask=USER_TASK["ask"], category="in_person")
+    assert "identical item comment already exists" in out["error"]
+    assert category_comments(tid) == ["[action-category] computer"]
+
+
+def test_an_update_the_park_reason_cannot_carry_writes_no_category_comment(board, monkeypatch):
+    from tools import action_item_ops as ops
+
+    def refuse(env):
+        raise ops.SchemaError("the park reason cannot carry this item")
+
+    tid, item = parked(monkeypatch)
+    monkeypatch.setattr(ops, "_prepare", refuse)
+    out = call("action_item_update", id=item, ask="Sign in to Linear today?", category="in_person")
+    assert "cannot carry this item" in out["error"]
+    assert category_comments(tid) == ["[action-category] computer"]
+
+
+def test_a_failed_park_says_what_was_written(board, monkeypatch):
+    from tools import action_item_ops as ops
+
+    tid = worker(monkeypatch)
+    monkeypatch.setattr(ops, "_park", lambda *args, **kwargs: None)
+    out = call("action_item_add", **USER_TASK, category="computer")
+    assert "the category comment and the item comment were written" in out["error"]
+    assert "Nothing" not in out["error"]
+    assert category_comments(tid) == ["[action-category] computer"]
+    out = call("action_item_add", **MERGE)
+    assert "the item comment was written" in out["error"] and "Nothing" not in out["error"]
+
+
+# --- refusal text and tool text ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("kind, tie", [("user_task", "in_person wins, then money"), ("other", "money wins"),
+                                       ("pr_merge", None), ("send_email", None), ("design_decision", None)])
+def test_the_tie_break_is_shown_only_where_two_values_can_fit(kind, tie):
+    with pytest.raises(categories.SchemaError) as refused:
+        categories.validate(kind, "bogus", required=True)
+    assert ("If it fits two" in str(refused.value)) == (tie is not None)
+    if tie:
+        assert tie in str(refused.value)
+
+
+def test_the_category_tool_text_stays_small():
+    import json
+    from tools.action_item_tools import ACTION_ITEM_UPDATE_SCHEMA
+    props = [s["parameters"]["properties"]["category"] for s in (ACTION_ITEM_ADD_SCHEMA, ACTION_ITEM_UPDATE_SCHEMA)]
+    assert sum(len(json.dumps(p)) for p in props) < 900  # sent to every agent on every call
+
+
+def test_a_process_without_the_tool_registered_requires_a_category(board, monkeypatch):
+    from tools import action_item_ops as ops
+    monkeypatch.setattr(ops.registry, "get_schema", lambda name: None)
+    assert ops._category_offered() is True
+    tid = worker(monkeypatch)
+    with pytest.raises(categories.SchemaError, match="category: required"):  # the handler's dispatch needs the schema
+        ops.add_item(dict(USER_TASK))
+    assert nothing_written(tid)

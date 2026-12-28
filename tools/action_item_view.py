@@ -21,7 +21,12 @@ ITEM_ID_RE = re.compile(r"^(?P<board>[A-Za-z0-9][A-Za-z0-9_-]{0,63}):(?P<card>[A
 
 
 class ItemRefused(ValueError):
-    """An action item call that cannot proceed; nothing was written."""
+    """An action item call that cannot proceed; nothing was written unless ``written`` says the refusal
+    came after comments landed (then its text names what was written)."""
+
+    def __init__(self, message: str = "", *, written: bool = False) -> None:
+        super().__init__(message)
+        self.written = written
 
 
 def parse_item_id(item_id: Any) -> tuple[str, str, int]:

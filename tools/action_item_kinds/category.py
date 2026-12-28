@@ -24,24 +24,23 @@ class Category:
     kinds: tuple[str, ...]  # the item kinds this value is allowed on
 
 
-# Order matters: it is the order of the tool text and of every refusal. When an ask fits two values,
-# the earlier one in this table wins (in_person, then money).
+# Order matters: it is the order of the tool text and of every refusal. The tie-break is stated per
+# kind in TIE_BREAK below, not read from this order (for user_task it is in_person, then money).
 CATEGORIES: tuple[Category, ...] = (
-    Category("in_person", "Jack must be somewhere or touch something (mail a form, plug in a cable)",
+    Category("in_person", "Jack must be somewhere or touch something",
              ("user_task",)),
-    Category("computer", "he does it himself online (sign in, run a command, submit a form)", ("user_task",)),
+    Category("computer", "he does it himself online", ("user_task",)),
     Category("money", "pay, buy, refund, or cancel something with a cost", ("user_task", "other")),
     Category("merge", "a merge he makes himself on GitHub", ("pr_merge", "user_task")),
     Category("linkedin", "a LinkedIn post", ("other",)),
     Category("message", "another external post or message", ("send_email", "send_message", "other")),
-    Category("approval", "anything else an agent does after his yes (deploy, restart, account or config change)",
+    Category("approval", "anything else an agent does after his yes",
              ("other",)),
     Category("decision", "Jack answers questions", ("design_decision",)),
 )
 
 # Kinds that name no single category, so the agent must pick one and the tool stores it.
 REQUIRED_KINDS = ("user_task", "other")
-FIXED_KINDS = ("pr_merge", "send_email", "send_message", "design_decision")
 
 
 def allowed(kind: str) -> tuple[Category, ...]:
@@ -64,10 +63,15 @@ def validate(kind: str, value: Any, *, required: bool) -> Optional[str]:
     return value if kind in REQUIRED_KINDS else None
 
 
+# The tie-break shown in a refusal, only for the kinds where two values can both fit.
+TIE_BREAK = {"user_task": " If it fits two, in_person wins, then money.",
+             "other": " If it fits two, money wins."}
+
+
 def _refusal(kind: str, why: str) -> str:
     example = allowed(kind)[0].value
-    return (f"category: {why}. Allowed for {kind}: {_choices(kind)}. If it fits two, in_person wins, then "
-            f'money. Example: category="{example}"')
+    return (f"category: {why}. Allowed for {kind}: {_choices(kind)}.{TIE_BREAK.get(kind, '')} "
+            f'Example: category="{example}"')
 
 
 def comment_body(value: str) -> str:
@@ -76,13 +80,10 @@ def comment_body(value: str) -> str:
 
 def add_text() -> str:
     """The ``category`` argument text of ``action_item_add``, built from the table."""
-    per_kind = "; ".join(f"{kind}: {', '.join(c.value for c in allowed(kind))}" for kind in REQUIRED_KINDS)
+    required = " and ".join(REQUIRED_KINDS)
     meanings = "; ".join(f"{c.value} = {c.meaning}" for c in CATEGORIES if set(c.kinds) & set(REQUIRED_KINDS))
-    fixed = ", ".join(f"{kind} {allowed(kind)[0].value}" for kind in FIXED_KINDS)
-    return (f"Required for {per_kind}. The other kinds fix it ({fixed}): omit it or pass that value. "
-            f"{meanings}. If it fits two, in_person wins, then money.")
+    return f"Required for {required}; omit it for other kinds. {meanings}. If it fits two, in_person wins, then money."
 
 
-UPDATE_TEXT = ("Optional: the new category of a user_task or other item, written with this re-park. On its "
-               "own it is refused (a re-park voids Jack's approval): add the card comment "
-               f"`{MARKER} <value>` instead.")
+UPDATE_TEXT = (f"Optional: new category of a user_task or other item. Alone it is refused (a re-park voids "
+               f"Jack's approval): add the card comment `{MARKER} <value>` instead.")
