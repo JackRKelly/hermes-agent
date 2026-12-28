@@ -13,6 +13,7 @@ import json
 import logging
 from typing import Callable
 
+from tools.action_item_kinds import category as categories
 from tools.action_item_kinds import readability as rd
 from tools.action_item_kinds.core import STATIC_LINK_HOSTS, SchemaError
 from tools.action_item_kinds.registry import KINDS
@@ -120,6 +121,8 @@ ACTION_ITEM_ADD_SCHEMA = {
             "kind": {"type": "string", "enum": sorted(KINDS)},
             "payload": {"type": "object", "description": "The kind's agent fields (see the description)."},
             **_ENVELOPE,
+            "category": {"type": "string", "enum": [c.value for c in categories.CATEGORIES],
+                         "description": categories.add_text()},
             "card": {"type": "string", "description": "A card you own, when this session has no Kanban task."},
             "board": {"type": "string", "description": "Board slug; defaults to the current board."},
         },
@@ -138,7 +141,9 @@ ACTION_ITEM_UPDATE_SCHEMA = {
     "parameters": {
         "type": "object",
         "properties": {"id": _ID, "payload": {"type": "object", "description": "Changed agent fields."},
-                       **_ENVELOPE},
+                       **_ENVELOPE,
+                       "category": {"type": "string", "enum": [c.value for c in categories.CATEGORIES],
+                                    "description": categories.UPDATE_TEXT}},
         "required": ["id"],
     },
 }
