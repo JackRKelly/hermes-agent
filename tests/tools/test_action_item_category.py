@@ -236,3 +236,7 @@ def test_a_process_without_the_tool_registered_requires_a_category(board, monkey
     from tools import action_item_ops as ops
     monkeypatch.setattr(ops.registry, "get_schema", lambda name: None)
     assert ops._category_offered() is True
+    tid = worker(monkeypatch)
+    with pytest.raises(categories.SchemaError, match="category: required"):  # the handler's dispatch needs the schema
+        ops.add_item(dict(USER_TASK))
+    assert nothing_written(tid)

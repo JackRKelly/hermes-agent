@@ -24,13 +24,13 @@ class Category:
     kinds: tuple[str, ...]  # the item kinds this value is allowed on
 
 
-# Order matters: it is the order of the tool text and of every refusal. When an ask fits two values,
-# the earlier one in this table wins (in_person, then money).
+# Order matters: it is the order of the tool text and of every refusal. The tie-break is stated per
+# kind in TIE_BREAK below, not read from this order (for user_task it is in_person, then money).
 CATEGORIES: tuple[Category, ...] = (
     Category("in_person", "Jack must be somewhere or touch something",
              ("user_task",)),
     Category("computer", "he does it himself online", ("user_task",)),
-    Category("money", "pay, buy, refund or cancel something", ("user_task", "other")),
+    Category("money", "pay, buy, refund, or cancel something with a cost", ("user_task", "other")),
     Category("merge", "a merge he makes himself on GitHub", ("pr_merge", "user_task")),
     Category("linkedin", "a LinkedIn post", ("other",)),
     Category("message", "another external post or message", ("send_email", "send_message", "other")),
@@ -41,7 +41,6 @@ CATEGORIES: tuple[Category, ...] = (
 
 # Kinds that name no single category, so the agent must pick one and the tool stores it.
 REQUIRED_KINDS = ("user_task", "other")
-FIXED_KINDS = ("pr_merge", "send_email", "send_message", "design_decision")
 
 
 def allowed(kind: str) -> tuple[Category, ...]:
@@ -86,5 +85,5 @@ def add_text() -> str:
     return f"Required for {required}; omit it for other kinds. {meanings}. If it fits two, in_person wins, then money."
 
 
-UPDATE_TEXT = (f"Optional. A category alone is refused (a re-park voids Jack's approval): add the card comment "
-               f"`{MARKER} <value>` instead.")
+UPDATE_TEXT = (f"Optional: new category of a user_task or other item. Alone it is refused (a re-park voids "
+               f"Jack's approval): add the card comment `{MARKER} <value>` instead.")
