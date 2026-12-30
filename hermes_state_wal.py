@@ -31,9 +31,10 @@ _WAL_INCOMPAT_MARKERS = ("locking protocol", "not authorized", "disk i/o error")
 _WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB
 # state.db writer auto-checkpoint, in pages (SQLite's default is 1000). A message commit dirties ~33 pages and the
 # same hot pages (FTS segments, session indexes) recur in every commit, so checkpointing every ~30 commits copies each
-# of them back ~30 times; letting the WAL fill to its size limit first copies each once. Same bound as the WAL cap:
-# 16000 x 4 KiB pages = 64 MiB. Durability is unchanged (commits are synced to the WAL, not to the checkpoint).
-WRITER_WAL_AUTOCHECKPOINT_PAGES = _WAL_SIZE_LIMIT_BYTES // 4096
+# of them back ~30 times; letting the WAL fill to its size limit first copies each once. Sized so a full WAL (each
+# frame is a page plus a 24-byte header) stays under the cap and is never trimmed. Durability is unchanged: commits
+# are synced to the WAL either way.
+WRITER_WAL_AUTOCHECKPOINT_PAGES = _WAL_SIZE_LIMIT_BYTES // (4096 + 24)
 
 # Once-per-process-per-db_label dedup sets (kanban_db.connect() runs on every kanban operation, so an undeduped
 # line would repeat per connection). Tests clear these via ``hermes_state_wal.<name>``.
