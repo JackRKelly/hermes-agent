@@ -182,23 +182,29 @@ def test_only_tracked_files_arrive(repo, reference, monkeypatch):
     assert git(card2, 'status', '--porcelain', '--ignored') == ''
 
 
-@pytest.mark.parametrize('damage', ['edit', 'untracked', 'staged', 'marker-removed', 'marker-stale', 'head-moved'])
+def stage_an_edit(repo, refdir):
+    (refdir / 'tree' / 'src' / 'a.txt').write_text('dirty')
+    git(refdir / 'tree', 'add', 'src/a.txt')
+
+
+def move_head(repo, refdir):
+    advance(repo)
+    git(refdir / 'tree', 'checkout', '-q', '--detach', git(repo, 'rev-parse', 'HEAD'))
+
+
+DAMAGES = {
+    'edit': lambda repo, refdir: (refdir / 'tree' / 'src' / 'a.txt').write_text('dirty'),
+    'untracked': lambda repo, refdir: (refdir / 'tree' / 'stray').write_text('x'),
+    'staged': stage_an_edit,
+    'marker-removed': lambda repo, refdir: clone._marker(refdir).unlink(),  # what a refresh that died halfway leaves
+    'marker-stale': lambda repo, refdir: clone._write_marker(refdir, 'f' * 40),
+    'head-moved': move_head,
+}
+
+
+@pytest.mark.parametrize('damage', DAMAGES)
 def test_unusable_reference_falls_back_then_is_rebuilt(repo, reference, tmp_path, monkeypatch, damage):
-    tree = reference / 'tree'
-    if damage == 'edit':
-        (tree / 'src' / 'a.txt').write_text('dirty')
-    elif damage == 'untracked':
-        (tree / 'stray').write_text('x')
-    elif damage == 'staged':
-        (tree / 'src' / 'a.txt').write_text('dirty')
-        git(tree, 'add', 'src/a.txt')
-    elif damage == 'marker-removed':
-        clone._marker(reference).unlink()  # what a refresh that died halfway leaves
-    elif damage == 'marker-stale':
-        clone._write_marker(reference, 'f' * 40)
-    else:
-        advance(repo)
-        git(tree, 'checkout', '-q', '--detach', git(repo, 'rev-parse', 'HEAD'))
+    DAMAGES[damage](repo, reference)
     used = clone_used(monkeypatch)
     card = add(repo, 'card')
     assert not used
@@ -219,36 +225,50 @@ def test_no_reference_yet(repo, monkeypatch):
     assert not clone.is_reference_path(card) and clone.is_reference_path(refdir / 'tree')
 
 
-@pytest.mark.parametrize('failure', ['clone-file', 'populate', 'move', 'volume', 'lock'])
+def break_clone_file(refdir, monkeypatch):
+    original, calls = clone._clone_file, []
+
+    def flaky(src, dst):
+        calls.append(src)
+        if len(calls) == 3:
+            raise OSError('Operation not supported')  # e.g. the volume is not APFS
+        return original(src, dst)
+
+    monkeypatch.setattr(clone, '_clone_file', flaky)
+
+
+def break_populate(refdir, monkeypatch):
+    monkeypatch.setattr(clone, '_populate', lambda *a: (_ for _ in ()).throw(clone.CloneFailed('boom')))
+
+
+def break_move(refdir, monkeypatch):
+    original_call = clone._Git.__call__
+
+    def failing(self, cwd, *args, **kw):
+        if args[:2] == ('worktree', 'move') and clone.REFERENCE_DIRNAME in args[2]:
+            raise clone.CloneFailed('boom')
+        return original_call(self, cwd, *args, **kw)
+
+    monkeypatch.setattr(clone._Git, '__call__', failing)
+
+
+def pretend_other_volume(refdir, monkeypatch):
+    monkeypatch.setattr(clone, '_same_volume', lambda a, b: False)
+
+
+def keep_lock_busy(refdir, monkeypatch):
+    monkeypatch.setattr(clone, 'LOCK_WAIT_SECONDS', 0.2)
+    return hold_lock(refdir)  # the test calls it to release
+
+
+FAILURES = {'clone-file': break_clone_file, 'populate': break_populate, 'move': break_move,
+            'volume': pretend_other_volume, 'lock': keep_lock_busy}
+
+
+@pytest.mark.parametrize('failure', FAILURES)
 def test_fallback_leaves_nothing_half_made(repo, reference, tmp_path, monkeypatch, failure):
     advance(repo)
-    release = None
-    if failure == 'clone-file':
-        original, calls = clone._clone_file, []
-
-        def flaky(src, dst):
-            calls.append(src)
-            if len(calls) == 3:
-                raise OSError('Operation not supported')  # e.g. the volume is not APFS
-            return original(src, dst)
-
-        monkeypatch.setattr(clone, '_clone_file', flaky)
-    elif failure == 'populate':
-        monkeypatch.setattr(clone, '_populate', lambda *a: (_ for _ in ()).throw(clone.CloneFailed('boom')))
-    elif failure == 'move':
-        original_call = clone._Git.__call__
-
-        def failing(self, cwd, *args, **kw):
-            if args[:2] == ('worktree', 'move') and clone.REFERENCE_DIRNAME in args[2]:
-                raise clone.CloneFailed('boom')
-            return original_call(self, cwd, *args, **kw)
-
-        monkeypatch.setattr(clone._Git, '__call__', failing)
-    elif failure == 'volume':
-        monkeypatch.setattr(clone, '_same_volume', lambda a, b: False)
-    else:
-        monkeypatch.setattr(clone, 'LOCK_WAIT_SECONDS', 0.2)
-        release = hold_lock(reference)
+    release = FAILURES[failure](reference, monkeypatch)
     used = clone_used(monkeypatch)
     try:
         card = add(repo, 'card')
