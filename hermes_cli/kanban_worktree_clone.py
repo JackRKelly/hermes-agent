@@ -324,11 +324,13 @@ def _refresh(git: _Git, refdir: Path, wanted: str) -> None:
         _write_marker(refdir, git(tree, "rev-parse", "HEAD").strip())
 
 
-def clone_from_reference(root: Path, target: Path, branch: str, branch_exists: bool) -> bool:
+def clone_from_reference(root: Path, target: Path, branch: str, branch_exists: bool,
+                         start: str = "HEAD") -> bool:
     """Create the linked worktree *target* for *branch* by cloning the reference -> True, or False
     when the caller must run a normal ``git worktree add`` (nothing is left behind either way).
 
-    *branch* is created from ``HEAD`` of *root* unless *branch_exists*, exactly like the normal path.
+    *branch* is created from *start* (``HEAD`` of *root*, or the configured base commit) unless
+    *branch_exists*, exactly like the normal path.
 
     Why two cards at once, or a refresh during a copy, cannot mix trees: a copy holds the
     reference's lock *shared* from the clean check to the last read of it; a refresh needs it
@@ -339,7 +341,7 @@ def clone_from_reference(root: Path, target: Path, branch: str, branch_exists: b
     try:
         git, refdir = _prepare(root)
         _reap_dead_staging(root, refdir, git)  # first: a dead tree still holds its card's branch
-        return _clone(git, root, refdir, target, branch, branch_exists)
+        return _clone(git, root, refdir, target, branch, branch_exists, start)
     except CloneUnavailable as exc:
         logger.info("worktree clone skipped for %s: %s", target.name, exc)
     except (CloneFailed, OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -347,7 +349,8 @@ def clone_from_reference(root: Path, target: Path, branch: str, branch_exists: b
     return False
 
 
-def _clone(git: _Git, root: Path, refdir: Path, target: Path, branch: str, branch_exists: bool) -> bool:
+def _clone(git: _Git, root: Path, refdir: Path, target: Path, branch: str, branch_exists: bool,
+           start: str) -> bool:
     tree = refdir / "tree"
     if not tree.is_dir():
         raise CloneUnavailable("no reference yet")
@@ -356,7 +359,7 @@ def _clone(git: _Git, root: Path, refdir: Path, target: Path, branch: str, branc
         raise CloneUnavailable("reference is on another volume")
     if os.path.lexists(target):
         raise CloneUnavailable("target path already exists")  # the normal path reports it, cheaply
-    wanted = git(root, "rev-parse", "--verify", branch if branch_exists else "HEAD").strip()
+    wanted = git(root, "rev-parse", "--verify", branch if branch_exists else start).strip()
     for attempt in range(2):
         with _locked(refdir / "lock", exclusive=False) as got:
             if not got:
@@ -365,7 +368,7 @@ def _clone(git: _Git, root: Path, refdir: Path, target: Path, branch: str, branc
             if ref_commit is None:
                 raise CloneUnavailable("reference missing, dirty or half-refreshed")
             if _behind(git, tree, ref_commit, wanted) <= MAX_COMMITS_BEHIND:
-                _materialize(git, root, refdir, target, branch, branch_exists, ref_commit)
+                _materialize(git, root, refdir, target, branch, branch_exists, ref_commit, wanted)
                 return True
         if attempt:
             break
@@ -374,11 +377,11 @@ def _clone(git: _Git, root: Path, refdir: Path, target: Path, branch: str, branc
 
 
 def _materialize(git: _Git, root: Path, refdir: Path, target: Path, branch: str,
-                 branch_exists: bool, ref_commit: str) -> None:
+                 branch_exists: bool, ref_commit: str, wanted: str) -> None:
     """Build the card tree in ``staging/`` and rename it to *target*; caller holds the shared lock."""
     tree = refdir / "tree"
     with _staging_slot(refdir, f"{target.name}.{uuid.uuid4().hex[:8]}") as staging:
-        args = [str(staging), branch] if branch_exists else ["-b", branch, str(staging), "HEAD"]
+        args = [str(staging), branch] if branch_exists else ["-b", branch, str(staging), wanted]
         try:
             git(root, "worktree", "add", "--no-checkout", *args)
             _populate(git, tree, staging)

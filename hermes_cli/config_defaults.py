@@ -1931,6 +1931,9 @@ DEFAULT_CONFIG = {
         # never counts against a card. See the kanban docs, "Disk guard".
         "disk_guard": {"enabled": True, "heavy_min_free_gb": 40, "all_min_free_gb": 20, "resume_margin_gb": 5,
                        "heavy_assignees": ["crew-pilot-*-builder"], "extra_paths": []},
+        # Repository checkout path -> git ref a NEW card branch starts from instead of that checkout's
+        # HEAD, e.g. {"~/Code/Cybership/v2": "origin/dev"}. Read per worktree, no fetch. {} = HEAD.
+        "worktree_base_refs": {},
         # Provider breaker and opt-in idle reclaim (0 = off): see the kanban docs, "Provider breaker".
         "provider_breaker": {"failures": 3, "window_seconds": 300, "probe_seconds": 90, "max_probe_wait_seconds": 1800},
         "idle_reclaim_minutes": 0, "idle_reclaim_grace_minutes": 5,
