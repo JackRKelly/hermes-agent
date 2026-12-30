@@ -715,10 +715,114 @@
   // Root page
   // -------------------------------------------------------------------------
 
-  // Blocking view: mount instead of the grid so no editing or dispatch actions run.
+  // <wait-view> Blocking view: mount instead of the grid so no editing or dispatch actions run.
+  // Everything between the markers is pure or a small component, so tests run this exact text.
   const waitColors = { todo: 'var(--color-muted-foreground)', scheduled: '#4887d6', blocked: 'var(--color-destructive)', triage: '#b47dd6', ready: '#d4a335', running: '#3fb97d' };
   const waitLabel = { todo: 'To do', scheduled: 'Scheduled', blocked: 'Blocked', triage: 'Triage', ready: 'Ready', running: 'Running' };
-  const impact = n => `Blocks ${n} card${n === 1 ? '' : 's'}`;
+
+  // The API names a group by key and the page words it: key -> [name, line under the row].
+  // An unknown key shows its own name and no line, so a newer API still renders.
+  const WAIT_GROUPS = {
+    'Holds': ['On hold', 'Paused on purpose. Each card says who paused it and what ends the pause. Captain starts it again then.'],
+    'Waiting on another card': ['Waiting on another card', 'Each one starts by itself when the card it waits for is done. Nobody has to act here.'],
+    'Crashed or stuck': ['Crashed or stuck', 'Something failed or is running late. Captain looks at these next.'],
+    'Waiting on Jack': ['Waiting on Jack', 'Needs an answer or an approval. Jack acts next, in Action Items.'],
+    'Waiting on CI': ['Waiting on tests', 'Automatic tests are still running. The card continues by itself when they finish.'],
+    'Waiting on a merge or release': ['Waiting on a merge or release', 'A PR has to merge or a release has to go out first.'],
+    'Migration order': ['Waiting on an earlier database change', 'Database changes go in one at a time, in order. These go after an earlier one.'],
+    'Captain triage': ['Waiting on Captain', 'Captain decides what happens next.'],
+    'Timed re-check': ['Waiting for a date', 'Nothing to do yet. Each card looks again by itself on its date.'],
+    'Ready to start': ['Ready to start', 'Nothing is in the way. Each one starts when a worker is free.'],
+    'Other': ['Other', "This page can't sort these. Open a card to read its reason."],
+  };
+
+  function waitGroupInfo(key) {
+    const known = WAIT_GROUPS[key];
+    return known ? { name: known[0], line: known[1] } : { name: key, line: '' };
+  }
+
+  const cardsText = n => `${n.toLocaleString()} card${n === 1 ? '' : 's'}`;
+  // "142 cards are waiting for this"; nothing at all when no card waits.
+  const waitingSentence = n => n ? `${cardsText(n)} ${n === 1 ? 'is' : 'are'} waiting for this` : '';
+  const waitingShort = n => n ? `${cardsText(n)} waiting` : '';
+  // The group row: its own size first, then how many other cards wait for it.
+  function groupText(name, size, others) {
+    const them = size === 1 ? 'it' : 'these';
+    const wait = others
+      ? `${others.toLocaleString()} other card${others === 1 ? ' is' : 's are'} waiting for ${them}.`
+      : `No other cards are waiting for ${them}.`;
+    return { head: `${name}: ${cardsText(size)}.`, wait };
+  }
+
+  // parent -> children, over every link the API sent (including cards a filter hides).
+  function waitChildren(edges) {
+    const kids = new Map();
+    for (const [a, b] of edges) {
+      if (!kids.has(a)) kids.set(a, []);
+      kids.get(a).push(b);
+    }
+    return kids;
+  }
+
+  // The cards that wait for any of `starts`, each once. The walk goes through running cards
+  // but never counts them (a running card isn't waiting) and never counts a start card.
+  function waitReach(starts, kids, cards) {
+    const seen = new Set(starts);
+    const found = new Set();
+    const stack = Array.from(seen);
+    while (stack.length) {
+      for (const id of kids.get(stack.pop()) || []) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        stack.push(id);
+        if (cards[id] && cards[id].status !== 'running') found.add(id);
+      }
+    }
+    return found;
+  }
+
+  // The hold lines for a card: what the board said, plus what GitHub said when it answered.
+  function holdView(card, live) {
+    if (!card.hold) return null;
+    const extra = (live && live.holds && live.holds[card.id]) || {};
+    const now = extra.now == null ? '' : ` Now: ${extra.now}.`;
+    return { who: card.hold.who, end: card.hold.end + now, ready: card.hold.ready || extra.ready || '' };
+  }
+
+  // Running cards stay as graph context, so a status filter never cuts the chain.
+  function filterWaitCards(all, owner, statuses) {
+    return all.filter(c => (!owner || owner === c.assignee) && (!statuses.length || c.status === 'running' || statuses.includes(c.status)));
+  }
+
+  // Groups for the cards that pass the filters. `reachOf(id)` is the set a card's number counts.
+  function buildWaitGroups(visible, data, live) {
+    const kids = waitChildren(data.edges);
+    const memo = new Map();
+    const reachOf = id => {
+      if (!memo.has(id)) memo.set(id, waitReach([id], kids, data.cards));
+      return memo.get(id);
+    };
+    const ready = card => { const v = holdView(card, live); return v && v.ready ? 1 : 0; };
+    const byKey = new Map();
+    for (const card of visible) {
+      if (card.status === 'running') continue; // Graph context only.
+      if (!byKey.has(card.group)) byKey.set(card.group, []);
+      byKey.get(card.group).push(card);
+    }
+    const groups = Array.from(byKey, ([key, cards]) => {
+      cards.sort((a, b) => ready(b) - ready(a) || reachOf(b.id).size - reachOf(a.id).size || a.title.localeCompare(b.title));
+      const others = waitReach(cards.map(c => c.id), kids, data.cards).size;
+      return { key, ...waitGroupInfo(key), cards, others, ready: cards.filter(ready).length };
+    });
+    groups.sort((a, b) => b.others - a.others || b.cards.length - a.cards.length || a.name.localeCompare(b.name));
+    return { groups, reachOf };
+  }
+
+  // The summary stays up if GitHub (or an older server without this route) says nothing.
+  function loadLive(fetchJSON, url) {
+    return Promise.resolve().then(() => fetchJSON(url))
+      .then(value => (value && typeof value === 'object' ? value : null), () => null);
+  }
 
   function boardHref(taskId) {
     const url = new URL(location.href);
@@ -732,6 +836,7 @@
     const [boards, setBoards] = useState([]);
     const [selected, open] = useState(readTaskParam);
     const [data, setData] = useState(null);
+    const [live, setLive] = useState(null);
     const [error, setError] = useState(false);
     const [refresh, reload] = useState(0);
     useEffect(() => { writeTaskParam(selected); }, [selected]);
@@ -753,18 +858,27 @@
       }).catch(() => { if (active) setError(true); });
       return () => { active = false; };
     }, [board, refresh]);
+    // GitHub facts come after the summary is on screen. A board the user left, or a newer
+    // refresh, drops the old answer through `active`.
+    useEffect(() => {
+      if (!data) return undefined;
+      let active = true;
+      setLive(null);
+      loadLive(SDK.fetchJSON, withBoard(`${API}/blockers/live`, board)).then(value => { if (active) setLive(value); });
+      return () => { active = false; };
+    }, [data]);
     function switchTo(slug) {
-      setData(null); open(null); writeSelectedBoard(slug); setBoard(slug);
+      setData(null); setLive(null); open(null); writeSelectedBoard(slug); setBoard(slug);
     }
     return h('div', { className: 'hermes-kanban kb-waits' },
       h(BoardSwitcher, { board, boardList: boards, onSwitch: switchTo, readOnly: true }),
-      h('div', { className: 'kb-line' }, h('h2', null, 'Blocker summary'),
+      h('div', { className: 'kb-line' }, h('h2', null, "What's holding things up"),
         h('button', { onClick: () => reload(n => n + 1) }, 'Refresh')),
       error ? h('p', { role: 'alert' }, 'Could not load this board. Try refreshing or choose another board.') :
-        data ? h(WaitSummary, { data, open, selected }) : h('p', null, 'Loading cards…'));
+        data ? h(WaitSummary, { data, open, selected, live }) : h('p', null, 'Loading cards…'));
   }
 
-  function WaitSummary({ data, open, selected }) {
+  function WaitSummary({ data, open, selected, live }) {
     const [statuses, setStatuses] = useState([]);
     const [owner, setOwner] = useState('');
     const [wide, setWide] = useState(() => matchMedia('(min-width: 900px)').matches);
@@ -776,16 +890,8 @@
     }, []);
     const all = Object.values(data.cards);
     const owners = Array.from(new Set(all.map(c => c.assignee))).sort();
-    // Running cards stay as graph context, so a status filter never cuts the chain.
-    const visible = all.filter(c => (!owner || owner === c.assignee) && (!statuses.length || c.status === 'running' || statuses.includes(c.status)));
-    const groups = new Map();
-    for (const card of visible.sort((a,b) => b.radius - a.radius || a.title.localeCompare(b.title))) {
-      if (card.status === 'running') continue; // Graph context only.
-      if (!groups.has(card.group)) groups.set(card.group, { name: card.group, cards: [], total: 0 });
-      const group = groups.get(card.group);
-      group.cards.push(card);
-      group.total += card.radius;
-    }
+    const visible = filterWaitCards(all, owner, statuses);
+    const { groups, reachOf } = buildWaitGroups(visible, data, live);
     const current = data.cards[selected];
     return h(React.Fragment, null,
       h('div', { className: 'kb-filters' },
@@ -795,54 +901,51 @@
         }, h('i', { style: { background: waitColors[s] } }), waitLabel[s])),
         h('select', { value: owner, 'aria-label': 'Assignee', onChange: e => setOwner(e.target.value) },
           h('option', { value: '' }, 'All assignees'), owners.map(o => h('option', { key: o }, o)))),
-      !groups.size ? h('p', null, 'No waiting cards match.') :
-        h('small', null, 'Totals add up each card’s impact. Shared dependencies can count more than once.'),
-      h('div', null, Array.from(groups.values()).sort((a,b) => b.total - a.total).map(group =>
-        h(WaitGroup, { key: group.name, group, data, open }))),
-      wide && h(WaitGraph, { visible, data, open }),
+      !groups.length && h('p', null, 'No waiting cards match.'),
+      h('div', null, groups.map(group => h(WaitGroup, { key: group.key, group, data, open, live, reachOf }))),
+      wide && h(WaitGraph, { visible, data, open, reachOf }),
       selected && h(TaskDrawer, { taskId: selected, readOnly: true, onClose: () => open(null) },
         h('div', { className: 'hermes-kanban-drawer-body' }, current ? h(React.Fragment, null,
-          h('h2', null, current.title), h('p', null, current.group),
-          h(WaitCard, { card: current, data, open, detail: true }),
+          h('h2', null, current.title), h('p', null, waitGroupInfo(current.group).name),
+          h(WaitCard, { card: current, data, open, live, reachOf, detail: true }),
           // Navigation only: the board view carries the full card and its controls.
           h('p', { className: 'kb-open' }, h('a', { href: boardHref(selected) }, 'Open on board')),
-          data.edges.filter(([,b]) => b === selected).map(([a]) => h('button', { key: a, onClick: () => open(a) }, 'Parent: ', data.cards[a].title))) : 'This card is no longer in the summary.')));
+          data.edges.filter(([,b]) => b === selected).map(([a]) => h('button', { key: a, onClick: () => open(a) }, 'Waiting for: ', data.cards[a].title))) : 'This card is no longer in the summary.')));
   }
 
-  function WaitGroup({ group, open, data }) {
+  function WaitGroup({ group, open, data, live, reachOf }) {
     // Don't mount hundreds of rows for closed groups.
     const [expanded, expand] = useState(false);
+    const text = groupText(group.name, group.cards.length, group.others);
     return h('section', { className: 'kb-group' },
       h('button', { className: 'kb-line', 'aria-expanded': expanded, onClick: () => expand(!expanded) },
-        h('span', null, expanded ? '▾ ' : '▸ ', group.name, h('strong', null, group.cards.length)),
-        h('small', null, `${group.total.toLocaleString()} downstream`)),
-      expanded && group.cards.map(card => h(WaitCard, { key: card.id, card, open, data })));
+        h('span', null, expanded ? '▾ ' : '▸ ', text.head),
+        h('small', null, text.wait, group.ready ? ` ${group.ready} may be ready to start.` : '')),
+      group.line && h('p', { className: 'kb-note' }, group.line),
+      expanded && group.cards.map(card => h(WaitCard, { key: card.id, card, open, data, live, reachOf })));
   }
 
-  function WaitCard({ card, open, data, detail }) {
+  function WaitCard({ card, open, data, live, reachOf, detail }) {
     const [expanded, expand] = useState(false);
-    const behind = new Set();
-    if (expanded || detail) {
-      // Visit each downstream card just once, even in diamonds or cycles.
-      const children = new Map();
-      for (const [a,b] of data.edges) {
-        if (!children.has(a)) children.set(a, []);
-        children.get(a).push(b);
-      }
-      behind.add(card.id);
-      for (const id of behind) for (const child of children.get(id) || []) behind.add(child);
-      behind.delete(card.id);
-    }
+    const behind = expanded || detail ? Array.from(reachOf(card.id)) : [];
+    const count = reachOf(card.id).size;
+    const hold = holdView(card, live);
     return h('div', { className: 'kb-row' },
       h(detail ? 'div' : 'button', detail ? {} : { onClick: () => open(card.id) },
-        !detail && h('b', null, card.title), h('span', null, card.reason),
+        !detail && h('b', null, card.title),
+        // A hold in another group (CI, merge) keeps that group's own line, e.g. "Checks for #12".
+        hold && card.group !== 'Holds' && h('span', null, card.reason),
+        h('span', null, hold ? hold.who : card.reason),
+        hold && h('span', null, hold.end),
+        hold && hold.ready && h('span', { className: 'kb-ready' }, `May be ready to start: ${hold.ready}`),
         h('small', null, waitLabel[card.status], ' · ', card.assignee)),
       h('div', { className: 'kb-links' }, card.links.map(link => h('a', { key: link.url, href: link.url }, link.label)),
-        card.radius && !detail ? h('button', { 'aria-expanded': expanded, onClick: () => expand(!expanded) }, impact(card.radius), expanded ? ' ▴' : ' ▾') : h('small', null, impact(card.radius))),
-      Array.from(behind, id => h('button', { key: id, className: 'kb-child', onClick: () => open(id) }, '↳ ', data.cards[id].title)));
+        count && !detail ? h('button', { 'aria-expanded': expanded, onClick: () => expand(!expanded) }, waitingSentence(count), expanded ? ' ▴' : ' ▾') :
+          count ? h('small', null, waitingSentence(count)) : null),
+      behind.map(id => h('button', { key: id, className: 'kb-child', onClick: () => open(id) }, '↳ ', data.cards[id].title)));
   }
 
-  function WaitGraph({ visible, data, open }) {
+  function WaitGraph({ visible, data, open, reachOf }) {
     const [limit, setLimit] = useState(3);
     const ids = new Set(visible.map(c => c.id));
     const parts = new Map();
@@ -855,16 +958,16 @@
       part.edges.push([a,b]);
     }
     const sorted = Array.from(parts.values()).sort((a,b) => b.nodes.size - a.nodes.size);
-    return h('section', { className: 'kb-graph' }, h('h2', null, 'Dependency graph'),
-      h('p', null, 'Arrows point to cards that wait. Rings mark the first blockers.'),
+    return h('section', { className: 'kb-graph' }, h('h2', null, 'Map of waiting cards'),
+      h('p', null, 'Arrows point to the card that is waiting. A ring marks a card that holds up others and waits for nothing itself.'),
       h('div', { className: 'kb-filters' }, Object.keys(waitColors).map(s => h('span', { key: s },
         h('i', { style: { background: waitColors[s] } }), waitLabel[s]))),
       !sorted.length && 'No links between these cards.',
-      sorted.slice(0,limit).map(part => h(WaitPart, { key: part.edges[0][0], part, open })),
+      sorted.slice(0,limit).map(part => h(WaitPart, { key: part.edges[0][0], part, open, reachOf })),
       sorted.length > limit && h('button', { onClick: () => setLimit(limit + 3) }, 'Show more'));
   }
 
-  function WaitPart({ part, open }) {
+  function WaitPart({ part, open, reachOf }) {
     const nodes = Array.from(part.nodes).sort((a,b) => a.layer - b.layer || a.order - b.order);
     const positions = new Map();
     const counts = new Map();
@@ -889,16 +992,18 @@
         }),
         nodes.map(c => {
           const [x,y] = positions.get(c.id);
-          const label = `${c.title} · ${waitLabel[c.status]} · ${impact(c.radius)}`;
+          const count = reachOf(c.id).size;
+          const label = `${c.title} · ${waitLabel[c.status]}${count ? ' · ' + waitingSentence(count) : ''}`;
           return h('g', { key: c.id, transform: `translate(${x},${y})`, role: 'button', tabIndex: 0,
             'aria-label': label, onClick: () => open(c.id), onKeyDown: e => { if (e.key === 'Enter') open(c.id); },
             style: { color: waitColors[c.status] } }, h('title', null, label),
             c.root && h('rect', { x: -99, y: -36, width: 198, height: 72, rx: 14, strokeWidth: 2, fill: 'none' }),
             h('rect', { x: -88, y: -28, width: 176, height: 56, rx: 9 }),
             h('text', { y: -4 }, c.title.length > 23 ? c.title.slice(0,22)+'…' : c.title),
-            h('text', { y: 15 }, c.root ? impact(c.radius) : waitLabel[c.status]));
+            h('text', { y: 15 }, c.root && count ? waitingShort(count) : waitLabel[c.status]));
         })));
   }
+  // </wait-view>
 
   function KanbanPage() {
     const [blocking, setBlocking] = useState(() => new URLSearchParams(location.search).get("view") === "blocking");

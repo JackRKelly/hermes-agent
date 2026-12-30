@@ -1655,9 +1655,11 @@
 .kb-filters i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
 .kb-filters select { max-width: 100%; margin-left: auto; }
 .kb-group { margin-bottom: 5px; }
-.kb-group .kb-line { width: 100%; padding: 12px; font-weight: 600; text-align: left; flex-wrap: nowrap; }
-.kb-line small { white-space: nowrap; font-weight: 500; }
-.kb-line strong { display: inline-block; padding: 1px 8px; background: var(--color-muted); border-radius: 15px; font-size: 13px; margin-left: 6px; }
+.kb-group .kb-line { width: 100%; padding: 12px; font-weight: 600; text-align: left; flex-wrap: wrap; }
+/* The count sentence may wrap: it sits beside the name on a desktop and under it on a phone. */
+.kb-line small { white-space: normal; font-weight: 500; flex: 1 1 15rem; text-align: right; }
+.kb-note { margin: 2px 12px 8px; color: var(--color-muted-foreground); font-size: 13px; }
+.kb-row span.kb-ready { padding: 4px 8px; border-left: 3px solid #d4a335; border-radius: 6px; font-weight: 600; background: color-mix(in srgb, #d4a335 20%, var(--color-card)); }
 .kb-waits button:hover, .kb-tabs button:hover { border-color: var(--color-ring); }
 .kb-row { display: grid; padding: 10px 12px; gap: 6px; border-bottom: 1px solid var(--color-border); overflow-wrap: anywhere; }
 .kb-row > button { background: transparent; text-align: left; padding: 4px; border-color: transparent; }
@@ -1680,5 +1682,5 @@
   .kb-waits .hermes-kanban-boardswitcher-inner .flex { min-width: 0; flex-wrap: wrap; }
   .kb-waits .hermes-kanban-boardswitcher-inner select { min-width: 0; max-width: 100%; }
   .kb-waits .kb-line { padding-inline: 8px; }
-  .kb-waits .kb-line small { font-size: 12px; }
+  .kb-waits .kb-line small { font-size: 12px; text-align: left; }
 }
