@@ -144,7 +144,12 @@ zero outside a kanban task (footprint ladder rung 3).
   card's commit, and one `git worktree move` renames the whole tree into place. Any problem returns
   False and the normal `git worktree add` runs; the first normal add seeds the reference. Being
   under `.git/`, the reference is outside every `.worktrees/` sweep; `audit_external_trees` skips it
-  via `is_reference_path`. Never point a card, a sweeper or an editor at it.
+  via `is_reference_path`. The assistant disk janitor does list it (it is a linked worktree) but
+  skips any tree holding `.keep-full-checkout`, which the reference carries (untracked, so it never
+  reaches a card); without it the janitor's sparse-checkout would fail the clean check. A builder
+  killed mid-copy leaves a `staging/<name>` tree plus a `<name>.lock` the kernel released; the next
+  clone reaps such trees (a live builder holds its lock). Never point a card, a sweeper or an
+  editor at the reference.
 - **Plugin assets:** `plugins/kanban/dashboard/` (web UI) + systemd unit. `kanban_db.connect` is its
   own connection helper — do not alias it to `projects_db.connect` (a path-proximity generator did).
 

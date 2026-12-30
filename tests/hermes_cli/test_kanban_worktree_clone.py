@@ -422,3 +422,74 @@ def test_submodule_repo_is_not_cloned(repo, tmp_path, monkeypatch):
     card = add(repo, 'second')
     assert not used
     assert git(card, 'rev-parse', 'HEAD') == git(repo, 'rev-parse', 'HEAD')
+
+
+def test_clone_that_ran_out_of_time_still_cleans_up_and_falls_back(repo, reference, tmp_path, monkeypatch):
+    advance(repo)
+
+    def spend_the_deadline(git_, src, dst):
+        git_.deadline = clone.time.monotonic() - 1  # every further git call of the clone would raise
+        raise clone.CloneFailed('clone deadline exceeded')
+
+    monkeypatch.setattr(clone, '_populate', spend_the_deadline)
+    card = add(repo, 'card')  # the leftover branch used to make this fail
+    assert snapshot(card) == oracle(repo, tmp_path)
+    assert git(card, 'branch', '--show-current') == 'card'
+    assert staging_left(reference) == []
+
+
+def test_killed_builder_does_not_block_the_retry(repo, reference, tmp_path):
+    import sys
+
+    advance(repo)
+    script = (
+        'import os, signal, sys\n'
+        'from pathlib import Path\n'
+        'from hermes_cli import kanban_worktree_clone as c\n'
+        'c._populate = lambda *a: os.kill(os.getpid(), signal.SIGKILL)\n'
+        'c.clone_from_reference(Path(sys.argv[1]), Path(sys.argv[1]) / ".worktrees" / "card", "card", False)\n'
+    )
+    root = Path(clone.__file__).resolve().parent.parent
+    env = {**os.environ, 'PYTHONPATH': str(root), 'GIT_CONFIG_GLOBAL': os.devnull}
+    done = subprocess.run([sys.executable, '-c', script, str(repo)], env=env, capture_output=True, timeout=120,
+                          check=False)
+    assert done.returncode < 0, done.stderr  # it really was killed mid-copy
+    assert len([n for n in staging_left(reference) if not n.endswith('.lock')]) == 1
+    assert 'staging/card.' in git(repo, 'worktree', 'list', '--porcelain')  # registered, holds the branch
+    card = add(repo, 'card')  # clone and normal checkout would both fail on the held branch
+    assert snapshot(card) == oracle(repo, tmp_path)
+    assert staging_left(reference) == []
+
+
+def test_live_builders_staging_is_not_reaped(repo, reference):
+    with clone._staging_slot(reference, 'card.live0000') as staging:
+        git(repo, 'worktree', 'add', '-q', '--no-checkout', '--detach', str(staging))
+        clone._reap_dead_staging(repo, reference, clone._prepare(repo)[0])
+        assert staging.is_dir()
+    clone._reap_dead_staging(repo, reference, clone._prepare(repo)[0])
+    assert not staging.exists()
+    assert staging_left(reference) == []
+
+
+def test_janitor_opt_out_marker_keeps_the_reference_usable(repo, reference, monkeypatch):
+    tree = reference / 'tree'
+    marker = tree / clone.KEEP_FULL_MARKER
+    assert marker.exists()  # the disk janitor skips a tree holding this file
+    assert clone._ready_commit(clone._prepare(repo)[0], reference) is not None
+    (tree / '.env').write_text('secret')  # any other untracked file still disqualifies it
+    assert clone._ready_commit(clone._prepare(repo)[0], reference) is None
+    (tree / '.env').unlink()
+    monkeypatch.setattr(clone, 'MAX_COMMITS_BEHIND', 1)
+    advance(repo, extra=3)
+    card = add(repo, 'card')  # a refresh runs `clean -x`, which must not leave the marker missing
+    assert marker.exists()
+    assert not (card / clone.KEEP_FULL_MARKER).exists()  # only tracked files arrive
+
+
+def test_existing_target_path_skips_the_copy(repo, reference, monkeypatch):
+    used = clone_used(monkeypatch)
+    (repo / '.worktrees' / 'card').mkdir(parents=True)
+    with pytest.raises(FileExistsError):
+        add(repo, 'card')
+    assert not used
+    assert staging_left(reference) == []

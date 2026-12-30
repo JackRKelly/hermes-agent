@@ -10,7 +10,8 @@ Layout, all inside the repository's common git dir (so ``.worktrees/`` sweepers 
     <common>/hermes-reference/tree      the reference worktree (detached HEAD, no card works here)
     <common>/hermes-reference/ready     the commit the reference holds; absent while it is unusable
     <common>/hermes-reference/lock      flock file: cards hold it shared, a refresh holds it exclusive
-    <common>/hermes-reference/staging/  half-built card trees; moved into place only when whole
+    <common>/hermes-reference/staging/  half-built card trees (each with a <name>.lock held by its
+                                        builder); moved into place only when whole
 
 Every problem makes :func:`clone_from_reference` return False and leave nothing behind, and the
 caller runs today's ``git worktree add``. A card never gets a half-made tree: the clone is built
@@ -43,8 +44,11 @@ MAX_COMMITS_BEHIND = 200
 LOCK_WAIT_SECONDS = 10.0
 # Below ``kanban_db_workspace.WORKTREE_ADD_TIMEOUT`` so the fallback checkout still fits the claim.
 CLONE_DEADLINE_SECONDS = 150.0
-# An abandoned staging dir (its builder was killed) is swept once it is this old.
-_STAGING_MAX_AGE_SECONDS = 24 * 3600
+# Cleanup after a failed or timed-out clone runs outside the clone's deadline, with its own budget.
+CLEANUP_SECONDS = 60.0
+# The disk janitor skips a worktree holding this untracked file (its documented opt-out) instead of
+# sparse-checking it out, which would make the reference "not pristine" and force a full checkout.
+KEEP_FULL_MARKER = ".keep-full-checkout"
 _CLONE_NOFOLLOW = 0x0001  # clonefile(2): clone a symlink itself, never its target
 _GITLINK_MODE = "160000"
 
@@ -86,6 +90,10 @@ class _Git:
     def __init__(self, env: dict, deadline: float) -> None:
         self.env = {**env, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
         self.deadline = deadline
+
+    def for_cleanup(self) -> _Git:
+        """Same environment, new deadline: cleanup must still run when the clone used up its own."""
+        return _Git(self.env, time.monotonic() + CLEANUP_SECONDS)
 
     def __call__(self, cwd: Path | str, *args: str, config: tuple[str, ...] = (), check: bool = True) -> str:
         remaining = self.deadline - time.monotonic()
@@ -158,9 +166,11 @@ def _write_marker(refdir: Path, commit: str) -> None:
 
 
 def _pristine(git: _Git, tree: Path) -> bool:
-    """True when *tree* holds exactly its index: no edit, untracked or ignored file, and no
-    skip-worktree or assume-unchanged entry (those hide edits from ``status``)."""
-    if git(tree, "status", "--porcelain", "--untracked-files=all", "--ignored").strip():
+    """True when *tree* holds exactly its index: no edit, untracked or ignored file (except the
+    janitor opt-out marker), and no skip-worktree or assume-unchanged entry (those hide edits from
+    ``status``)."""
+    status = git(tree, "status", "--porcelain", "--untracked-files=all", "--ignored")
+    if any(line[3:] != KEEP_FULL_MARKER for line in status.splitlines()):
         return False
     return all(line.startswith("H ") for line in git(tree, "ls-files", "-v").splitlines())
 
@@ -219,16 +229,54 @@ def _remove_tree(root: Path, path: Path, git: Optional[_Git] = None) -> None:
                    stdin=subprocess.DEVNULL, check=False, env=git.env if git else None)
 
 
-def _sweep_staging(root: Path, refdir: Path, git: _Git) -> None:
-    """Remove staging dirs whose builder died (called under the exclusive lock)."""
+@contextlib.contextmanager
+def _staging_slot(refdir: Path, name: str) -> Iterator[Path]:
+    """A staging path whose builder holds ``<name>.lock`` until it is done.
+
+    The kernel drops the flock when the builder dies, so :func:`_reap_dead_staging` can tell a live
+    build from an abandoned one without pids or ages. The lock is taken before the directory exists.
+    """
+    import fcntl
+
+    staging = refdir / "staging"
+    staging.mkdir(exist_ok=True)
+    lock = staging / f"{name}.lock"
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the name is new: nobody else holds it
+        yield staging / name
+    finally:
+        with contextlib.suppress(OSError):
+            lock.unlink()
+        os.close(fd)
+
+
+def _reap_dead_staging(root: Path, refdir: Path, git: _Git) -> None:
+    """Remove staging trees whose builder died (killed mid-copy, e.g. by a gateway restart).
+
+    Such a tree stays registered and keeps its card's branch checked out, so a retry (clone or
+    normal checkout) would fail until it is gone. A live builder holds its ``.lock``: skipped.
+    """
+    import fcntl
+
     staging = refdir / "staging"
     if not staging.is_dir():
         return
-    cutoff = time.time() - _STAGING_MAX_AGE_SECONDS
-    for entry in staging.iterdir():
-        with contextlib.suppress(OSError):
-            if entry.stat().st_mtime < cutoff:
-                _remove_tree(root, entry, git)
+    for entry in list(staging.iterdir()):
+        if entry.suffix == ".lock" or not entry.is_dir():
+            continue
+        lock = staging / f"{entry.name}.lock"
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue  # a live builder
+            _remove_tree(root, entry, git.for_cleanup())
+            with contextlib.suppress(OSError):
+                lock.unlink()
+        finally:
+            os.close(fd)
 
 
 def _prepare(root: Path, deadline_s: float = CLONE_DEADLINE_SECONDS) -> tuple[_Git, Path]:
@@ -272,6 +320,7 @@ def _refresh(git: _Git, refdir: Path, wanted: str) -> None:
         git(tree, "clean", "-fdxq")
         if not _pristine(git, tree):
             raise CloneFailed("refreshed reference is not clean")
+        (tree / KEEP_FULL_MARKER).touch()  # after ``clean``, which removes it
         _write_marker(refdir, git(tree, "rev-parse", "HEAD").strip())
 
 
@@ -289,6 +338,7 @@ def clone_from_reference(root: Path, target: Path, branch: str, branch_exists: b
     """
     try:
         git, refdir = _prepare(root)
+        _reap_dead_staging(root, refdir, git)  # first: a dead tree still holds its card's branch
         return _clone(git, root, refdir, target, branch, branch_exists)
     except CloneUnavailable as exc:
         logger.info("worktree clone skipped for %s: %s", target.name, exc)
@@ -304,6 +354,8 @@ def _clone(git: _Git, root: Path, refdir: Path, target: Path, branch: str, branc
     target.parent.mkdir(parents=True, exist_ok=True)
     if not _same_volume(refdir, target.parent):
         raise CloneUnavailable("reference is on another volume")
+    if os.path.lexists(target):
+        raise CloneUnavailable("target path already exists")  # the normal path reports it, cheaply
     wanted = git(root, "rev-parse", "--verify", branch if branch_exists else "HEAD").strip()
     for attempt in range(2):
         with _locked(refdir / "lock", exclusive=False) as got:
@@ -325,22 +377,22 @@ def _materialize(git: _Git, root: Path, refdir: Path, target: Path, branch: str,
                  branch_exists: bool, ref_commit: str) -> None:
     """Build the card tree in ``staging/`` and rename it to *target*; caller holds the shared lock."""
     tree = refdir / "tree"
-    staging = refdir / "staging" / f"{target.name}.{uuid.uuid4().hex[:8]}"
-    staging.parent.mkdir(exist_ok=True)
-    args = [str(staging), branch] if branch_exists else ["-b", branch, str(staging), "HEAD"]
-    try:
-        git(root, "worktree", "add", "--no-checkout", *args)
-        _populate(git, tree, staging)
-        if _read_marker(refdir) != ref_commit or git(tree, "rev-parse", "HEAD").strip() != ref_commit:
-            raise CloneFailed("reference changed during the copy")
-        if os.path.lexists(target):
-            raise CloneFailed(f"{target} appeared during the copy")
-        git(root, "worktree", "move", str(staging), str(target))
-    except BaseException:
-        _remove_tree(root, staging, git)
-        if not branch_exists:
-            git(root, "branch", "-D", branch, check=False)  # only ever the branch we just made
-        raise
+    with _staging_slot(refdir, f"{target.name}.{uuid.uuid4().hex[:8]}") as staging:
+        args = [str(staging), branch] if branch_exists else ["-b", branch, str(staging), "HEAD"]
+        try:
+            git(root, "worktree", "add", "--no-checkout", *args)
+            _populate(git, tree, staging)
+            if _read_marker(refdir) != ref_commit or git(tree, "rev-parse", "HEAD").strip() != ref_commit:
+                raise CloneFailed("reference changed during the copy")
+            if os.path.lexists(target):
+                raise CloneFailed(f"{target} appeared during the copy")
+            git(root, "worktree", "move", str(staging), str(target))
+        except BaseException:
+            tidy = git.for_cleanup()  # the clone's own deadline may be spent; cleanup must still run
+            _remove_tree(root, staging, tidy)
+            if not branch_exists:
+                tidy(root, "branch", "-D", branch, check=False)  # only ever the branch we just made
+            raise
 
 
 def seed_reference(root: Path, source: Path) -> None:
@@ -356,21 +408,21 @@ def seed_reference(root: Path, source: Path) -> None:
             if not got or _ready_commit(git, refdir) is not None:
                 return
             _marker(refdir).unlink(missing_ok=True)
-            _sweep_staging(root, refdir, git)
+            _reap_dead_staging(root, refdir, git)
             if (refdir / "tree").exists():
                 _remove_tree(root, refdir / "tree", git)
             if not _pristine(git, source):
                 raise CloneUnavailable("source tree is not clean")
             commit = git(source, "rev-parse", "HEAD").strip()
-            building = refdir / "staging" / f"tree.{uuid.uuid4().hex[:8]}"
-            building.parent.mkdir(exist_ok=True)
-            try:
-                git(root, "worktree", "add", "--no-checkout", "--detach", str(building), commit)
-                _populate(git, source, building)
-                git(root, "worktree", "move", str(building), str(refdir / "tree"))
-            except BaseException:
-                _remove_tree(root, building, git)
-                raise
+            with _staging_slot(refdir, f"tree.{uuid.uuid4().hex[:8]}") as building:
+                try:
+                    git(root, "worktree", "add", "--no-checkout", "--detach", str(building), commit)
+                    _populate(git, source, building)
+                    git(root, "worktree", "move", str(building), str(refdir / "tree"))
+                except BaseException:
+                    _remove_tree(root, building, git.for_cleanup())
+                    raise
+            (refdir / "tree" / KEEP_FULL_MARKER).touch()
             _write_marker(refdir, commit)
             logger.info("worktree reference seeded at %s", commit[:12])
     except CloneUnavailable as exc:
