@@ -44,6 +44,7 @@ class BlockerCard(_CardBase, total=False):
 
     radius: int
     root: bool
+    hold: dict  # who paused it, what ends it, and whether that may already have happened
     component: int
     layer: int
     order: int
@@ -279,7 +280,10 @@ def _layout(cards, parents, children):
     components = []
     seen = set()
     for key, card in cards.items():
-        radius = len(_walk(key, children.__getitem__)) - 1
+        # A running card isn't waiting, so it isn't counted (the walk still passes through it).
+        radius = sum(
+            cards[k]["status"] != "running" for k in _walk(key, children.__getitem__) if k != key
+        )
         card.update(radius=radius, root=not parents[key] and radius > 0)
         if key not in seen and (parents[key] or children[key]):
             part = _walk(key, lambda k: parents[k] + children[k])
@@ -329,7 +333,18 @@ def read_blockers(conn, board):
         for a, b in conn.execute("SELECT parent_id,child_id FROM task_links")
         if a in rows and b in rows
     ]
-    included = waiting | {a for a, b in pairs if b in waiting}
+    # Running cards that lead to a waiting card stay as context, however long the chain of
+    # them, so a walk from a waiting card can pass through them to the cards beyond.
+    behind = defaultdict(list)
+    for a, b in pairs:
+        behind[b].append(a)
+    included = set(waiting)
+    stack = list(waiting)
+    while stack:
+        for a in behind[stack.pop()]:
+            if a not in included:
+                included.add(a)
+                stack.append(a)
     edges = []
     parents = defaultdict(list)
     children = defaultdict(list)
@@ -346,4 +361,15 @@ def read_blockers(conn, board):
         if k in included
     }
     _layout(cards, parents, children)
+    # holds.py imports this module, so it is read here, not at the top.
+    from plugins.kanban.dashboard import holds
+
+    # Any card parked with a `[hold:...]` tag, wherever it is grouped, plus the Holds group.
+    held = [
+        (k, str(rows[k]["reason"] or ""), rows[k]["since"])
+        for k, card in cards.items()
+        if card["group"] == "Holds" or "[hold:" in str(rows[k]["reason"] or "")
+    ]
+    for key, hold in holds.read_holds(conn, held, titles, now).items():
+        cards[key]["hold"] = hold
     return dict(cards=cards, edges=edges)

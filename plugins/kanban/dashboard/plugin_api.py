@@ -408,9 +408,26 @@ def get_blockers(board: str):
 _read_blockers = coalesced_read(get_blockers)
 
 
+def get_blockers_live(board: str):
+    """GitHub facts for the holds, kept apart so a slow or failing GitHub never touches the page."""
+    from plugins.kanban.dashboard.holds import live_facts
+
+    slug = _resolve_board(board) or kanban_db.DEFAULT_BOARD
+    cards = get_blockers(slug)["cards"]
+    return live_facts(slug, {k: c["hold"] for k, c in cards.items() if "hold" in c})
+
+
+_read_blockers_live = coalesced_read(get_blockers_live)
+
+
 @router.get("/blockers")
 async def get_blockers_endpoint(board: Optional[str] = _BOARD_Q):
     return JSONResponse(await _read_blockers(board=board or kanban_db.get_current_board()))
+
+
+@router.get("/blockers/live")
+async def get_blockers_live_endpoint(board: Optional[str] = _BOARD_Q):
+    return JSONResponse(await _read_blockers_live(board=board or kanban_db.get_current_board()))
 
 
 @router.get("/board")

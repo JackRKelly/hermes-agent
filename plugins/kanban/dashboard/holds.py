@@ -1,0 +1,388 @@
+"""Hold lines for the blocking page: who paused a card and what ends the pause.
+
+Read-only. `read_holds` works from the board alone; `live_facts` adds the few
+GitHub facts a hold can name (approved open PRs, merged PRs), behind one
+cached `gh api graphql` call that fails to nothing.
+"""
+
+import json
+import re
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+
+from plugins.kanban.dashboard.blockers import _CARD, _PR, _REPO, _deadline, _pr, sanitize
+
+HOLD_TAG = re.compile(r"\[hold:([\w-]+)")
+
+# People and queues whose hold reads "Paused by ..."; any other tag is an outside party.
+_PAUSERS = {
+    "jack": "Jack",
+    "captain": "Captain",
+    "main-captain": "Captain",
+    "engineering": "Engineering",
+}
+
+_APPROVED = re.compile(
+    r"approved open (?:\(?v2\)? )?PRs? (?:are|is) (\d{1,6}) or fewer", re.IGNORECASE
+)
+_MERGED_WAKE = re.compile(rf"WAKE_WHEN=merged:(?:(?P<repo>{_REPO})#|#)?(?P<num>\d{{1,9}})")
+_UNTIL_MERGES = re.compile(
+    rf"\buntil\s+(?P<ref>(?:{_REPO}|v2|assistant|hermes-agent)?#\d{{1,9}})\s+(?:is\s+|gets\s+)?merge[sd]?\b",
+    re.IGNORECASE,
+)
+_DONE_WAKE = re.compile(r"WAKE_WHEN=done:(t_[a-zA-Z0-9]{8})\b")
+# The comment phrasings that state a hold's end (design rule 4).
+_STATES_END = re.compile(
+    r"\bend condition\s*[:\-\u2013\u2014]|\b(?:hold|wait|pause) ends when\b|\blifts? when\b",
+    re.IGNORECASE,
+)
+# A reason sentence that says when the pause lifts (rule 5): a verb and a time word.
+_END_VERB = re.compile(r"\b(?:wake|lifts?|lifted|resumes?|ends?|kept open)\b", re.IGNORECASE)
+_END_WHEN = re.compile(r"\b(?:when|after|until|only)\b", re.IGNORECASE)
+_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z\u201c\"(\[])|;\s+|\n+")
+_MET = re.compile(
+    r"\b(?:is|are|was|were|has been|have been|now)\s+met\b|\bconditions?\s+met\b", re.IGNORECASE
+)
+# Anything before "met" that makes it a plan, a question or a negation, not a report.
+_NOT_YET = re.compile(
+    r"\b(?:not|no|never|once|if|when|until|unless|whether|before|yet)\b|n't", re.IGNORECASE
+)
+_ABOUT_END = re.compile(
+    r"\b(?:conditions?|criteria|hold|wait|gate|lift|end)\b", re.IGNORECASE
+)
+_DONE_WORD = re.compile(r"\b(?:done|complete[sd]?|finish(?:es|ed)?)\b", re.IGNORECASE)
+
+_CLIP = 160
+_NO_END = "This card doesn't say what ends the pause."
+_COMMENT_CHARS = 4000
+_MAX_PRS = 25
+_GH_TIMEOUT = 8
+_CACHE_SECONDS = 60
+_APPROVED_QUERY = "repo:cybership-io/v2 is:pr is:open review:approved"
+
+
+@dataclass
+class _End:
+    """What ends one hold, before names and dates are filled in."""
+
+    kind: str  # approved | merged | done | sentence | date | none
+    sentence: str = ""
+    prs: list[tuple[str, int]] = field(default_factory=list)
+    cards: list[str] = field(default_factory=list)  # cards whose completion ends the hold
+    mentions: list[str] = field(default_factory=list)  # every card id the sentence names
+    approved_max: int | None = None
+    until: datetime | None = None
+
+
+def _sentences(text):
+    return [s.strip() for s in _SENTENCE.split(text) if s.strip()]
+
+
+def _clip(text):
+    if len(text) <= _CLIP:
+        return text
+    return text[:_CLIP].rsplit(" ", 1)[0].rstrip(" ,;:.-") + "…"
+
+
+def _pr_key(match):
+    """(repo, number) of one `_PR` match, via the label code the page already uses."""
+    repo, number = _pr(match)[1].removeprefix("https://github.com/").split("/pull/")
+    return repo, int(number)
+
+
+def _named_prs(text):
+    return list(dict.fromkeys(_pr_key(m) for m in _PR.finditer(text)))
+
+
+def _stated(text):
+    """Design rules 1 to 3: an end the text spells out in a fixed shape."""
+    approved = _APPROVED.search(text)
+    if approved:
+        return _End("approved", approved_max=int(approved[1]))
+    merged = _MERGED_WAKE.search(text)
+    if merged:
+        repo = merged["repo"] or "cybership-io/v2"
+        return _End("merged", prs=[(repo, int(merged["num"]))])
+    until = _UNTIL_MERGES.search(text)
+    if until:
+        return _End("merged", prs=[_pr_key(_PR.search(until["ref"]))])
+    done = _DONE_WAKE.search(text)
+    if done:
+        return _End("done", cards=[done[1]])
+
+
+def _from_sentence(sentence):
+    """An end the card states in its own words. Rules 1 to 3 still apply to it."""
+    end = _stated(sentence)
+    if end:
+        return end
+    # A PR only counts as the end when the sentence is about merging it.
+    prs = _named_prs(sentence) if "merg" in sentence.lower() else []
+    mentions = _CARD.findall(sentence)
+    cards = mentions if _DONE_WORD.search(sentence) else []
+    return _End("sentence", sentence=sentence, prs=prs, cards=cards, mentions=mentions)
+
+
+def _end_sentence(body):
+    """The sentence in a comment that states the end, or None."""
+    text = re.sub(r"[*`>]", "", body)
+    match = _STATES_END.search(text)
+    if not match:
+        return None
+    parts = _sentences(text[match.start() :])
+    # "End condition:" alone on a line: the condition is the next line.
+    sentence = " ".join(parts[:2]) if parts[0].endswith(":") else parts[0]
+    return sentence[:1].upper() + sentence[1:]
+
+
+def _says_met(body):
+    for sentence in _sentences(re.sub(r"[*`>]", "", body)):
+        if not _ABOUT_END.search(sentence):
+            continue
+        for match in _MET.finditer(sentence):
+            if not _NOT_YET.search(sentence[: match.start()]):
+                return True
+    return False
+
+
+def _find_end(reason, fresh):
+    """(end, met): `fresh` is the card's comments since its park, newest first."""
+    end = _stated(reason)
+    if end is None:
+        for _, body in fresh:
+            sentence = _end_sentence(body)
+            if sentence:
+                end = _from_sentence(sentence)
+                break
+    if end is None:
+        sentence = next(
+            (
+                s
+                for s in _sentences(reason)
+                if _END_VERB.search(s) and _END_WHEN.search(s) and sanitize(s)
+            ),
+            None,
+        )
+        if sentence:
+            end = _from_sentence(sentence)
+    if end is None:
+        until = _deadline(reason)
+        end = _End("date", until=until) if until else _End("none")
+    # A newer end statement cancels an older "it is met".
+    met = False
+    for _, body in fresh:
+        if _end_sentence(body):
+            break
+        if _says_met(body):
+            met = True
+            break
+    return end, met
+
+
+def _day(when):
+    return f"{when:%b} {when.day}"
+
+
+def _who(tag):
+    if tag is None:
+        return "On hold"
+    if tag in _PAUSERS:
+        return "Paused by " + _PAUSERS[tag]
+    return "On hold, waiting for " + tag.replace("-", " ").replace("_", " ").title()
+
+
+def _comments(conn, ids, since):
+    """One query for every hold card: id -> [(created_at, body)], newest first."""
+    found = {}
+    for key, created, body in conn.execute(
+        "SELECT task_id, created_at, substr(body, 1, ?) FROM task_comments"
+        " WHERE task_id IN (SELECT value FROM json_each(?)) AND created_at > ?"
+        " ORDER BY created_at DESC, id DESC",
+        (_COMMENT_CHARS, json.dumps(ids), since),
+    ):
+        found.setdefault(key, []).append((created, body))
+    return found
+
+
+def _named_cards(conn, ids):
+    if not ids:
+        return {}
+    return {
+        r[0]: (sanitize(r[1]), r[2])
+        for r in conn.execute(
+            "SELECT id, title, status FROM tasks WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(ids)),),
+        )
+    }
+
+
+def _text(end, titles):
+    """The line a hold shows for its end."""
+    if end.kind == "approved":
+        return f"Starts again when {end.approved_max} or fewer approved PRs are open."
+    if end.kind == "merged":
+        return "Starts again when " + _pr_label(end.prs[0]) + " merges."
+    if end.kind == "done":
+        return f"Starts again when \u201c{titles.get(end.cards[0]) or 'another card'}\u201d is done."
+    if end.kind == "sentence":
+        # An id with no known title leaves "()" behind once sanitize drops it.
+        shown = re.sub(r"\s+([.,;:!?])", r"\1", re.sub(r"\(\s*\)", "", sanitize(end.sentence, titles)))
+        shown = " ".join(shown.split())
+        return _clip(shown) if shown else _NO_END
+    if end.kind == "date":
+        return f"Next look: {_day(end.until)}."
+    return _NO_END
+
+
+def _pr_label(key):
+    repo, number = key
+    return ("" if repo == "cybership-io/v2" else repo) + f"#{number}"
+
+
+def _ready(end, met, titles, finished, now):
+    """Why the end may already have come, from the board alone. None when it has not."""
+    if end.cards and all(c in finished for c in end.cards):
+        return " and ".join(f"\u201c{titles.get(c) or 'a card'}\u201d" for c in end.cards) + " is done"
+    if end.kind == "date":
+        try:
+            late = now - end.until.timestamp() > 3600
+        except (ValueError, OverflowError, OSError):
+            late = False
+        if late:
+            return f"its date, {_day(end.until)}, has passed"
+    if met:
+        return "a note on the card says so"
+    return None
+
+
+def read_holds(conn, items, titles, now):
+    """Hold lines for `items`, a list of (card_id, reason, parked_at), in two queries.
+
+    Returns {card_id: {"who", "end", "ready"?, "need"?}}. `need` holds only what
+    the live route may check on GitHub.
+    """
+    if not items:
+        return {}
+    comments = _comments(conn, [key for key, _, _ in items], min(since for _, _, since in items))
+    parsed = {}
+    for key, reason, since in items:
+        fresh = [c for c in comments.get(key, ()) if c[0] > since]
+        parsed[key] = _find_end(reason, fresh)
+    wanted = {c for end, _ in parsed.values() for c in end.cards + end.mentions}
+    names = _named_cards(conn, wanted)
+    titles = {**titles, **{k: v[0] for k, v in names.items()}}
+    finished = {k for k, v in names.items() if v[1] in ("done", "archived")}
+    holds = {}
+    for key, reason, _ in items:
+        end, met = parsed[key]
+        tag = HOLD_TAG.search(reason)
+        hold = {"who": _who(tag[1] if tag else None), "end": _text(end, titles)}
+        ready = _ready(end, met, titles, finished, now)
+        if ready:
+            hold["ready"] = ready
+        need = {}
+        if end.approved_max is not None:
+            need["approved_max"] = end.approved_max
+        if end.prs:
+            need["prs"] = [f"{repo}#{number}" for repo, number in end.prs]
+        if need:
+            hold["need"] = need
+        holds[key] = hold
+    return holds
+
+
+# ---- live GitHub facts ----------------------------------------------------
+
+_cache = {}
+_cache_lock = threading.Lock()
+
+
+def _query(approved, prs):
+    decls = []
+    fields = []
+    if approved:
+        fields.append(f'approved: search(type: ISSUE, query: "{_APPROVED_QUERY}") {{ issueCount }}')
+    for i, _ in enumerate(prs):
+        decls += [f"$o{i}: String!", f"$n{i}: String!", f"$p{i}: Int!"]
+        fields.append(
+            f"p{i}: repository(owner: $o{i}, name: $n{i}) "
+            f"{{ pullRequest(number: $p{i}) {{ state mergedAt }} }}"
+        )
+    head = f"query({', '.join(decls)}) " if decls else "query "
+    return head + "{ " + " ".join(fields) + " }"
+
+
+def _ask_github(approved, prs, run):
+    """One `gh api graphql` call, or None on any failure. Repo and number go in as variables."""
+    args = ["gh", "api", "graphql", "-f", "query=" + _query(approved, prs)]
+    for i, (repo, number) in enumerate(prs):
+        owner, name = repo.split("/")
+        args += ["-f", f"o{i}={owner}", "-f", f"n{i}={name}", "-F", f"p{i}={number}"]
+    try:
+        done = run(args, capture_output=True, text=True, timeout=_GH_TIMEOUT, check=False)
+        if done.returncode != 0:
+            return None
+        data = json.loads(done.stdout)["data"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _merged_on(node):
+    """Datetime a PR merged, or None for open, closed or unknown."""
+    pr = ((node or {}).get("pullRequest") or {})
+    if pr.get("state") != "MERGED" or not pr.get("mergedAt"):
+        return None
+    try:
+        return datetime.fromisoformat(pr["mergedAt"].replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def live_facts(board, holds, run=None, clock=time.monotonic):
+    """GitHub facts for the holds that need them: {"holds": {id: {"now"?, "ready"?}}}.
+
+    One call per distinct question, kept 60 s and never served past that. Any
+    failure gives {} so the page shows nothing from GitHub rather than a guess.
+    """
+    needs = {k: h["need"] for k, h in holds.items() if h.get("need")}
+    approved = any("approved_max" in n for n in needs.values())
+    prs = sorted({p for n in needs.values() for p in n.get("prs", ())})[:_MAX_PRS]
+    if not approved and not prs:
+        return {}
+    keys = [(r, int(n)) for r, n in (p.rsplit("#", 1) for p in prs)]
+    key = (board, approved, tuple(prs))
+    at = clock()
+    with _cache_lock:
+        for stale in [k for k, (until, _) in _cache.items() if until <= at]:
+            del _cache[stale]
+        hit = _cache.get(key)
+    data = hit[1] if hit else _ask_github(approved, keys, run or subprocess.run)
+    if data is None:
+        return {}
+    if not hit:
+        with _cache_lock:
+            _cache[key] = (at + _CACHE_SECONDS, data)
+    count = (data.get("approved") or {}).get("issueCount") if approved else None
+    merged = {p: _merged_on(data.get(f"p{i}")) for i, p in enumerate(prs)}
+    out = {}
+    for card, need in needs.items():
+        facts = {}
+        limit = need.get("approved_max")
+        if limit is not None and isinstance(count, int):
+            facts["now"] = count
+            if count <= limit:
+                facts["ready"] = f"{count} approved PRs are open, {limit} or fewer"
+        named = need.get("prs") or []
+        when = [merged.get(p) for p in named]
+        if named and all(when):
+            facts["ready"] = ", ".join(
+                f"{_pr_label((p.rsplit('#', 1)[0], int(p.rsplit('#', 1)[1])))} merged on {_day(w)}"
+                for p, w in zip(named, when)
+            )
+        if facts:
+            out[card] = facts
+    return {"holds": out}
