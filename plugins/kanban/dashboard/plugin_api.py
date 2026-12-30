@@ -251,14 +251,17 @@ def _compute_task_diagnostics(conn: sqlite3.Connection, task_ids: Optional[list[
         return {}
     row_ids = [r["id"] for r in rows]
 
-    def _rows_by_task(table: str) -> dict[str, list]:
+    def _rows_by_task(table: str, kinds: tuple[str, ...] = ()) -> dict[str, list]:
         by_task: dict[str, list] = {tid: [] for tid in row_ids}
+        kind_filter = f" AND kind IN ({_placeholders(kinds)})" if kinds else ""
         for row in conn.execute(
-            f"SELECT * FROM {table} WHERE task_id IN ({_placeholders(row_ids)}) ORDER BY id", tuple(row_ids)):
+            f"SELECT * FROM {table} WHERE task_id IN ({_placeholders(row_ids)}){kind_filter} ORDER BY id",
+            (*row_ids, *kinds)):
             by_task.setdefault(row["task_id"], []).append(row)
         return by_task
 
-    events_by_task = _rows_by_task("task_events")
+    # Only the kinds a rule reads: heartbeats are ~half the table and unused here.
+    events_by_task = _rows_by_task("task_events", kd.DIAGNOSTIC_EVENT_KINDS)
     runs_by_task = _rows_by_task("task_runs")
     graph_by_task = kanban_db.task_graph_contexts(conn, row_ids)
     out: dict[str, list[dict]] = {}
