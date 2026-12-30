@@ -13,9 +13,10 @@ import pytest
 
 from hermes_cli import git_index_restat as restat_mod
 from hermes_cli import kanban_worktree_clone as clone
-from tests.hermes_cli.test_kanban_worktree_clone import (  # noqa: F401  (fixtures)
-    add, advance, commit, git, oracle, refdir_of, repo, snapshot,
-)
+from tests.hermes_cli import test_kanban_worktree_clone as base
+from tests.hermes_cli.test_kanban_worktree_clone import add, advance, commit, git, oracle, refdir_of, snapshot
+
+repo = base.repo  # the shared fixture, bound by name so pytest finds it here
 
 pytestmark = pytest.mark.platforms("macos")
 
