@@ -808,7 +808,7 @@ def _rule_stale_running(task, events, runs, now, cfg) -> list[Diagnostic]:
 
 
 # Event kinds the rules below read. Board-wide callers load only these: ``heartbeat``
-# alone is ~half of ``task_events`` and no rule looks at it, so loading everything
+# alone is ~42% of ``task_events`` and no rule looks at it, so loading everything
 # cost a 7.9 MB sort file and 57k rows per board read. A rule that reads a new kind
 # MUST add it here, or board-wide diagnostics silently miss it.
 DIAGNOSTIC_EVENT_KINDS: tuple[str, ...] = (

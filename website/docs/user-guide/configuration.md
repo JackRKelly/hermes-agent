@@ -135,8 +135,8 @@ database:
   # reordering; EXTRA is honored.
   # synchronous: FULL
 
-  # Optional WAL sizing pragmas (integers). Unset = SQLite defaults.
-  # wal_autocheckpoint: 1000     # pages between automatic checkpoints
+  # Optional WAL sizing pragmas (integers). Unset = SQLite defaults, except the session-db writer uses 16288 pages (the 64 MiB WAL cap).
+  # wal_autocheckpoint: 16288    # pages between automatic checkpoints (writer default; other connections use 1000)
   # journal_size_limit: 67108864 # cap the WAL/journal size in bytes
 ```
 
