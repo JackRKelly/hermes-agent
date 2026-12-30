@@ -626,11 +626,14 @@ def _cmd_reassign(args: argparse.Namespace) -> int:
     )
 
 
-def _rows_by_task(conn, table: str, ids: list[str]) -> dict[str, list]:
-    """``{task_id: [rows ordered by id]}`` for every id (empty list when none)."""
+def _rows_by_task(conn, table: str, ids: list[str], kinds: tuple[str, ...] = ()) -> dict[str, list]:
+    """``{task_id: [rows ordered by id]}`` for every id (empty list when none);
+    ``kinds`` (task_events only) keeps just those event kinds."""
     by = {i: [] for i in ids}
     placeholders = ",".join(["?"] * len(ids))
-    for row in conn.execute(f"SELECT * FROM {table} WHERE task_id IN ({placeholders}) ORDER BY id", tuple(ids)):
+    kind_filter = f" AND kind IN ({','.join(['?'] * len(kinds))})" if kinds else ""
+    for row in conn.execute(
+            f"SELECT * FROM {table} WHERE task_id IN ({placeholders}){kind_filter} ORDER BY id", (*ids, *kinds)):
         by.setdefault(row["task_id"], []).append(row)
     return by
 
@@ -657,7 +660,7 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
             ids = [r["id"] for r in rows]
             diags_by_task = {}
             if ids:
-                ev_by = _rows_by_task(conn, "task_events", ids)
+                ev_by = _rows_by_task(conn, "task_events", ids, kd.DIAGNOSTIC_EVENT_KINDS)
                 run_by = _rows_by_task(conn, "task_runs", ids)
                 graph_by = kb.task_graph_contexts(conn, ids)
                 for r in rows:

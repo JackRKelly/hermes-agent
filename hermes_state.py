@@ -72,7 +72,8 @@ from hermes_state_api_content import SessionApiContentMixin
 from hermes_state_coverage import SessionCoverageMixin
 from hermes_state_rewind import SessionRewindMixin
 from hermes_state_wal import (
-    _WAL_INCOMPAT_MARKERS, _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback,
+    _WAL_INCOMPAT_MARKERS, WRITER_WAL_AUTOCHECKPOINT_PAGES, _on_disk_journal_mode, apply_database_pragmas,
+    apply_wal_with_fallback,
 )
 from hermes_state_repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
 from hermes_state_titles import SessionTitlesMixin
@@ -501,8 +502,9 @@ class SessionDB(
     _WRITE_RETRY_MIN_S, _WRITE_RETRY_MAX_S = 0.020, 0.150  # fast jitter for the first _SLOW_AFTER_S
     _WRITE_RETRY_SLOW_AFTER_S = 2.0
     _WRITE_RETRY_SLOW_MIN_S, _WRITE_RETRY_SLOW_MAX_S = 0.250, 1.000
-    # PASSIVE WAL checkpoint every N successful writes.
-    _CHECKPOINT_EVERY_N_WRITES = 50
+    # PASSIVE WAL checkpoint every N successful writes. One message commit appends ~33 frames, so 500 writes
+    # ~ WRITER_WAL_AUTOCHECKPOINT_PAGES: the explicit pass is the starvation backstop, not a second, faster cadence.
+    _CHECKPOINT_EVERY_N_WRITES = 500
     # Bounded FTS ``'merge'`` (ms of lock each) instead of ``'optimize'`` (9-18s per index on a 10GB
     # DB, longer than a writer's patience); up to _COMMANDS_PER_PASS per index, stopping on no-progress.
     _FTS_MERGE_EVERY_N_WRITES, _FTS_MERGE_MAX_PAGES_PER_INDEX, _FTS_MERGE_COMMANDS_PER_PASS = 1000, 500, 4
@@ -814,7 +816,8 @@ class SessionDB(
             # Existing WAL/SHM files may predate the main-file hardening;
             # normalize any sidecars that became visible during WAL setup.
             _secure_state_db_files(self.db_path)
-            apply_database_pragmas(conn, db_label="state.db")
+            apply_database_pragmas(
+                conn, db_label="state.db", default_wal_autocheckpoint=WRITER_WAL_AUTOCHECKPOINT_PAGES)
             conn.execute("PRAGMA foreign_keys=ON")
             self._fts_cjk_loaded = load_fts5_cjk_extension(conn)
         except BaseException:

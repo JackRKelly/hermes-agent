@@ -645,6 +645,17 @@ def _schema_is_present(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def _keep_temp_in_memory(conn: sqlite3.Connection) -> None:
+    """Keep ORDER BY / GROUP BY / IN-list sorts in RAM (``temp_store=MEMORY``).
+
+    The default spills every large sort to a temp file: one dashboard board read
+    wrote ~11 MB to the SSD (task_events sort 7.9 MB, list_tasks 3.5 MB), once per
+    poll. Kanban connections skip ``apply_database_pragmas``, so the configurable
+    ``database.temp_store`` never reached them. Temp files only ever hold query
+    scratch, never committed pages, so this does not touch durability."""
+    conn.execute("PRAGMA temp_store=MEMORY")
+
+
 def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
     """Open ``path`` with the kanban PRAGMA set, then run ``under_lock(conn)``.
     WAL activation and ``under_lock`` share the ``_INIT_LOCK`` critical section:
@@ -673,6 +684,7 @@ def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
             conn.execute("PRAGMA secure_delete=ON")
             # Surface corrupt cells as read errors instead of silent wrong data.
             conn.execute("PRAGMA cell_size_check=ON")
+            _keep_temp_in_memory(conn)
             out = under_lock(conn)
     except Exception:
         conn.close()
@@ -743,6 +755,7 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
         conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         conn.text_factory = _kb._lossy_text
+        _keep_temp_in_memory(conn)
         if not _schema_is_present(conn):
             conn.close()
             raise PermissionError("Kanban descendants require an initialized board; ask its owner to initialize it")

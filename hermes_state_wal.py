@@ -29,6 +29,12 @@ logger = logging.getLogger("hermes_state")
 _WAL_INCOMPAT_MARKERS = ("locking protocol", "not authorized", "disk i/o error")
 # SQLite's default journal_size_limit is -1 (unlimited); see _apply_wal_size_limit.
 _WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB
+# state.db writer auto-checkpoint, in pages (SQLite's default is 1000). A message commit dirties ~33 pages and the
+# same hot pages (FTS segments, session indexes) recur in every commit, so checkpointing every ~30 commits copies each
+# of them back ~30 times; letting the WAL fill to its size limit first copies each once. Sized so a full WAL (each
+# frame is a page plus a 24-byte header) stays under the cap and is never trimmed. Durability is unchanged: commits
+# are synced to the WAL either way.
+WRITER_WAL_AUTOCHECKPOINT_PAGES = _WAL_SIZE_LIMIT_BYTES // (4096 + 24)
 
 # Once-per-process-per-db_label dedup sets (kanban_db.connect() runs on every kanban operation, so an undeduped
 # line would repeat per connection). Tests clear these via ``hermes_state_wal.<name>``.
@@ -641,18 +647,29 @@ def _apply_synchronous_pragma(conn: sqlite3.Connection, raw_value: Any, *, db_la
         conn.execute(f"PRAGMA synchronous={level}")
 
 
-def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.db") -> None:
+def apply_database_pragmas(
+    conn: sqlite3.Connection, *, db_label: str = "state.db", default_wal_autocheckpoint: Optional[int] = None,
+) -> None:
     """Apply optional performance and WAL-sizing PRAGMAs from ``config.yaml``.
 
     Journal mode is NOT handled here (owned by :func:`apply_wal_with_fallback`). ``database:`` keys: ``cache_size``
     (negative = KiB, positive = pages), ``mmap_size`` (bytes, 0 = off), ``temp_store`` (0-3), ``wal_autocheckpoint``
     (pages), ``journal_size_limit`` (bytes), ``synchronous`` (unset leaves the compile-time default, which differs
     between bundled/distro/Homebrew builds). Best-effort: failures are ignored so DB init never breaks on a
-    malformed section. Applied to ALL connection types: writer, read_only, WAL readers."""
+    malformed section. Applied to ALL connection types: writer, read_only, WAL readers.
+
+    ``default_wal_autocheckpoint`` (pages) applies only when ``database.wal_autocheckpoint`` is unset, so a writer
+    can pick a better default than SQLite's 1000 without overriding the operator."""
     try:
         from hermes_cli.config import cfg_get, load_config_readonly  # local: avoids a circular import
         cfg = load_config_readonly()
     except Exception:
+        cfg = None
+    if default_wal_autocheckpoint is not None and (
+            cfg is None or cfg_get(cfg, "database", "wal_autocheckpoint", default=None) is None):
+        with contextlib.suppress(sqlite3.OperationalError):
+            conn.execute(f"PRAGMA wal_autocheckpoint={int(default_wal_autocheckpoint)}")
+    if cfg is None:
         return
     for pragma_name in ("cache_size", "mmap_size", "temp_store", "wal_autocheckpoint", "journal_size_limit"):
         if (raw_value := cfg_get(cfg, "database", pragma_name, default=None)) is None:
