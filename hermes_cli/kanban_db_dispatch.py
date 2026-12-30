@@ -1646,7 +1646,8 @@ def check_respawn_guard(
     #    An infrastructure spawn refusal (#114720) shares the cooldown: the host
     #    condition is not the card's, so it retries forever, spaced, and never
     #    reaches the breaker.
-    rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
+    # ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS`` (0 = next tick, for tests) else default.
+    rl_cooldown = _kb._env_int("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", _kb.DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS)
     latest_run = conn.execute(
         "SELECT outcome, ended_at, metadata, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
@@ -2640,33 +2641,6 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
             exc,
         )
         return None
-
-
-_retagged_workspace_roots: set[str] = set()
-
-def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
-    """Reclaim pre-tag worker rows in state.db so they leave the session lists.
-
-    Best-effort: the durable gate is ``state_meta`` in
-    ``retag_kanban_worker_sessions``; the in-process set avoids reopening
-    state.db on every spawn. A tick must never fail because a session DB was
-    busy or missing.
-    """
-    if workspaces_root_path in _retagged_workspace_roots:
-        return
-    try:
-        from hermes_state_registry import acquire, release_or_close
-
-        # Inside the gateway the dispatcher shares the process's registry handle; a bare
-        # SessionDB() here was one more writer connection on the same state.db (#100896).
-        db = acquire()
-        try:
-            db.retag_kanban_worker_sessions(workspaces_root_path)
-        finally:
-            release_or_close(db)
-        _retagged_workspace_roots.add(workspaces_root_path)
-    except Exception as exc:
-        _kb._log.debug("kanban worker: legacy session retag skipped (%s)", exc)
 
 
 def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
