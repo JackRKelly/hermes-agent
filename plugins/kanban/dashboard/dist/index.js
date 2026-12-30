@@ -933,6 +933,8 @@
     return h('div', { className: 'kb-row' },
       h(detail ? 'div' : 'button', detail ? {} : { onClick: () => open(card.id) },
         !detail && h('b', null, card.title),
+        // A hold in another group (CI, merge) keeps that group's own line, e.g. "Checks for #12".
+        hold && card.group !== 'Holds' && h('span', null, card.reason),
         h('span', null, hold ? hold.who : card.reason),
         hold && h('span', null, hold.end),
         hold && hold.ready && h('span', { className: 'kb-ready' }, `May be ready to start: ${hold.ready}`),

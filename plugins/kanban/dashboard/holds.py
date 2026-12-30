@@ -34,6 +34,13 @@ _UNTIL_MERGES = re.compile(
     re.IGNORECASE,
 )
 _DONE_WAKE = re.compile(r"WAKE_WHEN=done:(t_[a-zA-Z0-9]{8})\b")
+# Any other machine-written wake kind (ci, readiness, run, exited, or one never seen before).
+_OTHER_WAKE = re.compile(r"WAKE_WHEN=(?P<kind>[a-z][\w-]{0,30}):(?P<rest>\S*)")
+_WAKE_LINES = {
+    "readiness": "Starts again when its readiness check passes.",
+    "run": "Starts again when a workflow run finishes.",
+    "exited": "Starts again when a process exits.",
+}
 # The comment phrasings that state a hold's end (design rule 4).
 _STATES_END = re.compile(
     r"\bend condition\s*[:\-\u2013\u2014]|\b(?:hold|wait|pause) ends when\b|\blifts? when\b",
@@ -54,10 +61,20 @@ _ABOUT_END = re.compile(
     r"\b(?:conditions?|criteria|hold|wait|gate|lift|end)\b", re.IGNORECASE
 )
 _DONE_WORD = re.compile(r"\b(?:done|complete[sd]?|finish(?:es|ed)?)\b", re.IGNORECASE)
+# A second half the board cannot see (a person's answer, another clause). A sentence with one
+# never counts as "its cards are done" by card status alone: a false "may be ready" would send
+# someone to start a card that must stay paused.
+_SECOND_HALF = re.compile(
+    r"\b(?:and|plus|also|both|then|but|jack|captain|approv\w*|answer\w*|says?|decid\w*|confirm\w*"
+    r"|agrees?|sign(?:s|ed)?[- ]?off|review\w*|ok|okay|go)\b|&",
+    re.IGNORECASE,
+)
 
 _CLIP = 160
 _NO_END = "This card doesn't say what ends the pause."
+# A comment is read only this far, so a long report cannot slow the one comments query.
 _COMMENT_CHARS = 4000
+# One GraphQL call names at most this many PRs; extra ones lose their flag, never gain a false one.
 _MAX_PRS = 25
 _GH_TIMEOUT = 8
 _CACHE_SECONDS = 60
@@ -68,8 +85,9 @@ _APPROVED_QUERY = "repo:cybership-io/v2 is:pr is:open review:approved"
 class _End:
     """What ends one hold, before names and dates are filled in."""
 
-    kind: str  # approved | merged | done | sentence | date | none
-    sentence: str = ""
+    kind: str  # approved | merged | done | wake | sentence | date | none
+    sentence: str = ""  # for a "wake" end: the wake kind (ci, readiness, ...)
+    detail: str = ""  # for a "wake" end: what follows the kind
     prs: list[tuple[str, int]] = field(default_factory=list)
     cards: list[str] = field(default_factory=list)  # cards whose completion ends the hold
     mentions: list[str] = field(default_factory=list)  # every card id the sentence names
@@ -104,6 +122,7 @@ def _stated(text):
         return _End("approved", approved_max=int(approved[1]))
     merged = _MERGED_WAKE.search(text)
     if merged:
+        # A bare `merged:#N` means the main product repo, the only one hold tags name that way.
         repo = merged["repo"] or "cybership-io/v2"
         return _End("merged", prs=[(repo, int(merged["num"]))])
     until = _UNTIL_MERGES.search(text)
@@ -112,6 +131,10 @@ def _stated(text):
     done = _DONE_WAKE.search(text)
     if done:
         return _End("done", cards=[done[1]])
+    wake = _OTHER_WAKE.search(text)
+    if wake:
+        # Named, never ready: the board cannot tell when a check, run or process has finished.
+        return _End("wake", sentence=wake["kind"], detail=wake["rest"])
 
 
 def _from_sentence(sentence):
@@ -122,7 +145,9 @@ def _from_sentence(sentence):
     # A PR only counts as the end when the sentence is about merging it.
     prs = _named_prs(sentence) if "merg" in sentence.lower() else []
     mentions = _CARD.findall(sentence)
-    cards = mentions if _DONE_WORD.search(sentence) else []
+    # The leading [hold:jack] tag names who paused it, not a second condition.
+    plain = re.sub(r"\[[^\]]*\]", " ", sentence)
+    cards = mentions if _DONE_WORD.search(plain) and not _SECOND_HALF.search(plain) else []
     return _End("sentence", sentence=sentence, prs=prs, cards=cards, mentions=mentions)
 
 
@@ -232,9 +257,21 @@ def _text(end, titles):
         shown = re.sub(r"\s+([.,;:!?])", r"\1", re.sub(r"\(\s*\)", "", sanitize(end.sentence, titles)))
         shown = " ".join(shown.split())
         return _clip(shown) if shown else _NO_END
+    if end.kind == "wake":
+        return _wake_text(end.sentence, end.detail)
     if end.kind == "date":
         return f"Next look: {_day(end.until)}."
     return _NO_END
+
+
+def _wake_text(kind, detail):
+    """The line for a `WAKE_WHEN=<kind>:` end; a kind this page does not know says so."""
+    if kind == "ci":
+        named = _named_prs(detail)
+        if named:
+            return f"Starts again when the tests for {_pr_label(named[0])} finish."
+        return "Starts again when its automatic tests finish."
+    return _WAKE_LINES.get(kind) or f"Waits for an event this page can't read ({kind})."
 
 
 def _pr_label(key):

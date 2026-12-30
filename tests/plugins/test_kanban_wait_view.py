@@ -243,3 +243,26 @@ def test_flagged_holds_come_first_and_the_group_row_counts_them():
     live = {"holds": {"b": {"ready": "#9 merged on Dec 26"}}}
     group = probe("groups", dict(data=data, live=live, options={}))["groups"][0]
     assert group["ready"] == 2 and set(group["ids"][:2]) == {"b", "c"}
+
+
+def test_a_hold_in_another_group_keeps_that_groups_own_line():
+    cards = [card("a", "scheduled", "Waiting on CI")]
+    cards[0]["reason"] = "Checks for #12"
+    cards[0]["hold"] = dict(who="Paused by Captain", end="Starts again when the tests for #12 finish.")
+    texts = probe("text", dict(data=board(cards, []), options=dict(openAll=True)))
+    assert texts.index("Checks for #12") < texts.index("Paused by Captain")
+    # In the Holds group the old "Held for ..." line is replaced, not repeated.
+    held = [card("h", "scheduled", "Holds")]
+    held[0]["reason"] = "Held for Captain"
+    held[0]["hold"] = dict(who="Paused by Captain", end="x")
+    assert "Held for Captain" not in probe("text", dict(data=board(held, []), options=dict(openAll=True)))
+
+
+def test_html_in_a_title_or_hold_end_stays_text():
+    cards = holds("a")
+    cards[0]["title"] = "<img src=x onerror=alert(1)> job"
+    cards[0]["hold"] = dict(who="Paused by Jack", end="Wake when <script>alert(1)</script> lands.")
+    texts = probe("text", dict(data=board(cards, []), options=dict(openAll=True)))
+    # Every string is a React text child (never markup), so the browser shows it literally.
+    assert "<img src=x onerror=alert(1)> job" in texts
+    assert "Wake when <script>alert(1)</script> lands." in texts

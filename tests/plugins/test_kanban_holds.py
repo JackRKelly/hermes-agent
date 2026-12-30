@@ -103,7 +103,7 @@ def test_holds_apply_wherever_the_card_is_grouped_and_to_untagged_freezes(db):
     [
         (
             "[hold:captain] hold parent of the v2 finish-first hold; open on purpose. Complete it only when "
-            "approved open v2 PRs are 30 or fewer (Jack, t_f3293a46). " + FUTURE,
+            "approved open v2 PRs are 30 or fewer (Jack, t_bbbbbbbb). " + FUTURE,
             "Starts again when 30 or fewer approved PRs are open.",
             {"approved_max": 30},
         ),
@@ -278,6 +278,59 @@ def test_met_note_from_before_the_park_does_not_flag(db):
     park(db, "hold", "[hold:jack] STOP.")
     comment(db, "hold", "The end condition is met.", at=PARKED - 1)
     assert "ready" not in hold_of(db)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "[hold:jack] Resume only after Jack approves the plan and t_aaaaaaaa is done.",
+        "[hold:main-captain] Lifts when t_aaaaaaaa is done and Jack says go.",
+        "[hold:jack] Wake when t_aaaaaaaa is done, then Captain decides.",
+    ],
+)
+def test_a_two_part_end_is_never_flagged_by_card_status_alone(db, reason):
+    add(db, "t_aaaaaaaa", "done", "Base work")
+    park(db, "hold", reason)
+    assert "ready" not in hold_of(db)
+
+
+def test_a_one_part_sentence_end_is_flagged_once_its_card_is_done(db):
+    add(db, "t_aaaaaaaa", "done", "Base work")
+    park(db, "hold", "[hold:jack] Resumes when t_aaaaaaaa is done.")
+    assert hold_of(db)["ready"] == "\u201cBase work\u201d is done"
+
+
+def test_a_two_card_end_needs_every_card_done(db):
+    add(db, "t_aaaaaaaa", "done", "Base work")
+    add(db, "t_bbbbbbbb", "running", "Other work")
+    park(db, "hold", "[hold:captain] Lifts when t_aaaaaaaa, t_bbbbbbbb are done.")
+    assert "ready" not in hold_of(db)
+    db.execute("UPDATE tasks SET status='done' WHERE id='t_bbbbbbbb'")
+    assert hold_of(db)["ready"] == "\u201cBase work\u201d and \u201cOther work\u201d is done"
+
+
+@pytest.mark.parametrize(
+    "reason,end",
+    [
+        (
+            "[hold:main-captain] WAKE_WHEN=ci:cybership-io/v2#12@" + "a" * 40,
+            "Starts again when the tests for #12 finish.",
+        ),
+        ("[hold:main-captain] WAKE_WHEN=ci:", "Starts again when its automatic tests finish."),
+        ("[hold:jack] WAKE_WHEN=readiness:t_aaaaaaaa", "Starts again when its readiness check passes."),
+        ("[hold:jack] WAKE_WHEN=run:cybership-io/v2/123", "Starts again when a workflow run finishes."),
+        ("[hold:jack] WAKE_WHEN=exited:4242@1", "Starts again when a process exits."),
+        ("[hold:jack] WAKE_WHEN=frobnicate:zzz", "Waits for an event this page can't read (frobnicate)."),
+    ],
+)
+def test_other_wake_kinds_are_named_and_never_flagged_ready(db, reason, end):
+    # Even with its PR and card long done, the board cannot tell a check, run or process finished.
+    add(db, "t_aaaaaaaa", "done", "Base work")
+    park(db, "hold", reason + " " + PAST)
+    hold = hold_of(db)
+    assert hold["end"] == end
+    assert "ready" not in hold
+    assert "need" not in hold
 
 
 def merged(*numbers):
