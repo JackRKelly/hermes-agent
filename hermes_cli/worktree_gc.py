@@ -179,6 +179,8 @@ def audit_external_trees(repo_root: str) -> list[ExternalTreeRecord]:
     flag registrations whose directory has vanished (safe to
     ``git worktree prune``).
     """
+    from hermes_cli.kanban_worktree_clone import is_reference_path
+
     result = _git(["worktree", "list", "--porcelain"], cwd=repo_root, timeout=10)
     if result.returncode != 0:
         return []
@@ -198,6 +200,8 @@ def audit_external_trees(repo_root: str) -> list[ExternalTreeRecord]:
             return  # the main checkout itself
         if real == managed_root or real.startswith(managed_root + os.sep):
             return  # hermes-managed scratch tree — covered by audit_worktrees
+        if is_reference_path(real):
+            return  # the dispatcher's clone source and its staging trees, not anyone's work
         branch = current.get("branch", "")
         if not branch and current.get("head"):
             branch = f"detached @{current['head'][:10]}"

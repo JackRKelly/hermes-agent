@@ -19,6 +19,9 @@ from typing import Optional
 from typing import TYPE_CHECKING
 import contextlib
 
+from hermes_cli.kanban_worktree_clone import (
+    clone_from_reference as _clone_from_reference, seed_reference as _seed_reference,
+)
 from hermes_cli.worktree_ops import (
     PARALLEL_CHECKOUT, _worktree_registry, release_lsp_clients, remove_worktree_atomically,
 )
@@ -843,12 +846,17 @@ def _add_worktree(root: Path, target: Path, branch: str) -> None:
     if env is None:
         raise RuntimeError(f"Cannot add {target}: {FILTER_DISCOVERY_FAILED}")
     env["LC_ALL"] = "C"  # Git translates the initializing lock reason.
-    args = [str(target), branch] if _git_branch_exists(root, branch) else ["-b", branch, str(target), "HEAD"]
+    branch_exists = _git_branch_exists(root, branch)
+    args = [str(target), branch] if branch_exists else ["-b", branch, str(target), "HEAD"]
     registry = _worktree_registry(str(root))
     if registry is None:
         raise RuntimeError(f"Cannot verify {target} is unregistered")
     if os.path.normcase(os.path.realpath(target)) in registry[0]:
         raise RuntimeError(f"{target} is registered but missing; run `git worktree prune` in {root}")
+    # Share the files of a clean reference tree instead of rewriting them all; False = nothing was
+    # made and the normal checkout below runs.
+    if _clone_from_reference(root, target, branch, branch_exists):
+        return
     # Exclusive creation gives only this launch permission to clean up on failure.
     target.mkdir(parents=True)
     owned = target.lstat()
@@ -881,6 +889,8 @@ def _add_worktree(root: Path, target: Path, branch: str) -> None:
         except Exception as cleanup:
             raise RuntimeError(f"{exc}; cleanup failed for {target}: {cleanup}") from cleanup
         raise
+    # The tree is whole and untouched, so it can become the reference when there is none.
+    _seed_reference(root, target)
 
 
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
