@@ -139,9 +139,14 @@ zero outside a kanban task (footprint ladder rung 3).
 - **New card worktrees are cloned, not checked out** (`hermes_cli/kanban_worktree_clone.py`, called
   from `kanban_db_workspace._add_worktree`). A clean reference worktree lives at
   `<git-common-dir>/hermes-reference/tree` (detached, no card ever works in it; `ready` marker =
-  its commit; `lock` = flock, cards shared, refresh exclusive). A card's tracked files are APFS
-  `clonefile`d from it into `hermes-reference/staging/`, `reset --mixed/--hard` moves them to the
-  card's commit, and one `git worktree move` renames the whole tree into place. Any problem returns
+  its commit; `lock` = flock, cards shared, refresh exclusive). Each top-level entry of it (it
+  holds only tracked files) is APFS `clonefile`d once, directories whole, into
+  `hermes-reference/staging/`; the reference's index is copied with every entry's stat data
+  replaced by the clone's own `lstat` (`hermes_cli/git_index_restat.py`: version 2, plain entries
+  only; anything else runs `reset --mixed` instead), so Git hashes nothing. `reset --hard` then
+  moves the files to the card's commit and one `git worktree move` renames the tree into place.
+  Apple discourages `clonefile` on directories: other processes' small writes wait up to ~0.26 s
+  once per new worktree. Any problem returns
   False and the normal `git worktree add` runs; the first normal add seeds the reference. Being
   under `.git/`, the reference is outside every `.worktrees/` sweep; `audit_external_trees` skips it
   via `is_reference_path`. The assistant disk janitor does list it (it is a linked worktree) but
