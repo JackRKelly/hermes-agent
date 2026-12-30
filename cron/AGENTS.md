@@ -136,6 +136,15 @@ zero outside a kanban task (footprint ladder rung 3).
 - **Dispatcher:** long-lived loop (default 60s) that reclaims stale claims, promotes ready tasks,
   atomically claims, and spawns assigned profiles. Runs **inside the gateway** by default
   (`kanban.dispatch_in_gateway: true`). Standalone: `plugins/kanban/systemd/hermes-kanban-dispatcher.service`.
+- **New card worktrees are cloned, not checked out** (`hermes_cli/kanban_worktree_clone.py`, called
+  from `kanban_db_workspace._add_worktree`). A clean reference worktree lives at
+  `<git-common-dir>/hermes-reference/tree` (detached, no card ever works in it; `ready` marker =
+  its commit; `lock` = flock, cards shared, refresh exclusive). A card's tracked files are APFS
+  `clonefile`d from it into `hermes-reference/staging/`, `reset --mixed/--hard` moves them to the
+  card's commit, and one `git worktree move` renames the whole tree into place. Any problem returns
+  False and the normal `git worktree add` runs; the first normal add seeds the reference. Being
+  under `.git/`, the reference is outside every `.worktrees/` sweep; `audit_external_trees` skips it
+  via `is_reference_path`. Never point a card, a sweeper or an editor at it.
 - **Plugin assets:** `plugins/kanban/dashboard/` (web UI) + systemd unit. `kanban_db.connect` is its
   own connection helper — do not alias it to `projects_db.connect` (a path-proximity generator did).
 
