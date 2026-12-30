@@ -51,6 +51,15 @@ class GatewayKanbanWatchersMixin:
         self._kanban_dispatcher_lock_handle = None
         _release_singleton_lock(handle)
 
+    def _kanban_stopping(self) -> bool:
+        """True once a restart or stop is requested (``_external_drain_active`` is not one).
+
+        Read live by the dispatcher: a draining gateway admits no worker, so a card started now
+        would only wait for the next gateway and give up as a crash.
+        """
+        return bool(getattr(self, "_restart_requested", False) or getattr(self, "_draining", False)
+                    or not self._running)
+
     async def _sleep_between_ticks(self, interval: float) -> None:
         """Sleep *interval* (floored to 1s) in 1s slices so stop() never waits a full interval."""
         interval = max(interval, 1.0)
@@ -282,7 +291,8 @@ class GatewayKanbanWatchersMixin:
         last_warn_at = 0
         results: Optional[list] = None
         from hermes_cli.config import get_config_path
-        dispatcher = _KanbanDispatcher(_kb, settings, boot_kanban_cfg=kanban_cfg, config_path=get_config_path())
+        dispatcher = _KanbanDispatcher(_kb, settings, boot_kanban_cfg=kanban_cfg, config_path=get_config_path(),
+                                   runner_stopping=self._kanban_stopping)
         dispatcher.record_live_caps()
 
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
@@ -298,9 +308,10 @@ class GatewayKanbanWatchersMixin:
                 logger.exception("kanban dispatcher: zombie reaper failed")
 
             try:
-                # Emergency stop (`hermes pause`): no auto-decompose or
-                # dispatch while paused; running workers finish naturally.
-                if not _kanban_dispatch_allowed():
+                # Emergency stop (`hermes pause`), or a restart/stop already requested (the old
+                # gateway drains up to its cap; the next one books anything started now): no
+                # auto-decompose or dispatch; running workers finish naturally.
+                if not _kanban_dispatch_allowed() or dispatcher.stopping():
                     bad_ticks = 0
                 else:
                     # Re-read the auto-decompose toggle live so disabling it

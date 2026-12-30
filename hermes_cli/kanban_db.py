@@ -315,6 +315,11 @@ KANBAN_RATE_LIMIT_EXIT_CODE = 75
 # the FIRST occurrence instead of spending ``failure_limit`` identical spawns. 78 == BSD EX_CONFIG.
 KANBAN_TERMINAL_PROVIDER_EXIT_CODE = 78
 
+# Worker exit "no gateway ever admitted me": the owner stayed silent for the whole wait and never
+# answered the claim, so nothing ran. The dispatcher requeues it free of charge, once in a row
+# (``kanban_owner_recovery._apply_gateway_stop``). 69 == BSD EX_UNAVAILABLE; no other worker exit uses it.
+KANBAN_UNADMITTED_EXIT_CODE = 69
+
 
 def _resolve_crash_grace_seconds() -> int:
     """``HERMES_KANBAN_CRASH_GRACE_SECONDS`` (0 = immediate, for tests) else default."""

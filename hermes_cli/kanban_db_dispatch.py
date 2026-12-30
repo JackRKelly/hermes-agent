@@ -2057,6 +2057,7 @@ def dispatch_once(
     max_in_progress_by_profile: Optional[Mapping[str, int]] = None,
     fast_lane: Optional[_kbcaps.FastLaneSettings] = None,
     disk_guard: Optional[_kbdg.DiskGuardSettings] = None,
+    claims_stopped: Optional[Callable[[], bool]] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -2083,6 +2084,7 @@ def dispatch_once(
             max_in_progress_by_profile=max_in_progress_by_profile,
             fast_lane=fast_lane,
             disk_guard=disk_guard,
+            claims_stopped=claims_stopped,
         )
 
     try:
@@ -2135,11 +2137,17 @@ def _dispatch_lane_task(
     per_profile_cap: Optional[_kcaps.ProfileCapPolicy],
     per_profile_running: dict[str, int],
     disk: Optional[_kbdg.DiskSnapshot] = None,
+    claims_stopped: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
     skip is recorded on ``result``. ``disk`` is the tick's disk reading (``None`` = guard off).
+    ``claims_stopped`` is read live before any guard or claim, for every lane: a gateway that is
+    restarting admits no worker, so a card claimed now would only sit until the next gateway
+    starts. The row is left untouched: no event, no status change, no failure count.
     """
+    if claims_stopped is not None and claims_stopped():
+        return False
     task_id = row["id"]
     # Only the reserved lane can request a bounded first draft claim.
     reply = lane == 'reply'
@@ -2367,13 +2375,16 @@ def _dispatch_once_locked(
     max_in_progress_by_profile: Optional[Mapping[str, int]] = None,
     fast_lane: Optional[_kbcaps.FastLaneSettings] = None,
     disk_guard: Optional[_kbdg.DiskGuardSettings] = None,
+    claims_stopped: Optional[Callable[[], bool]] = None,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote todo -> ready, then atomically claim
     each spawnable ready/review row in ONE priority order (:func:`_dispatch_rows`) and call
     ``spawn_fn(task, workspace_path, board) -> Optional[int]``, recording the PID so later ticks catch
     crashes before the TTL. Cap semantics: :func:`hermes_cli.kanban_db_dispatch_caps.tick_spawn_budget`;
     ``fast_lane`` cards spawn first, past the caps (:func:`hermes_cli.kanban_db_dispatch_caps.run_fast_lane`);
-    ``disk_guard`` holds spawns on a nearly full disk (:mod:`hermes_cli.kanban_disk_guard`)."""
+    ``disk_guard`` holds spawns on a nearly full disk (:mod:`hermes_cli.kanban_disk_guard`).
+    ``claims_stopped`` (the embedding gateway's "restart or stop requested", read live) makes every
+    lane stop claiming: a card it holds stays exactly as it was (:func:`_dispatch_lane_task`)."""
     result = DispatchResult()
     # Measured first, so the crash/timeout accounting below sees this tick's disk state.
     disk = _kbdg.begin_tick(conn, disk_guard, dry_run=dry_run)
@@ -2395,6 +2406,7 @@ def _dispatch_once_locked(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running, disk=disk,
+        claims_stopped=claims_stopped,
     )
     fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs)
     may_spawn, spawn_budget = _kbcaps.tick_spawn_budget(
