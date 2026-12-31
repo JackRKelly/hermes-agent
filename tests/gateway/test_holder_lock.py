@@ -248,6 +248,8 @@ def test_the_liveness_watchdog_thread_checks_the_holder(quiet_exit, monkeypatch)
             loop, probe_interval=0.05, probe_timeout=0.05, store_lock_stuck_s=0.2, exit_code=75)
         wait_until(lambda: exits, what="the watchdog exiting for the stuck holder")
         assert exits[0] == 75
+        # A frozen loop also exits 75 (loop_liveness_watchdog); only the holder check names this reason.
+        assert quiet_exit == [(75, "store_lock_watchdog")]
     finally:
         if handle is not None:
             handle.stop()

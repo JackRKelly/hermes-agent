@@ -10,6 +10,7 @@ finalizer: no lock, no I/O); the thread started here does the close.
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import sys
 import threading
@@ -21,6 +22,20 @@ logger = logging.getLogger("hermes_state")
 _abandoned: "queue.SimpleQueue[Any]" = queue.SimpleQueue()
 _start_lock = threading.Lock()
 _thread: "threading.Thread | None" = None
+
+
+def _reset_in_child() -> None:
+    """A fork copies only the forking thread: the reaper is gone, ``_start_lock`` may have been
+    held by another thread at that instant, and the queue holds the parent's handles, whose
+    sqlite connections the child must never close."""
+    global _abandoned, _start_lock, _thread
+    _abandoned = queue.SimpleQueue()
+    _start_lock = threading.Lock()
+    _thread = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_in_child)
 
 
 def ensure_reaper() -> None:

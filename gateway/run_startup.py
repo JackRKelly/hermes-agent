@@ -790,14 +790,18 @@ class GatewayStartupMixin:
         from gateway.delivery_ledger import compute_obligation_id, ledger_enabled, record_crash_left_reply
         ledger_on = await asyncio.to_thread(ledger_enabled)
         cutoff = time.time() - max_age_seconds  # older markers are cleared, never acted on
-        with self.session_store._lock:
-            self.session_store._ensure_loaded_locked()
-            marked = [
-                (e.session_key, e.session_id, e.active_turn_token, e.active_turn_started_at, e.origin,
-                 e.transport_profile)
-                for e in self.session_store._entries.values()
-                if e.active_turn_token and e.active_turn_started_at and e.origin and not e.suspended
-            ]
+        store = self.session_store
+
+        def snapshot_marked() -> list:
+            with store._lock:  # a worker thread: the loop never waits for the store lock here
+                store._ensure_loaded_locked()
+                return [
+                    (e.session_key, e.session_id, e.active_turn_token, e.active_turn_started_at, e.origin,
+                     e.transport_profile)
+                    for e in store._entries.values()
+                    if e.active_turn_token and e.active_turn_started_at and e.origin and not e.suspended
+                ]
+        marked = await asyncio.to_thread(snapshot_marked)
         ledgered = 0
         for key, session_id, token, started_at, origin, profile in marked:
             started = started_at.timestamp()  # aware UTC marker; a pre-upgrade naive one reads as local
