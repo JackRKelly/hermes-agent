@@ -178,6 +178,105 @@ def test_one_approval_is_one_action_no_carry_after_it_was_used_or_tried(board, m
     assert call("action_item_get_decision", id=first["id"])["outcome"] == outcome
 
 
+def _cancel_forms(item_id: str) -> list[tuple[str, str]]:
+    return [("action-items", f"[send-cancel:{item_id}] source=webapp:a9"),
+            ("engineering", f"[send-cancelled] item={item_id} reason=jack removed it from the queue")]
+
+
+def _reclaim(tid: str, monkeypatch) -> None:
+    from hermes_cli import kanban_db as kb
+    conn = _conn()
+    try:
+        kb.claim_task(conn, tid)
+        run_id = kb._current_run_id(conn, tid)
+    finally:
+        conn.close()
+    as_worker(monkeypatch, "engineering", tid, run_id)
+
+
+def _assert_asks_jack(tid: str, again: dict) -> None:
+    assert again["ok"] and "carried_from" not in again, again
+    assert card_state(tid)[0] == "blocked"
+    assert call("action_item_get_decision", id=again["id"])["verified"] is False
+
+
+@pytest.mark.parametrize("form", [0, 1])
+def test_a_cancelled_send_does_not_go_out_on_its_old_approval(board, monkeypatch, form):
+    tid, first = _email_card(monkeypatch)
+    Jack(board).decide(first)
+    _hand_back(tid, monkeypatch)
+    author, body = _cancel_forms(first["id"])[form]
+    _comment(tid, author, body)
+    _assert_asks_jack(tid, _readd())
+
+
+@pytest.mark.parametrize("form", [0, 1])
+@pytest.mark.parametrize("names", ["second", "first"])
+def test_a_cancel_after_one_carry_ends_the_chain(board, monkeypatch, form, names):
+    tid, first = _email_card(monkeypatch)
+    Jack(board).decide(first)
+    _hand_back(tid, monkeypatch)
+    second = _readd()
+    assert second["carried_from"] == first["id"]
+    _reclaim(tid, monkeypatch)
+    target = second["id"] if names == "second" else first["id"]
+    author, body = _cancel_forms(target)[form]
+    _comment(tid, author, body)
+    _assert_asks_jack(tid, _readd(why="A third run."))
+
+
+@pytest.mark.parametrize("form", [0, 1])
+def test_a_cancel_naming_another_item_keeps_the_approval(board, monkeypatch, form):
+    tid, first = _email_card(monkeypatch)
+    Jack(board).decide(first)
+    _hand_back(tid, monkeypatch)
+    # Whole ids: the approved item is a string prefix of this one.
+    author, body = _cancel_forms(first["id"] + "0")[form]
+    _comment(tid, author, body)
+    again = _readd()
+    assert again["ok"] and again["carried_from"] == first["id"], again
+
+
+@pytest.mark.parametrize("body", ["[send-cancel:] source=webapp:a9", "[send-cancelled] queue flushed"])
+def test_a_cancel_with_no_readable_item_id_does_not_carry(board, monkeypatch, body):
+    tid, first = _email_card(monkeypatch)
+    Jack(board).decide(first)
+    _hand_back(tid, monkeypatch)
+    _comment(tid, "action-items", body)
+    _assert_asks_jack(tid, _readd())
+
+
+@pytest.mark.parametrize("shape", ["quoted", "no_board", "chain_id_second", "tag_quoted"])
+def test_a_cancel_with_a_malformed_or_second_item_id_does_not_carry(board, monkeypatch, shape):
+    tid, first = _email_card(monkeypatch)
+    Jack(board).decide(first)
+    _hand_back(tid, monkeypatch)
+    fid = first["id"]
+    body = {"quoted": f"[send-cancelled] item=`{fid}` removed from the queue",
+            "no_board": "[send-cancelled] item=" + fid.split(":", 1)[1],
+            "chain_id_second": f"[send-cancelled] item=default:t_b@1 and item={fid} both removed",
+            "tag_quoted": f"[send-cancel:`{fid}`] source=webapp:a9"}[shape]
+    _comment(tid, "action-items", body)
+    _assert_asks_jack(tid, _readd())
+
+
+def test_a_new_approval_after_a_cancel_carries_and_its_own_cancel_ends_it(board, monkeypatch):
+    tid, first = _email_card(monkeypatch)
+    jack = Jack(board)
+    jack.decide(first)
+    _hand_back(tid, monkeypatch)
+    _comment(tid, *_cancel_forms(first["id"])[0])
+    second = _readd(why="Asked again.")
+    _assert_asks_jack(tid, second)
+    jack.decide(second)
+    _hand_back(tid, monkeypatch)
+    third = _readd(why="A third run.")
+    assert third["carried_from"] == second["id"], third
+    _reclaim(tid, monkeypatch)
+    _comment(tid, *_cancel_forms(second["id"])[1])
+    _assert_asks_jack(tid, _readd(why="A fourth run."))
+
+
 def test_a_carried_approval_is_used_once_in_total(board, monkeypatch):
     tid, first = _email_card(monkeypatch)
     Jack(board).decide(first)
