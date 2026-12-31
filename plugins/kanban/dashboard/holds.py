@@ -1,8 +1,8 @@
 """Hold lines for the blocking page: who paused a card and what ends the pause.
 
 Read-only. `read_holds` works from the board alone; `live_facts` adds the few
-GitHub facts a hold can name (approved open PRs, merged PRs), behind one
-cached `gh api graphql` call that fails to nothing.
+GitHub facts a hold can name (approved open PRs, merged PRs, PRs already on
+`main`), behind at most two cached `gh api graphql` calls that fail to nothing.
 """
 
 import json
@@ -70,6 +70,11 @@ _SECOND_HALF = re.compile(
     re.IGNORECASE,
 )
 
+# A reason sentence that names what the card waits for (rule 6, after the date rule).
+_WAITING = re.compile(r"\b(?:waiting for|waits for|waiting until)\b", re.IGNORECASE)
+_RELEASE = re.compile(r"\breleases?\b", re.IGNORECASE)
+_V2 = "cybership-io/v2"
+
 _CLIP = 160
 _NO_END = "This card doesn't say what ends the pause."
 # A comment is read only this far, so a long report cannot slow the one comments query.
@@ -89,6 +94,8 @@ class _End:
     sentence: str = ""  # for a "wake" end: the wake kind (ci, readiness, ...)
     detail: str = ""  # for a "wake" end: what follows the kind
     prs: list[tuple[str, int]] = field(default_factory=list)
+    # The end is "every PR in `prs` is on main", not "has merged": merged to dev is not out yet.
+    release: bool = False
     cards: list[str] = field(default_factory=list)  # cards whose completion ends the hold
     mentions: list[str] = field(default_factory=list)  # every card id the sentence names
     approved_max: int | None = None
@@ -142,13 +149,22 @@ def _from_sentence(sentence):
     end = _stated(sentence)
     if end:
         return end
-    # A PR only counts as the end when the sentence is about merging it.
-    prs = _named_prs(sentence) if "merg" in sentence.lower() else []
     mentions = _CARD.findall(sentence)
     # The leading [hold:jack] tag names who paused it, not a second condition.
     plain = re.sub(r"\[[^\]]*\]", " ", sentence)
+    # A release end covers the main product repo only; other repos keep the merge rule below.
+    release_prs = [p for p in _named_prs(plain) if p[0] == _V2] if _RELEASE.search(plain) else []
+    # A PR only counts as the end when the sentence is about merging it.
+    prs = release_prs or (_named_prs(sentence) if "merg" in sentence.lower() else [])
     cards = mentions if _DONE_WORD.search(plain) and not _SECOND_HALF.search(plain) else []
-    return _End("sentence", sentence=sentence, prs=prs, cards=cards, mentions=mentions)
+    return _End(
+        "sentence",
+        sentence=sentence,
+        prs=prs,
+        release=bool(release_prs),
+        cards=cards,
+        mentions=mentions,
+    )
 
 
 def _end_sentence(body):
@@ -195,7 +211,13 @@ def _find_end(reason, fresh):
             end = _from_sentence(sentence)
     if end is None:
         until = _deadline(reason)
-        end = _End("date", until=until) if until else _End("none")
+        waiting = next((s for s in _sentences(reason) if _WAITING.search(s) and sanitize(s)), None)
+        if until:
+            end = _End("date", until=until)
+        elif waiting:
+            end = _from_sentence(waiting)
+        else:
+            end = _End("none")
     # A newer end statement cancels an older "it is met".
     met = False
     for _, body in fresh:
@@ -279,10 +301,16 @@ def _pr_label(key):
     return ("" if repo == "cybership-io/v2" else repo) + f"#{number}"
 
 
+def _join(parts):
+    """One name, "a and b", or "a, b and c"."""
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
 def _ready(end, met, titles, finished, now):
     """Why the end may already have come, from the board alone. None when it has not."""
     if end.cards and all(c in finished for c in end.cards):
-        return " and ".join(f"\u201c{titles.get(c) or 'a card'}\u201d" for c in end.cards) + " is done"
+        names = _join([f"\u201c{titles.get(c) or 'a card'}\u201d" for c in end.cards])
+        return names + (" are done" if len(end.cards) > 1 else " is done")
     if end.kind == "date":
         try:
             late = now - end.until.timestamp() > 3600
@@ -324,7 +352,7 @@ def read_holds(conn, items, titles, now):
         if end.approved_max is not None:
             need["approved_max"] = end.approved_max
         if end.prs:
-            need["prs"] = [f"{repo}#{number}" for repo, number in end.prs]
+            need["release" if end.release else "prs"] = [f"{repo}#{number}" for repo, number in end.prs]
         if need:
             hold["need"] = need
         holds[key] = hold
@@ -346,18 +374,27 @@ def _query(approved, prs):
         decls += [f"$o{i}: String!", f"$n{i}: String!", f"$p{i}: Int!"]
         fields.append(
             f"p{i}: repository(owner: $o{i}, name: $n{i}) "
-            f"{{ pullRequest(number: $p{i}) {{ state mergedAt }} }}"
+            f"{{ pullRequest(number: $p{i}) {{ state mergedAt mergeCommit {{ oid }} }} }}"
         )
     head = f"query({', '.join(decls)}) " if decls else "query "
     return head + "{ " + " ".join(fields) + " }"
 
 
-def _ask_github(approved, prs, run):
-    """One `gh api graphql` call, or None on any failure. Repo and number go in as variables."""
-    args = ["gh", "api", "graphql", "-f", "query=" + _query(approved, prs)]
-    for i, (repo, number) in enumerate(prs):
-        owner, name = repo.split("/")
-        args += ["-f", f"o{i}={owner}", "-f", f"n{i}={name}", "-F", f"p{i}={number}"]
+def _main_query(oids):
+    """Is each merge commit on main? `aheadBy` 0 means main already has it."""
+    decls = ["$o: String!", "$n: String!"] + [f"$h{i}: String!" for i, _ in enumerate(oids)]
+    compares = " ".join(f"c{i}: compare(headRef: $h{i}) {{ aheadBy }}" for i, _ in enumerate(oids))
+    return (
+        f"query({', '.join(decls)}) {{ repository(owner: $o, name: $n) "
+        f'{{ ref(qualifiedName: "refs/heads/main") {{ {compares} }} }} }}'
+    )
+
+
+def _run_graphql(query, variables, run):
+    """One `gh api graphql` call, or None on any failure. Values go in as variables."""
+    args = ["gh", "api", "graphql", "-f", "query=" + query]
+    for name, value in variables:
+        args += ["-F" if isinstance(value, int) else "-f", f"{name}={value}"]
     try:
         done = run(args, capture_output=True, text=True, timeout=_GH_TIMEOUT, check=False)
         if done.returncode != 0:
@@ -366,6 +403,37 @@ def _ask_github(approved, prs, run):
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _ask_github(approved, prs, run):
+    """The first call: the approved count and each PR's state. None on any failure."""
+    variables = []
+    for i, (repo, number) in enumerate(prs):
+        owner, name = repo.split("/")
+        variables += [(f"o{i}", owner), (f"n{i}", name), (f"p{i}", number)]
+    return _run_graphql(_query(approved, prs), variables, run)
+
+
+def _ask_main(oids, run):
+    """The second call: {oid: is on main} for merge commits of the main product repo, or None."""
+    owner, name = _V2.split("/")
+    variables = [("o", owner), ("n", name)] + [(f"h{i}", oid) for i, oid in enumerate(oids)]
+    data = _run_graphql(_main_query(oids), variables, run)
+    ref = ((data or {}).get("repository") or {}).get("ref")
+    if not isinstance(ref, dict):
+        return None  # no answer for main: show nothing rather than guess
+    found = {}
+    for i, oid in enumerate(oids):
+        ahead = (ref.get(f"c{i}") or {}).get("aheadBy")
+        if isinstance(ahead, int) and not isinstance(ahead, bool):
+            found[oid] = ahead == 0
+    return found
+
+
+def _merge_commit(node):
+    commit = (((node or {}).get("pullRequest") or {}).get("mergeCommit") or {}).get("oid")
+    # The id goes into a request as a variable; only a full hash is worth asking about.
+    return commit if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) else None
 
 
 def _merged_on(node):
@@ -379,32 +447,70 @@ def _merged_on(node):
         return None
 
 
-def live_facts(board, holds, run=None, clock=time.monotonic):
-    """GitHub facts for the holds that need them: {"holds": {id: {"now"?, "ready"?}}}.
-
-    One call per distinct question, kept 60 s and never served past that. Any
-    failure gives {} so the page shows nothing from GitHub rather than a guess.
-    """
-    needs = {k: h["need"] for k, h in holds.items() if h.get("need")}
-    approved = any("approved_max" in n for n in needs.values())
-    prs = sorted({p for n in needs.values() for p in n.get("prs", ())})[:_MAX_PRS]
-    if not approved and not prs:
-        return {}
-    keys = [(r, int(n)) for r, n in (p.rsplit("#", 1) for p in prs)]
-    key = (board, approved, tuple(prs))
-    at = clock()
+def _kept(key, at, ask):
+    """`ask()` unless a fresh answer for `key` is kept. Only a good answer is kept."""
     with _cache_lock:
         for stale in [k for k, (until, _) in _cache.items() if until <= at]:
             del _cache[stale]
         hit = _cache.get(key)
-    data = hit[1] if hit else _ask_github(approved, keys, run or subprocess.run)
-    if data is None:
-        return {}
-    if not hit:
+    if hit:
+        return hit[1]
+    data = ask()
+    if data is not None:
         with _cache_lock:
             _cache[key] = (at + _CACHE_SECONDS, data)
+    return data
+
+
+def _split(ref):
+    repo, number = ref.rsplit("#", 1)
+    return repo, int(number)
+
+
+def _on_main(board, needs, nodes, merged, at, run):
+    """{pr: True or False} for release PRs asked about; {} when nothing is asked or the call fails."""
+    # Only holds whose PRs have all merged are worth the second call: an open PR rules a hold out.
+    wanted = sorted(
+        {
+            p
+            for n in needs.values()
+            if n.get("release") and all(merged.get(p) for p in n["release"])
+            for p in n["release"]
+        }
+    )
+    commits = {p: _merge_commit(nodes.get(p)) for p in wanted}
+    oids = sorted({c for c in commits.values() if c})
+    if not oids:
+        return {}
+    found = _kept((board, "main", tuple(oids)), at, lambda: _ask_main(oids, run))
+    if found is None:
+        return {}
+    return {p: found.get(c) is True for p, c in commits.items() if c}
+
+
+def live_facts(board, holds, run=None, clock=time.monotonic):
+    """GitHub facts for the holds that need them: {"holds": {id: {"now"?, "ready"?}}}.
+
+    At most two calls per board per minute: PR states, then which merged PRs are on
+    main. Each answer is kept 60 s and never served past that. A failed call shows
+    nothing from it rather than a guess.
+    """
+    run = run or subprocess.run
+    needs = {k: h["need"] for k, h in holds.items() if h.get("need")}
+    approved = any("approved_max" in n for n in needs.values())
+    prs = sorted({p for n in needs.values() for p in n.get("prs", []) + n.get("release", [])})[:_MAX_PRS]
+    if not approved and not prs:
+        return {}
+    at = clock()
+    data = _kept(
+        (board, approved, tuple(prs)), at, lambda: _ask_github(approved, [_split(p) for p in prs], run)
+    )
+    if data is None:
+        return {}
     count = (data.get("approved") or {}).get("issueCount") if approved else None
-    merged = {p: _merged_on(data.get(f"p{i}")) for i, p in enumerate(prs)}
+    nodes = {p: data.get(f"p{i}") for i, p in enumerate(prs)}
+    merged = {p: _merged_on(node) for p, node in nodes.items()}
+    on_main = _on_main(board, needs, nodes, merged, at, run)
     out = {}
     for card, need in needs.items():
         facts = {}
@@ -417,9 +523,13 @@ def live_facts(board, holds, run=None, clock=time.monotonic):
         when = [merged.get(p) for p in named]
         if named and all(when):
             facts["ready"] = ", ".join(
-                f"{_pr_label((p.rsplit('#', 1)[0], int(p.rsplit('#', 1)[1])))} merged on {_day(w)}"
-                for p, w in zip(named, when)
+                f"{_pr_label(_split(p))} merged on {_day(w)}" for p, w in zip(named, when)
             )
+        out_prs = need.get("release") or []
+        if out_prs and all(on_main.get(p) for p in out_prs):
+            labels = [_pr_label(_split(p)) for p in out_prs]
+            verb = "are" if len(labels) > 1 else "is"
+            facts["ready"] = f"{_join(labels)} {verb} in a release that is out"
         if facts:
             out[card] = facts
     return {"holds": out}
