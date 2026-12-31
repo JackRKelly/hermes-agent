@@ -152,7 +152,10 @@ def split_index(tree):
 
 
 def skip_hash(tree):
-    git(tree, '-c', 'index.skipHash=true', 'update-index', '--force-write-index')
+    # Set in the repository, not with ``-c``: ``git status`` rewrites an index that is as new as its
+    # files, and without the setting it puts the checksum back.
+    git(tree, 'config', 'index.skipHash', 'true')
+    git(tree, 'update-index', '--force-write-index')
 
 
 REFUSED = {
