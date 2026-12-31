@@ -138,6 +138,7 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
         from gateway.platforms.event import MessageEvent, MessageType
         runner = getattr(adapter, "gateway_runner", None)
         if runner is not None:
+            from gateway.holder_lock import LoopLockTimeout
             from gateway.session_automation import admit_route_wake
             from hermes_state_runtime import RuntimeStoreError
             category = {"notification_category": notification_category} if notification_category != "result" else {}
@@ -146,6 +147,8 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
                     return  # committed to the session FIFO: never interrupts the admitted turn
             except RuntimeStoreError as exc:
                 raise WakeNotAccepted(str(exc), reason=exc.reason) from exc
+            except LoopLockTimeout as exc:  # the session store is busy: the notifier rewinds and retries
+                raise WakeNotAccepted(str(exc), reason="store_lock_busy") from exc
         synth_event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=True,
                                    metadata={"notification_category": notification_category})
         await admit_internal_event(adapter, synth_event)

@@ -183,7 +183,7 @@ class GatewaySessionCommandsMixin:
             return t("gateway.discard.nothing")
         authority = active_authority(self)
         session_key = self._session_key_for_source(event.source)
-        sid = authority.logical_owner(self.session_store.peek_session_id(session_key)) if authority else None
+        sid = authority.logical_owner(await self.async_session_store.peek_session_id(session_key)) if authority else None
         if not sid:
             return t("gateway.discard.nothing")
         if sid not in authority.sessions:

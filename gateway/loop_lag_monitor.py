@@ -27,6 +27,8 @@ import time
 import traceback
 from typing import TYPE_CHECKING, NamedTuple
 
+from gateway import holder_lock
+
 if TYPE_CHECKING:  # the runtime import below tolerates platforms without ``resource``
     from resource import struct_rusage
 
@@ -40,6 +42,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_INTERVAL_S = 1.0
 DEFAULT_THRESHOLD_S = 2.0
 _STACK_FRAMES = 12
+# A stall still going at these ages is logged again with the loop's stack and, if the loop waits for a
+# store lock, the holder's stack.
+_ESCALATE_AT_S = (15.0, 60.0)
 # Most entries either diagnostic line names; the other-threads line says how many more it left out.
 _MAX_LISTED = 8
 # Frames of the pool's own machinery (an idle worker has nothing else on its stack).
@@ -172,6 +177,7 @@ class LoopLagMonitor:
         self.beat = time.monotonic()
         self._last_on_time = _sample(self.beat)  # a tick before ``start`` still has a baseline
         self._reported_beat = None
+        self._escalated = 0  # how many of _ESCALATE_AT_S the current stall has logged
         self._saturated_since = None
         self._saturation_reported = False
         self._stopped = threading.Event()
@@ -228,7 +234,26 @@ class LoopLagMonitor:
                            late, _describe_executor(self.loop),
                            _stack(frame) if frame is not None else '(loop thread not found)')
             logger.warning('gateway event loop blocked: other threads running: %s', others)
+            self._escalated = 0
+        self._escalate(late, beat)
         self._check_executor(now)
+
+    def _escalate(self, late, beat):
+        """Repeat a stall that is still going at 15 s and 60 s, once each: the stack the loop is in now
+        and, when it waits for a ``HolderLock``, who holds it. The first report fires at ~2 s, when a
+        short pause is indistinguishable from a stuck lock; by these points it is not."""
+        passed = sum(late >= at for at in _ESCALATE_AT_S)
+        if self._reported_beat != beat or passed <= self._escalated:
+            return
+        self._escalated = passed
+        frames = sys._current_frames()
+        frame = frames.get(self.loop_thread) if self.loop_thread is not None else None
+        waited = holder_lock.lock_waited_on(self.loop_thread)
+        holder = holder_lock.describe_holder(waited, frames) if waited is not None else 'no store lock'
+        logger.warning('gateway event loop still blocked after %.1fs (%s); loop thread at:\n%s\nloop waits for: %s',
+                       late, _describe_executor(self.loop),
+                       _stack(frame) if frame is not None else '(loop thread not found)', holder)
+        del frames
 
     def _check_executor(self, now):
         state = executor_state(self.loop)

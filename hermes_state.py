@@ -58,6 +58,7 @@ from hermes_state_profile_repair import SessionProfileRepairMixin
 from hermes_state_schema import SessionSchemaMixin
 import hermes_state_holders as _state_holders
 import hermes_state_lockguard as _lockguard
+import hermes_state_reaper as _state_reaper
 from hermes_state_lockowners import log_write_lock_holders
 from hermes_state_dbfile import (
     _connect_tracked_db, _fd_is_truly_unlinked, _prepare_connection_retirement,
@@ -586,6 +587,7 @@ class SessionDB(
     def __init__(self, db_path: Path | None = None, read_only: bool = False):
         self.db_path = db_path or _default_db_path()
         _ensure_test_isolation(self.db_path)  # before any connection/pragma/mkdir
+        _state_reaper.ensure_reaper()  # started here, never from __del__
         self.read_only = read_only
         # Keep only the opening call site, never a frame (which pins caller locals).
         self._creation_site = "unknown"
@@ -1589,13 +1591,11 @@ class SessionDB(
         self._read_budget.unregister(self)  # idempotent: a never-registered (failed-init) handle is a no-op
 
     def __del__(self) -> None:
-        """Safety net: close() if the caller forgot. Attribute access stays
-        guarded: module teardown order is undefined."""
+        """Safety net for a caller that forgot close(). Takes no lock and does no I/O: the collector
+        can run this on a thread that already holds a lock close() needs (a self-deadlock), so the
+        reaper thread closes it instead. Attribute access stays guarded: teardown order is undefined."""
         if self.__dict__.get("_conn") is not None:
-            try:
-                self.close()
-            except Exception:
-                pass
+            _state_reaper.abandon(self)
 
     # ── Async token accounting (SessionUsageMixin) ──
     # queue_token_counts() is a deque append; a single-writer thread applies deltas in
