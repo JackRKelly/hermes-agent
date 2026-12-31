@@ -127,7 +127,7 @@ async def test_the_async_store_waits_on_a_worker_so_the_loop_keeps_ticking(tmp_p
         nonlocal ticks
         while True:
             ticks += 1
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0)
     tick_task = asyncio.ensure_future(ticker())
     lookup = asyncio.ensure_future(AsyncSessionStore(store).lookup_by_session_key("agent:main:telegram:dm:1"))
     try:

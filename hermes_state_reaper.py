@@ -32,6 +32,7 @@ def ensure_reaper() -> None:
     with _start_lock:
         if _thread is not None and _thread.is_alive():
             return
+        # health: allow HX012 -- process-wide reaper, reads no profile state
         _thread = threading.Thread(target=_reap_forever, name="session-db-reaper", daemon=True)
         _thread.start()
 
@@ -43,8 +44,8 @@ def abandon(db: Any) -> None:
         return
     try:
         _abandoned.put(db)
-    except Exception:
-        pass  # module teardown: stay silent
+    except Exception:  # health: allow BLE001 S110 -- module teardown: stay silent, __del__ must not raise
+        pass
 
 
 def _reap_forever() -> None:

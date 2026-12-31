@@ -309,7 +309,7 @@ def _thread_report(loop_thread_id: Optional[int]) -> str:
             seen.add(ident)
         out.extend(_format_thread(ident, names, frames, "") for ident in sorted(frames) if ident not in seen)
         return f"{len(frames)} threads\n\n" + "\n\n".join(out) + "\n"
-    except Exception as exc:  # the dump and the exit that follows must not depend on this part
+    except Exception as exc:  # health: allow BLE001 -- the dump and the exit that follows must not depend on this part
         return f"(thread report failed: {exc!r})\n"
 
 

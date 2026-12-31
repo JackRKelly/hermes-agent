@@ -155,7 +155,7 @@ def describe_holder(lock: HolderLock, frames: Optional[dict[int, FrameType]] = N
         held = (lock._clock() if now is None else now) - owner.acquired_at
         return (f"{lock.name} held by {_thread_name(owner.thread_id)} (id {owner.thread_id}) for "
                 f"{held:.1f}s; holder stack:\n{format_stack(frames.get(owner.thread_id), limit)}")
-    except Exception as exc:  # a diagnostic never takes down its caller
+    except Exception as exc:  # health: allow BLE001 -- a diagnostic never takes down its caller
         return f"{lock.name}: holder unknown ({exc!r})"
 
 

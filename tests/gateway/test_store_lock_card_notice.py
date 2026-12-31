@@ -49,7 +49,7 @@ async def test_a_card_notice_waits_for_the_holder_while_the_loop_keeps_ticking(t
             nonlocal ticks
             while True:
                 ticks += 1
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0)
         tick_task = asyncio.ensure_future(ticker())
         notice = asyncio.ensure_future(deliver_wake(adapter, text='card t_1 done', source=source))
         try:
