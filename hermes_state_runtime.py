@@ -210,18 +210,13 @@ def latest_native_envelope(db, *, session_id: str):
     fallback. ``session_admissions_target_seq`` serves ``ORDER BY seq DESC LIMIT 1`` straight off
     the index, so a chat whose newest row has the key reads exactly one row.
     """
-    with db._read_ctx() as conn:
-        row = conn.execute(
-            "SELECT payload_json FROM session_admissions WHERE target_session_id=? "
-            "AND json_type(payload_json, '$.native_text_v1') IS NOT NULL ORDER BY seq DESC LIMIT 1",
-            (session_id,)).fetchone()
-    return None if row is None else json.loads(row[0])['native_text_v1']
+    payload = latest_native_payload(db, session_id=session_id)
+    return None if payload is None else payload['native_text_v1']
 
 
 def latest_native_payload(db, *, session_id: str):
-    """The whole stored payload of the newest admission (any status) that carries ``native_text_v1``,
-    or ``None``: ``latest_native_envelope``'s row test, for a caller that needs the sibling keys
-    (``text``) as well as the envelope."""
+    """The whole stored payload of the row ``latest_native_envelope`` picks, for a caller that
+    needs the sibling keys (``text``) as well as the envelope."""
     with db._read_ctx() as conn:
         row = conn.execute(
             "SELECT payload_json FROM session_admissions WHERE target_session_id=? "
