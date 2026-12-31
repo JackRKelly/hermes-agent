@@ -173,6 +173,10 @@ done
 _pf86="$(env | sed -n 's/^ProgramFiles(x86)=//p' | head -n1)"
 [ -z "$_pf86" ] || WIN_ENV+=("ProgramFiles(x86)=$_pf86")
 
+# ── Card worker cap (before the knobs below, which forward the result) ─────
+. "$SCRIPT_DIR/_card_test_workers.sh"
+hermes_cap_card_test_workers
+
 # ── Test-runner knobs (computed before we drop env) ────────────────────────
 # The runner's own documented environment knobs must survive the hermetic
 # `env -i` below, or they are silent no-ops for anyone invoking this script:
