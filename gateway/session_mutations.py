@@ -347,28 +347,31 @@ _BOUNDARY_OPERATIONS = frozenset({'branch', 'reset', 'compress'})
 
 
 async def _project_session_boundary(authority, ref, operation, result):
-    """``_project_committed`` for branch, reset and compress: the store-lock steps run in a worker,
-    in the original order (restore, evict the agent on the loop, publish the prepared entry)."""
-    from gateway.session_local_recovery import restore_local_session
+    """``_project_committed`` for branch, reset and compress. Only the store-lock steps run in a
+    worker; the loop-affine changes (``authority.sessions``, ``adapter.policies``, the source
+    registry, the agent eviction) stay on the loop, in the original order: restore, evict, entry."""
+    from gateway.session_local_recovery import restore_local_session_off_loop
     if operation == 'branch':
-        await asyncio.to_thread(restore_local_session, authority, result['branched_session_id'])
+        await restore_local_session_off_loop(authority, result['branched_session_id'])
         return
-    await asyncio.to_thread(restore_local_session, authority, ref.session_id)
+    await restore_local_session_off_loop(authority, ref.session_id)
     # A session boundary, not a resource evict: memory providers get on_session_end first.
     evict = getattr(authority.runner, '_evict_cached_agent_at_boundary', None) or authority.runner._evict_cached_agent
-    evict(authority.sessions[ref.session_id].route)
-    await asyncio.to_thread(_publish_boundary_entry, authority, ref)
+    live = authority.sessions[ref.session_id]
+    evict(live.route)
+    await asyncio.to_thread(_publish_boundary_entry, authority, ref, live.source)
 
 
-def _publish_boundary_entry(authority, ref):
+def _publish_boundary_entry(authority, ref, source):
     """Publish the prepared entry, not just its target ID, so fresh-reset and per-session counters
-    match cold recovery in this process too."""
+    match cold recovery in this process too. *source* is read on the loop: a worker never touches
+    ``authority.sessions``."""
     from hermes_state_local import local_receipt
     from gateway.session import SessionEntry
     store = authority.runner.session_store
     with store._lock:
         entry = SessionEntry.from_dict(local_receipt(authority.db, ref.session_id)['entry'])
-        entry.origin = authority.sessions[ref.session_id].source
+        entry.origin = source
         store._entries[entry.session_key] = entry
 
 

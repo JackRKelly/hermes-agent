@@ -150,7 +150,41 @@ def _stray_route_target(authority, receipt, session_id):
     return True
 
 
+class _RestorePlan:
+    """What a restore decided on the loop. ``store_step`` is its only work under
+    ``SessionStore._lock`` (None when nothing needs the lock); ``apply`` is the in-memory part."""
+
+    def __init__(self, authority, sid, store_step=None, apply=None):
+        self.authority, self.sid = authority, sid
+        self.store_step, self._apply = store_step, apply
+
+    def apply(self):
+        if self._apply is not None:
+            self._apply()
+        return SessionRef(self.authority.profile_id, self.sid)
+
+
 def restore_local_session(authority, sid):
+    plan = plan_local_restore(authority, sid)
+    if plan.store_step is not None:
+        plan.store_step()
+    return plan.apply()
+
+
+async def restore_local_session_off_loop(authority, sid):
+    """``restore_local_session`` for the owner loop after a commit: the store-lock step runs in a
+    worker (a holder may keep the lock past the loop's 5 s limit), while the in-memory changes
+    (``authority.sessions``, ``adapter.policies``, the source registry) stay on the loop, in the
+    original order: lock step, then apply."""
+    plan = plan_local_restore(authority, sid)
+    if plan.store_step is not None:
+        await asyncio.to_thread(plan.store_step)
+    return plan.apply()
+
+
+def plan_local_restore(authority, sid):
+    """Validate *sid*'s receipt and decide the restore, taking no store lock. Loop-affine state
+    changes only in the plan's ``apply``."""
     from gateway.session_authority import LiveSession
     from gateway.session_local import LocalSessionAdapter
     from gateway.session_policy import restore_policy
@@ -181,36 +215,44 @@ def restore_local_session(authority, sid):
     from gateway.session_history_mount import is_history_mount
     if live is None or is_history_mount(live):
         source = adapter.kept_source(source)
-        with store._lock:
-            store._ensure_loaded_locked()
-            current = store._entries.get(route)
-            if current is not None and current.session_id != target:
-                if not _stray_route_target(authority, receipt, current.session_id):
-                    raise RuntimeStoreError('admission_conflict')
-                current = None
-            # The receipt is the creation copy; a persisted entry for the same target keeps the
-            # route's explicit ``/yolo`` toggle (an OFF over a ``--yolo`` launch must survive a
-            # cold restore). An untoggled entry stays None and keeps following the launch policy.
-            if current is not None:
-                entry.yolo = current.yolo
-            entry.origin = source
-            store._entries[route] = entry
-        adapter.policies[chat_id] = policy
-        if live is None:
-            authority.sessions[sid] = LiveSession(source, route)
-            authority.retired_local.discard(sid)  # back in memory (session_retirement)
-        else:
-            # A read-only view opened before the adoption (a metadata read, another viewer) becomes the
-            # adopted conversation in place, so its viewers keep their subscriptions (as restore_api_session).
-            live.source, live.route = source, route
-        adapter.register_source(source)
-    elif (not adapter.authorize_source(live.source)
-          or live.source.to_dict() != source.to_dict()
-          or adapter.policies.get(chat_id) != policy):
+
+        def cold_store_step():
+            with store._lock:
+                store._ensure_loaded_locked()
+                current = store._entries.get(route)
+                if current is not None and current.session_id != target:
+                    if not _stray_route_target(authority, receipt, current.session_id):
+                        raise RuntimeStoreError('admission_conflict')
+                    current = None
+                # The receipt is the creation copy; a persisted entry for the same target keeps the
+                # route's explicit ``/yolo`` toggle (an OFF over a ``--yolo`` launch must survive a
+                # cold restore). An untoggled entry stays None and keeps following the launch policy.
+                if current is not None:
+                    entry.yolo = current.yolo
+                entry.origin = source
+                store._entries[route] = entry
+
+        def cold_apply():
+            adapter.policies[chat_id] = policy
+            # Read again: an off-loop store step let the loop run since the plan.
+            current_live = authority.sessions.get(sid)
+            if current_live is None:
+                authority.sessions[sid] = LiveSession(source, route)
+                authority.retired_local.discard(sid)  # back in memory (session_retirement)
+            else:
+                # A read-only view opened before the adoption (a metadata read, another viewer) becomes the
+                # adopted conversation in place, so its viewers keep their subscriptions (as restore_api_session).
+                current_live.source, current_live.route = source, route
+            adapter.register_source(source)
+        return _RestorePlan(authority, sid, cold_store_step, cold_apply)
+    if (not adapter.authorize_source(live.source)
+            or live.source.to_dict() != source.to_dict()
+            or adapter.policies.get(chat_id) != policy):
         raise RuntimeStoreError('storage_unavailable')
-    elif _route_already_restored(store, route, target, receipt.get('lineage', [sid])):
-        pass  # every claim of a live session lands here: no write, so no wait on the store lock
-    else:
+    if _route_already_restored(store, route, target, receipt.get('lineage', [sid])):
+        return _RestorePlan(authority, sid)  # every claim of a live session lands here: no write, so no wait on the store lock
+
+    def warm_store_step():
         with store._lock:
             current = store._entry_locked(route)
             if current is None:
@@ -223,7 +265,7 @@ def restore_local_session(authority, sid):
                 raise RuntimeStoreError('admission_conflict')
             else:
                 current.session_id = target
-    return SessionRef(authority.profile_id, sid)
+    return _RestorePlan(authority, sid, warm_store_step)
 
 
 def _route_already_restored(store, route, target, lineage):
