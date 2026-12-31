@@ -146,6 +146,13 @@ class Lane:
     running: Counter = field(default_factory=Counter)
     answer_runs: Counter = field(default_factory=Counter)
     statuses: tuple[str, ...] = ()
+    # Shared by both lanes: True for support, False for manual, oldest claim first.
+    order: dict[str, list[bool]] = field(default_factory=dict)
+
+    def record_order(self, marked_runs):
+        """Reconstruct claim order each tick; creation times need not match start order."""
+        for row in sorted(marked_runs, key=lambda r: r["current_run_id"] or 0):
+            self.order.setdefault(row["assignee"], []).append(row["id"] in self.owned)
 
     def include(self, row, answer):
         """A mark survives disabled review dispatch, but cannot start a review then."""
@@ -165,6 +172,13 @@ class Lane:
 
     def used(self, counts, limit, room):
         """An answer beyond both limits costs one slot, not two; fixes never cover total excess."""
+        # Older claims occupy ordinary capacity first. Remove only the other lane's
+        # overflow: subtracting all its runs would manufacture free profile slots.
+        counts = Counter(counts)
+        for who, owners in self.order.items():
+            cap = limit(who)
+            if cap is not None and counts[who] > cap:
+                counts[who] -= owners[-(counts[who] - cap):].count(not self.support)
         profiles = over_limit(self.running, counts, limit)
         total = min(sum(self.answer_runs.values()), max(0, -(room or 0)))
         return profiles + max(0, total - over_limit(self.answer_runs, counts, limit))
@@ -184,8 +198,8 @@ class Lane:
 
 
 def manual_lane(conn, maximum, support):
-    """Remove support from both sides of Jack's over-limit calculation."""
-    lane = Lane(maximum)
+    """Exclude support-owned cards while sharing the tick's claim order."""
+    lane = Lane(maximum, order=support.order)
     lane.rows = [row for row in _waiting(conn) if row["id"] not in support.owned]
     lane.running = running_urgent(conn, support.owned)
     return lane
@@ -200,12 +214,12 @@ def caps_line(conn, max_running: int, policy: Any, support=None) -> str:
         "SELECT assignee, COUNT(*) AS n FROM tasks WHERE status = 'running' AND assignee IS NOT NULL "
         "GROUP BY assignee")}
     lane = manual_lane(conn, max_running, support)
-    used = lane.used(Counter(running) - support.running, policy.limit, None)
+    used = lane.used(running, policy.limit, None)
     return (f"urgent lane  {used}/{max_running} past a profile limit; {len(lane.rows)} waiting, "
             f"{sum(lane.running.values())} running")
 
 
-def dispatch(conn, lane, result, kwargs, room, previous, *, subtract=None):
+def dispatch(conn, lane, result, kwargs, room, previous):
     """Run either urgent queue through the normal claim, excluding earlier attempts."""
     from hermes_cli import kanban_db_dispatch as kbd
     from hermes_cli.kanban_db_dispatch_caps import FastLaneOutcome
@@ -225,7 +239,7 @@ def dispatch(conn, lane, result, kwargs, room, previous, *, subtract=None):
         if pressure == "critical" or (pressure == "elevated" and result.fast_lane_spawned):
             break
         who = row["assignee"]
-        if not who or not lane.admits(row, Counter(counts) - subtract if subtract else counts, limit, slots):
+        if not who or not lane.admits(row, counts, limit, slots):
             continue
         tried.add(row["id"])
         if kbd._dispatch_lane_task(conn, row, who, result, lane=row["status"], soft_hold_ok=True,
@@ -234,6 +248,7 @@ def dispatch(conn, lane, result, kwargs, room, previous, *, subtract=None):
                 slots -= 1
             counts[who] = counts.get(who, 0) + 1
             lane.started(row)
+            lane.order.setdefault(who, []).append(lane.support)
             result.fast_lane_spawned.append(row["id"])
     left = tuple(r["id"] for r in rows if r["id"] not in tried)
     return FastLaneOutcome(tried=frozenset(tried), pressure=pressure if pressure in ("critical", "elevated") else None,

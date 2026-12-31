@@ -229,7 +229,7 @@ def run_fast_lane(
     if settings.urgent:
         try:
             manual = urgent.manual_lane(conn, settings.urgent, support)
-            starts = urgent.dispatch(conn, manual, result, lane_kwargs, room, outcome, subtract=support.running)
+            starts = urgent.dispatch(conn, manual, result, lane_kwargs, room, outcome)
             outcome = _combine(outcome, starts, len(first))
         except Exception:  # health: allow BLE001 -- an opt-in speed-up must never stop normal dispatch for the board
             _log.exception("kanban dispatch: urgent lane failed; normal dispatch continues")

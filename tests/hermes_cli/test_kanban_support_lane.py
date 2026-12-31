@@ -78,7 +78,8 @@ def test_structural_intake_and_lifts(db, spawn_fn, monkeypatch, capsys):
     _mark(db, hand)
     excluded = [_card(db, "customer support"), fix(db, "t_missing")]
     kb.add_comment(db, excluded[0], "autopilot", LINE)
-    for text in ("> " + LINE, LINE.replace("slack:", "bad:"), LINE + " (inherited from wrong)"):
+    for text in ("> " + LINE, LINE.replace("slack:", "bad:"), LINE + " (inherited from wrong)",
+                 f"```text\n{LINE}\n```", f"  ~~~~\n~~~\n{LINE} (inherited from {owner})\n~~~~"):
         excluded.append(kb.create_task(db, title="bad", assignee="main-captain", body=text))
     excluded.append(kb.create_task(db, title="fleet", assignee="other", body=LINE, creator_task_id=owner))
     for by in ("customer-release-notify", "awaiting-reply"):
@@ -109,6 +110,38 @@ def test_two_active_fixes_and_last_slot_for_answer(db, spawn_fn, spawns):
     kb.block_task(db, b, reason="parked")
     tick(db, spawn_fn)
     assert marks(db, c)
+
+
+def test_in_limit_fixes_do_not_create_manual_headroom(db, spawn_fn, spawns):
+    parent = _running(db, 1, "engineering")[0]
+    _running(db, 3, CAPTAIN)
+    fixes = [fix(db, parent) for _ in range(2)]
+    lane = parse_fast_lane({"support": SUPPORT, "urgent": {"max_running": 2}})
+    builds = [_card(db, "manual") for _ in range(4)]
+    for tid in builds:
+        _mark(db, tid)
+    expected = fixes + builds[:2]
+    assert tick(db, spawn_fn, fast_lane=lane, dry_run=True).fast_lane_spawned == expected
+    tick(db, spawn_fn, fast_lane=lane)
+    assert spawns == expected
+    answers = [_card(db, "answer", CAPTAIN) for _ in range(3)]
+    tick(db, spawn_fn, fast_lane=lane)
+    assert spawns == expected + answers[:2]
+
+
+def test_idle_selection_batches_parent_checks_without_write_lock(db):
+    from hermes_cli.kanban_support_lane import parse, prepare
+    for i in range(200):
+        fix(db, f"t_missing{i}")
+    statements = []
+    db.set_trace_callback(statements.append)
+    try:
+        lane = prepare(db, parse(SUPPORT), (), dry_run=False)
+    finally:
+        db.set_trace_callback(None)
+    assert not lane.owned
+    assert not any(sql.upper().startswith("BEGIN") for sql in statements)
+    assert len(statements) < 10
 
 
 @pytest.mark.parametrize("manual_first", [True, False])

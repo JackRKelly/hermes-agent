@@ -1,9 +1,9 @@
 """Opt-in support marks and the board-local queue they own."""
 from __future__ import annotations
 
+import json
 import logging
 import re
-from contextlib import nullcontext
 from dataclasses import dataclass
 
 from hermes_cli import kanban_db as kb
@@ -45,20 +45,34 @@ def parse(raw) -> SupportSettings | None:
     return SupportSettings(slots, words.strip(), source.strip(), tuple(names), tuple(skip))
 
 
-def _classify(conn, row, settings):
+def _contacts(body):
+    """Pasted examples are not provenance, even if their closing fence is missing."""
+    fence = ""
+    for line in body.splitlines():
+        marker = re.match(r" {0,3}(`{3,}|~{3,})", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not line[marker.end():].strip():
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        elif match := _ORIGIN.fullmatch(line):
+            yield match[1]
+
+
+def _classify(row, settings):
     if row["created_by"] in settings.skip_created_by:
-        return None
+        return False, set()
     if row["assignee"] in settings.assignees:
-        return "answer"
-    inherited = False
-    for contact in _ORIGIN.findall(row["body"] or ""):
+        return True, set()
+    parents = set()
+    for contact in _contacts(row["body"] or ""):
         if "(inherited from" in contact:
             parent = _PARENT.fullmatch(contact)
-            if parent and parent[1].strip() and kb._task_status(conn, parent[2]) is not None:
-                inherited = True
+            if parent and parent[1].strip():
+                parents.add(parent[2])
         elif contact.strip() and row["outside"]:
-            return "answer"
-    return "fix" if inherited else None
+            return True, set()
+    return False, parents
 
 
 def _active(conn):
@@ -72,24 +86,38 @@ def _active(conn):
     """)
 
 
-def _select(conn, settings, tried, lane):
+def _select(conn, settings, tried):
     """Count existing marks before filling vacancies, even if older cards just reopened."""
 
+    lane = urgent.Lane(settings.max_running, support=True, statuses=urgent._lane_status())
     candidates = []
     active_fixes = 0
+    marked_runs = []
     for row in _active(conn):
-        answer = _classify(conn, row, settings)
+        answer, parents = _classify(row, settings)
         if row["mark_kind"] == urgent.MARK:
             automatic = kb._json_dict(row["mark_data"]).get("rule") == "support"
-            if automatic or answer == "answer":
-                active_fixes += answer != "answer"
-                lane.include(row, answer == "answer")
-        elif (answer and not row["mark_kind"] and row["status"] != "running"
+            if row["status"] == "running":
+                marked_runs.append(row)
+            if automatic or answer:
+                active_fixes += not answer
+                lane.include(row, answer)
+        elif ((answer or parents) and not row["mark_kind"] and row["status"] != "running"
               and row["claim_lock"] is None and row["id"] not in tried):
-            candidates.append((row, answer == "answer"))
+            candidates.append((row, answer, parents))
+    lane.record_order(marked_runs)
+    return lane, _fill(conn, lane, candidates, active_fixes)
+
+
+def _fill(conn, lane, candidates, active_fixes):
+    # One board-local lookup even for a large fan-out, without SQLite's variable limit.
+    ids = {tid for _, _, parents in candidates for tid in parents}
+    existing = {r[0] for r in conn.execute(
+        "SELECT id FROM tasks WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(list(ids)),)
+    )} if ids else set()
     new = []
-    for row, answer in candidates:
-        if not answer and active_fixes >= _MAX_FIXES:
+    for row, answer, parents in candidates:
+        if not answer and (active_fixes >= _MAX_FIXES or not parents.intersection(existing)):
             continue
         active_fixes += not answer
         new.append(row["id"])
@@ -100,11 +128,12 @@ def _select(conn, settings, tried, lane):
 
 def prepare(conn, settings, tried, *, dry_run):
     """Serialize choice and marking against hand marks, lifts and concurrent ticks, never spawns."""
-    lane = urgent.Lane(settings.max_running, support=True, statuses=urgent._lane_status())
-    with nullcontext() if dry_run else kb.write_txn(conn):
-        new = _select(conn, settings, tried, lane)
-        if not dry_run:
-            for tid in new:
-                urgent.append_mark(conn, tid, {"words": settings.words, "source": settings.source,
-                                               "by": "support-rule", "rule": "support"})
+    lane, new = _select(conn, settings, tried)
+    if dry_run or not new:
+        return lane
+    with kb.write_txn(conn):
+        lane, new = _select(conn, settings, tried)
+        for tid in new:
+            urgent.append_mark(conn, tid, {"words": settings.words, "source": settings.source,
+                                           "by": "support-rule", "rule": "support"})
     return lane
