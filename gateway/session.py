@@ -14,6 +14,7 @@ from typing import Dict, List, Optional, Any
 
 from .config import Platform, GatewayConfig, HomeChannel
 from .whatsapp_identity import canonical_whatsapp_identifier
+from gateway.holder_lock import HolderLock
 from gateway.session_detached import detached_route_of
 from gateway.session_identity import transport_profile_of
 from gateway.session_persistence import SessionPersistenceMixin, _DB_UNPINNED
@@ -803,7 +804,9 @@ class SessionStore(
         # A fallback-only initial load is reconciled with state.db once the handle recovers.
         self._routing_db_loaded = False
         self._routing_fallback_baseline: Optional[dict[str, Any]] = None
-        self._lock = threading.Lock()  # guards _entries / _loaded only
+        # Guards _entries / _loaded only. Records its holder and bounds an on-loop ``with``
+        # (gateway/holder_lock.py), so a stuck holder cannot freeze the event loop.
+        self._lock = HolderLock("SessionStore._lock")
         self._save_lock = threading.Lock()  # whole-index persistence, never held with _lock
         # Fast (single-entry) and full saves share one generation counter so they are totally
         # ordered; _fast_persisted_entries: key -> (revision, entry_json) since the last rewrite.

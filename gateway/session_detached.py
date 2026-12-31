@@ -223,7 +223,7 @@ async def follow_detached_pin(runner, evt):
         return evt
     store = runner.session_store
     authority = _route_authority(runner, store, key)
-    entry = store.lookup_by_session_key(key) if authority is not None else None
+    entry = await runner.async_session_store.lookup_by_session_key(key) if authority is not None else None
     if authority is None or entry is None:
         return evt
     verdict, _owner, target = await runner._classify_completion_owner(pinned, key)
@@ -280,6 +280,16 @@ def route_entry(authority, route):
     entry = store.lookup_by_session_key(route)
     if entry is None and (found := detached_live(authority, route)) is not None:
         return detached_entry(store, found[1].source)
+    return entry
+
+
+async def route_entry_async(authority, route):
+    """``route_entry`` for code on the event loop: the store lookup runs on a worker thread, so a
+    holder of the store lock that is slow (or stuck) delays this caller only, never the loop."""
+    runner = authority.runner
+    entry = await runner.async_session_store.lookup_by_session_key(route)
+    if entry is None and (found := detached_live(authority, route)) is not None:
+        return detached_entry(runner.session_store, found[1].source)
     return entry
 
 

@@ -22,6 +22,7 @@ from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from gateway import holder_lock
 from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
 from hermes_constants import get_hermes_home, get_process_hermes_home
 from utils import atomic_json_write
@@ -41,6 +42,9 @@ DEFAULT_LOOP_WATCHDOG_TIMEOUT_S = 10.0
 # the loop it monitors) is fixed at the root by the off-loop heartbeat write + two-witness probe (#90502),
 # so the default stays tight for genuine wedges.
 DEFAULT_LOOP_WATCHDOG_MAX_STRIKES = 3
+# With the loop no longer parked on the session-store lock, a holder stuck for good would leave the
+# gateway alive but unable to serve; the SAME acquisition held this long restarts it like a frozen loop.
+DEFAULT_STORE_LOCK_STUCK_S = 120.0
 _HEARTBEAT_RELATIVE = ("state", "gateway.heartbeat")
 _WATCHDOG_DUMP_RELATIVE = ("logs", "gateway-shutdown-watchdog.log")
 
@@ -89,15 +93,27 @@ def start_loop_liveness_watchdog(
     probe_timeout: float = DEFAULT_LOOP_WATCHDOG_TIMEOUT_S,
     max_strikes: int = DEFAULT_LOOP_WATCHDOG_MAX_STRIKES,
     exit_code: int = GATEWAY_SERVICE_RESTART_EXIT_CODE,
+    store_lock_stuck_s: float = DEFAULT_STORE_LOCK_STUCK_S,
 ) -> Optional[_LoopLivenessWatchdogHandle]:
-    """Start an out-of-loop watchdog that hard-exits after missed probes. The caller
+    """Start an out-of-loop watchdog that hard-exits after missed probes, or when one acquisition
+    of a session-store lock has been held for ``store_lock_stuck_s`` (the loop survives a stuck
+    holder, so its probes alone would never notice). The caller
     (``GatewayRunner._start_loop_liveness_guards``) enforces the ``gateway.loop_watchdog: false``
     opt-out."""
     stop_event = threading.Event()
+    # Read now, on the loop's own thread when started from it; ``_loop_thread_id`` covers the rest.
+    started_on_loop = threading.get_ident() if asyncio._get_running_loop() is loop else None
 
     def _watchdog() -> None:
         strikes = 0
         while not stop_event.wait(timeout=probe_interval):
+            try:
+                if exit_if_store_lock_stuck(
+                        limit_s=store_lock_stuck_s, exit_code=exit_code,
+                        loop_thread_id=_loop_thread_id(loop) or started_on_loop, stopped=stop_event):
+                    return
+            except Exception:  # the extra check must never take the loop probe down with it
+                logger.debug("Store lock watchdog check failed", exc_info=True)
             probe_event = threading.Event()
             try:
                 loop.call_soon_threadsafe(probe_event.set)
@@ -133,7 +149,8 @@ def start_loop_liveness_watchdog(
             _write_watchdog_dump(
                 get_shutdown_watchdog_dump_path(), delay_s=probe_timeout * strikes,
                 snapshot={"strikes": strikes, "probe_interval_s": probe_interval},
-                event="loop_liveness_watchdog_fired")
+                event="loop_liveness_watchdog_fired",
+                loop_thread_id=_loop_thread_id(loop) or started_on_loop)
             if stop_event.is_set():
                 return
             _mark_exited_quietly(exit_code, "loop_liveness_watchdog")
@@ -145,6 +162,35 @@ def start_loop_liveness_watchdog(
         logger.debug("Failed to start gateway loop liveness watchdog", exc_info=True)
         return None
     return _LoopLivenessWatchdogHandle(stop_event, thread)
+
+
+def exit_if_store_lock_stuck(
+        *, limit_s: float, exit_code: int, loop_thread_id: Optional[int] = None,
+        stopped: Optional[threading.Event] = None, clock: Callable[[], float] = time.monotonic,
+        locks: Optional[Callable[[], Any]] = None, exit_fn: Optional[Callable[[int], None]] = None) -> bool:
+    """One liveness check of the tracked store locks: when the SAME acquisition (holder and
+    acquired-at as the lock records them) has lasted ``limit_s`` or more, write the dump and exit with
+    ``exit_code`` exactly as a frozen loop does. True when it fired. ``clock``, ``locks`` and
+    ``exit_fn`` are injectable for tests; many short acquisitions never qualify because each stamps a
+    fresh acquired-at."""
+    stuck = holder_lock.stuck_owner((locks or holder_lock.tracked_locks)(), limit_s=limit_s, clock=clock)
+    if stuck is None or (stopped is not None and stopped.is_set()):
+        return False
+    lock, owner, held = stuck
+    with contextlib.suppress(Exception):
+        logger.critical(
+            "%s has been held by one acquisition for %.0fs (limit %.0fs); dumping all thread stacks and "
+            "exiting with code %d so the service supervisor can restart the gateway.\n%s",
+            lock.name, held, limit_s, exit_code, holder_lock.describe_holder(lock, now=clock()))
+    _write_watchdog_dump(
+        get_shutdown_watchdog_dump_path(), delay_s=held,
+        snapshot={"lock": lock.name, "holder_thread_id": owner.thread_id, "held_s": held, "limit_s": limit_s},
+        event="store_lock_watchdog_fired", loop_thread_id=loop_thread_id)
+    if stopped is not None and stopped.is_set():
+        return False
+    _mark_exited_quietly(exit_code, "store_lock_watchdog")
+    (exit_fn or _hard_exit)(exit_code)
+    return True
 
 
 def _hard_exit(exit_code: int) -> None:
@@ -238,15 +284,59 @@ def resolve_shutdown_watchdog_delay(
     return _coerce_float(drain_timeout, 0.0) + grace
 
 
+_REPORT_STACK_FRAMES = 25
+
+
+def _thread_report(loop_thread_id: Optional[int]) -> str:
+    """Every thread's stack, by name and with no cap: the event loop's thread first (marked), then
+    the holder of each store lock with how long it has held it, then all the rest. faulthandler
+    prints at most 100 threads, newest first, so it drops the loop and the oldest threads exactly when
+    there are many. Never raises."""
+    try:
+        frames = sys._current_frames()
+        # ``threading.enumerate`` takes a registry lock a stuck thread could hold: read the dict.
+        names = {ident: t.name for ident, t in list(getattr(threading, "_active", {}).items())}
+        first: list[tuple[int, str]] = []
+        if loop_thread_id is not None:
+            first.append((loop_thread_id, "EVENT LOOP THREAD"))
+        for lock in holder_lock.tracked_locks():
+            if (owner := lock.owner()) is not None:
+                held = lock._clock() - owner.acquired_at
+                first.append((owner.thread_id, f"HOLDER of {lock.name}, held {held:.1f}s"))
+        out, seen = [], set()
+        for ident, mark in first:
+            out.append(_format_thread(ident, names, frames, mark))
+            seen.add(ident)
+        out.extend(_format_thread(ident, names, frames, "") for ident in sorted(frames) if ident not in seen)
+        return f"{len(frames)} threads\n\n" + "\n\n".join(out) + "\n"
+    except Exception as exc:  # health: allow BLE001 -- the dump and the exit that follows must not depend on this part
+        return f"(thread report failed: {exc!r})\n"
+
+
+def _format_thread(ident: int, names: dict[int, str], frames: dict[int, Any], mark: str) -> str:
+    stack = holder_lock.format_stack(frames.get(ident), _REPORT_STACK_FRAMES)
+    return f"Thread {names.get(ident, '?')} (id {ident}){' <== ' + mark if mark else ''}:\n{stack}"
+
+
+def _loop_thread_id(loop: Optional[asyncio.AbstractEventLoop]) -> Optional[int]:
+    """The thread the running *loop* executes on (asyncio records it in ``_thread_id`` while it
+    runs), never an assumption that it is the main thread."""
+    return getattr(loop, "_thread_id", None) if loop is not None else None
+
+
 def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[dict[str, Any]],
-                         event: str = "shutdown_watchdog_fired") -> None:
-    """Best-effort faulthandler + metadata dump before hard-exit (file, then stderr)."""
+                         event: str = "shutdown_watchdog_fired",
+                         loop_thread_id: Optional[int] = None) -> None:
+    """Best-effort thread report + faulthandler + metadata dump before hard-exit (file, then stderr)."""
     header = {"event": event, "pid": os.getpid(), "delay_s": delay_s,
               "fired_at": datetime.now(UTC).isoformat(), "snapshot": snapshot or {}}
+    report = _thread_report(loop_thread_id)
     with contextlib.suppress(OSError):  # unwritable dir: skip only the file copy, stderr still runs
         dump_path.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(Exception), open(dump_path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(header, default=str) + "\n--- faulthandler dump (all threads) ---\n")
+        fh.write(json.dumps(header, default=str) + "\n--- thread report (loop, lock holder, then every thread) ---\n")
+        fh.write(report)
+        fh.write("--- faulthandler dump (all threads; fallback, at most 100) ---\n")
         fh.flush()
         try:
             faulthandler.dump_traceback(file=fh, all_threads=True)
@@ -256,7 +346,7 @@ def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[
         fh.flush()
     with contextlib.suppress(Exception):  # stderr too: journald/launchd get it if disk is wedged
         sys.stderr.write(f"Gateway {event.replace('_', ' ')} after {delay_s:.0f}s "
-                         f"(pid={os.getpid()}); dumping all thread stacks.\n")
+                         f"(pid={os.getpid()}); dumping all thread stacks.\n{report}")
         sys.stderr.flush()
         faulthandler.dump_traceback(all_threads=True)
 
