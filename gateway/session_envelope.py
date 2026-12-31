@@ -273,14 +273,15 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
     # Only an exact persisted legacy retry retains its old fingerprint. New
     # ordinary admissions must bind homes too, including execution after restart.
     if provenance is not None and not getattr(runner.config, 'multiplex_profiles', False):
-        from hermes_state_runtime import list_session_admissions
+        from hermes_state_runtime import list_session_admissions_matching
         from gateway.session_authorities import active_authority
         authority = active_authority(runner)
         entry = runner.session_store.lookup_by_session_key(envelope['route'])
         if entry is not None:
             legacy = deepcopy(payload)
             legacy['native_text_v1'].pop('provenance')
-            for row in list_session_admissions(authority.db, session_id=entry.session_id, pending_only=False):
+            for row in list_session_admissions_matching(authority.db, session_id=entry.session_id,
+                                                        request_id=event.message_id):
                 if row['request_id'] == event.message_id and row['payload'] == legacy:
                     return legacy
     return payload

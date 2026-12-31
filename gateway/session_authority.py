@@ -25,7 +25,8 @@ from hermes_cli.observability.shared_metrics_busy import busy_row_settled
 from hermes_state_runtime import (
     STEERING, RuntimeStoreError, admit_session_input, begin_runtime_epoch,
     cancel_session_input, claim_session_input, get_session_admission,
-    list_session_admissions, recover_session_inputs, resolve_unknown_session_input, select_queue_head,
+    latest_native_payload, list_session_admissions, recover_session_inputs, resolve_unknown_session_input,
+    select_queue_head,
 )
 
 # Capped backoff for a claim refused by transient storage (writer lock, full disk).
@@ -661,12 +662,14 @@ class SessionAuthority:
             try:
                 if counts[sid] != 1:
                     raise RuntimeStoreError('admission_conflict')
-                rows = list_session_admissions(self.db, session_id=sid, pending_only=False)
-                native = [row for row in rows if 'native_text_v1' in row['payload']]
-                if not native:
+                # Only the newest native row and the pending ones are used below; the settled
+                # history is neither read nor parsed.
+                rows = list_session_admissions(self.db, session_id=sid)
+                latest_native = latest_native_payload(self.db, session_id=sid)
+                if latest_native is None:
                     raise RuntimeStoreError('not_found')
                 target = self.physical_target(SessionRef(self.profile_id, sid))
-                source, route = await check_native_route(self.runner, native[-1]['payload'], target,
+                source, route = await check_native_route(self.runner, latest_native, target,
                                                     available_source, adapter)
                 for row in rows:
                     if row['status'] != 'queued':

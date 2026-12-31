@@ -3,10 +3,13 @@
 No handler opens a connection or invokes a self-committing SessionDB method.
 """
 from typing import Any, Dict, List, Optional
+from collections import OrderedDict
 import json
 from functools import partial
 import math
+import threading
 import time
+import weakref
 
 from hermes_state_runtime import RuntimeStoreError, _text
 from hermes_state_compression import _claim_lease_row
@@ -368,13 +371,48 @@ def worker_receipt_assignment(conn, execution_id, session_id, generation, sequen
     return _worker_assignment(conn, execution_id, session_id, generation)
 
 
+# Per database: execution id -> ``('found', origin)`` or ``('checked', last_sequence)``. Receipts are
+# append-only per execution (``sequence`` must be ``last_sequence + 1``; compaction only rewrites
+# read results, which never carry ``worker_assignment``), so the first publication by ``sequence``
+# never changes and receipts at or below a checked sequence never start matching. A busy execution
+# holds thousands of receipts, and each row a read hands to Python is a wait for the GIL on the
+# gateway loop; with this a repeat claim reads only the receipts added since the last one.
+_ORIGIN_CACHE_MAX = 256
+_origin_caches: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_origin_lock = threading.Lock()
+
+
 def worker_claim_origin(db, params):
     """Keep the producer claim bound to its original identity after physical rotation."""
+    execution_id = params['execution_id']
+    with _origin_lock:
+        cache = _origin_caches.setdefault(db, OrderedDict())
+        known = cache.get(execution_id)
+        if known is not None:
+            cache.move_to_end(execution_id)
+    if known is not None and known[0] == 'found':
+        return known[1]
+    after = known[1] if known is not None else 0
     with db._read_ctx() as conn:
-        row = conn.execute("SELECT result_json FROM worker_receipts WHERE execution_id=? "
+        # The ceiling is read first and bounds the match: a receipt that lands between the two
+        # reads is above it and is checked on the next call, never skipped.
+        top = conn.execute('SELECT COALESCE(MAX(sequence),0) FROM worker_receipts WHERE execution_id=?',
+                           (execution_id,)).fetchone()[0]
+        row = conn.execute("SELECT result_json FROM worker_receipts WHERE execution_id=? AND sequence>? AND sequence<=? "
                            "AND json_extract(result_json,'$.worker_assignment.parent') IS NOT NULL ORDER BY sequence LIMIT 1",
-                           (params['execution_id'],)).fetchone()
-    return json.loads(row[0])['worker_assignment']['parent'] if row else params['session_id']
+                           (execution_id, after, top)).fetchone()
+    if row is not None:
+        origin = json.loads(row[0])['worker_assignment']['parent']
+        entry = ('found', origin)
+    else:
+        origin, entry = params['session_id'], ('checked', max(after, top))
+    with _origin_lock:
+        cache = _origin_caches.setdefault(db, OrderedDict())
+        cache[execution_id] = entry
+        cache.move_to_end(execution_id)
+        while len(cache) > _ORIGIN_CACHE_MAX:
+            cache.popitem(last=False)
+    return origin
 
 
 def worker_retry_target(db, params):
