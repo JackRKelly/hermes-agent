@@ -900,7 +900,13 @@ def _handle_block(args: dict, **kw) -> str:
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
-        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
+        # Only the worker tool hands off. Action Items park directly through block_task.
+        from hermes_cli import kanban_reply_lane as replies
+        run_id = _worker_run_id(tid)
+        if replies.is_draft_run(conn, tid, run_id):
+            _check(replies.handoff(conn, tid, run_id, reason), f"draft run no longer owns {tid}")
+            return _ok(task_id=tid, run_id=run_id, status="ready", note="Handed off to a full run. Stop now.")
+        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=run_id)
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
         landed_kind = kb.get_task(conn, tid).block_kind
         extra: dict = {"block_kind": landed_kind}
