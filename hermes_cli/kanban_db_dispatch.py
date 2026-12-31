@@ -2135,6 +2135,7 @@ def _dispatch_lane_task(
     per_profile_cap: Optional[_kcaps.ProfileCapPolicy],
     per_profile_running: dict[str, int],
     disk: Optional[_kbdg.DiskSnapshot] = None,
+    soft_hold_ok: bool = False,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -2162,7 +2163,8 @@ def _dispatch_lane_task(
                         or last["payload"] != _kb._json_or_null({"assignee": assignee})):
                     _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
         return False
-    if _kbcaps.lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, per_profile_running, disk):
+    if _kbcaps.lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, per_profile_running, disk,
+                         soft_hold_ok):
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2396,7 +2398,8 @@ def _dispatch_once_locked(
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running, disk=disk,
     )
-    fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs)
+    fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs, lambda: _kbcaps.free_room(
+        conn, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board))
     may_spawn, spawn_budget = _kbcaps.tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
@@ -2429,7 +2432,8 @@ def _dispatch_once_locked(
             elif _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
                 spawned += 1
             continue
-        if ((ready_budget is not None and ready_spawned >= ready_budget)
+        # An urgent card the lane left standing is never held back by the review reservation.
+        if ((ready_budget is not None and ready_spawned >= ready_budget and row["id"] not in fast.urgent)
                 or (spawn_budget is not None and spawned >= spawn_budget)):
             # Ready rows the tick's budget held back: the ready reservation or the shared budget.
             result.held_cap += 1

@@ -203,7 +203,7 @@ def _profile_author() -> str:
 
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
-    "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
+    "claim", "comment", "attach", "attach-rm", "complete", "edit", "urgent", "block",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
@@ -535,6 +535,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
             print(f"  max-retries: {kb.DEFAULT_FAILURE_LIMIT} (default)")
     field("created", f"{_fmt_ts(task.created_at)} by {task.created_by or '-'}")
     field("due", _fmt_due(task.due_at))
+    from hermes_cli.kanban_urgent_lane import current_mark
+    if (mark := current_mark(events)) is not None:
+        print(f"  Urgent for Jack since {_fmt_ts(mark['at'])}: {mark.get('words', '')} ({mark.get('source', '')})")
 
     # Diagnostics up top so CLI users see distress signals before scrolling.
     from hermes_cli import kanban_diagnostics as kd
@@ -990,6 +993,28 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_urgent(args: argparse.Namespace) -> int:
+    """``hermes kanban urgent``: Jack's own mark, a native event the dispatcher's urgent lane reads."""
+    from hermes_cli import kanban_urgent_lane as urgent
+
+    words = (getattr(args, "words", None) or "").strip()
+    source = (getattr(args, "source", None) or "").strip()
+    off = getattr(args, "off", False)
+    if off and (words or source):
+        return _err("kanban urgent: --off takes no --words or --source", 2)
+    if not off:
+        parts = source.split(":")
+        if not words or len(parts) < 4 or not parts[0] or not parts[-1]:
+            return _err("kanban urgent: marking needs --words \"<Jack's words>\" and "
+                        "--source <platform>:<chat>:<thread>:<message id>", 2)
+    with kbc.connect_closing() as conn:
+        outcome = (urgent.clear_mark(conn, args.task_id, by=_profile_author()) if off else
+                   urgent.set_mark(conn, args.task_id, words=words, source=source, by=_profile_author()))
+    verb = {"marked": "Marked urgent", "cleared": "Urgent mark lifted", "unchanged": "Nothing to change on"}[outcome]
+    print(f"{verb} {args.task_id}")
+    return 0
+
+
 def _commented(conn, reason: Optional[str], author, prefix: str, op):
     """Wrap a per-task ``op`` so a ``reason`` is first recorded as a ``PREFIX: reason`` comment."""
     def run(tid):
@@ -1374,7 +1399,7 @@ _HANDLERS = {
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
-    "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
+    "complete": _cmd_complete, "edit": _cmd_edit, "urgent": _cmd_urgent, "block": _cmd_block,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,

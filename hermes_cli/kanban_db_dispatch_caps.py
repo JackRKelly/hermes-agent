@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_caps import ProfileCapPolicy
@@ -38,13 +38,15 @@ class FastLaneSettings:
     """Reserve these slots exclusively for stamped inbound drafts."""
     approved_sends: int = 0
     """Slots for cards whose send Jack approved (``fast_lane.approved_sends.max_running``); 0 = off."""
+    urgent: int = 0
+    """Slots past a profile's limit for cards Jack marked urgent (``fast_lane.urgent.max_running``); 0 = off."""
 
 
 def parse_fast_lane(raw: Any) -> Optional[FastLaneSettings]:
     """``kanban.fast_lane`` as settings, or ``None`` when absent, malformed or empty (feature off).
 
     ``created_by`` takes a list of names or one comma-separated string. ``approved_sends`` is its
-    own lane and works with no ``created_by`` at all.
+    own lane and works with no ``created_by`` at all; so does ``urgent``.
     """
     if not isinstance(raw, dict):
         return None
@@ -60,10 +62,14 @@ def parse_fast_lane(raw: Any) -> Optional[FastLaneSettings]:
         # A block without max_running means one slot; a present non-positive value is an explicit off,
         # because this lane spawns past the caps and must not turn on when an operator writes 0.
         approved = 1 if "max_running" not in sends else (kbd._positive_int(sends["max_running"]) or 0)
-    if not created_by and not approved:
+    urgent_raw = raw.get("urgent")
+    # Same rule as approved_sends: a block without max_running is one slot, an explicit 0 is off.
+    urgent = (1 if "max_running" not in urgent_raw else (kbd._positive_int(urgent_raw["max_running"]) or 0)
+              ) if isinstance(urgent_raw, dict) else 0
+    if not created_by and not approved and not urgent:
         return None
     return FastLaneSettings(
-        created_by=created_by, reply_only=raw.get("reply_only") is True, approved_sends=approved,
+        created_by=created_by, reply_only=raw.get("reply_only") is True, approved_sends=approved, urgent=urgent,
         max_running=kbd._positive_int(raw.get("max_running"), DEFAULT_FAST_LANE_MAX_RUNNING),
     )
 
@@ -92,13 +98,14 @@ def per_profile_state(
 
 def held_for_profile(conn: sqlite3.Connection, task_id: str, assignee: str, result: DispatchResult, *,
                      dry_run: bool, per_profile_cap: Optional[ProfileCapPolicy],
-                     per_profile_running: dict[str, int]) -> bool:
+                     per_profile_running: dict[str, int], soft_hold_ok: bool = False) -> bool:
     """Per-profile cap (one profile's local model / API quota / browser pool must not be overwhelmed
     by a fan-out even with global headroom), then the provider breaker, then operator provider holds
     (:mod:`hermes_cli.kanban_provider_holds`); records the hold.
 
     ``per_profile_cap`` is ``None`` when no lane has a limit, and for the fast lane, which spawns
-    past the per-profile cap by design.
+    past the per-profile cap by design. ``soft_hold_ok`` (urgent cards) lets the rotator's soft
+    pacing hold through, by the reply lane's rule; any other hold still stops the card.
     """
     from hermes_cli import kanban_db_provider_breaker as kbpb
     from hermes_cli import kanban_provider_holds as kbph
@@ -111,6 +118,10 @@ def held_for_profile(conn: sqlite3.Connection, task_id: str, assignee: str, resu
     if kbpb.paused(conn, assignee, note=not dry_run):  # no per-tick event: the breaker row says why
         result.respawn_guarded.append((task_id, "provider_paused"))
         return True
+    if soft_hold_ok:
+        from hermes_cli.kanban_reply_lane import capacity
+        if capacity(conn, {"id": task_id, "assignee": assignee}):
+            return False
     # Operator provider hold (Claude reserve for chat): fast-lane cards are card runs too, so it applies here.
     return kbph.held_for_card(conn, task_id, assignee, result, dry_run=dry_run)
 
@@ -156,13 +167,17 @@ class FastLaneOutcome:
     elevated slot spent here still holds the normal lanes.
     """
     first: tuple[str, ...] = ()
-    """Approved sends that missed a slot: the normal lanes try them before other ready work."""
+    """Urgent cards, then approved sends, that missed a slot: the normal lanes try them in this order
+    before other work."""
+    urgent: frozenset[str] = frozenset()
+    """The urgent cards in ``first``: the review reservation must not hold these back."""
 
 
 def rows_after_fast_lane(rows: list, lane: FastLaneOutcome) -> list:
-    """The normal loop's rows: drop what the lane tried, put approved sends that missed a slot first."""
-    rows = [r for r in rows if not (r["status"] == "ready" and r["id"] in lane.tried)]
-    return sorted(rows, key=lambda r: r["id"] not in lane.first)  # stable: priority order otherwise
+    """The normal loop's rows: drop what the lane tried, put cards that missed a slot first."""
+    rows = [r for r in rows if r["id"] not in lane.tried]
+    place = {tid: i for i, tid in enumerate(lane.first)}
+    return sorted(rows, key=lambda r: place.get(r["id"], len(place)))  # stable: priority order otherwise
 
 
 def run_fast_lane(
@@ -170,18 +185,28 @@ def run_fast_lane(
     result: DispatchResult,
     settings: Optional[FastLaneSettings],
     lane_kwargs: dict[str, Any],
+    room: Optional[Callable[[], Optional[int]]] = None,
 ) -> FastLaneOutcome:
-    """Both reserved lanes: ``created_by`` cards, then approved sends (which count the first lane's
-    spawns against elevated memory pressure's one worker per tick)."""
+    """The reserved lanes: ``created_by`` cards, approved sends, then urgent cards (each counts the
+    earlier lanes' spawns against elevated memory pressure's one worker per tick).
+
+    ``room`` reads the free slots under ``max_spawn`` / ``max_in_progress`` (``None`` = uncapped);
+    only the urgent lane honours those totals.
+    """
     if settings is None:
         return FastLaneOutcome()
     outcome = _run_created_by_lane(conn, result, settings, lane_kwargs) if settings.created_by else FastLaneOutcome()
-    if not settings.approved_sends:
+    if settings.approved_sends:
+        from hermes_cli.kanban_approved_send_lane import dispatch
+        sends = dispatch(conn, settings.approved_sends, result, lane_kwargs)
+        outcome = FastLaneOutcome(tried=outcome.tried | sends.tried, pressure=outcome.pressure or sends.pressure,
+                                  first=sends.first)
+    if not settings.urgent:
         return outcome
-    from hermes_cli.kanban_approved_send_lane import dispatch
-    sends = dispatch(conn, settings.approved_sends, result, lane_kwargs)
-    return FastLaneOutcome(tried=outcome.tried | sends.tried, pressure=outcome.pressure or sends.pressure,
-                           first=sends.first)
+    from hermes_cli.kanban_urgent_lane import dispatch as dispatch_urgent
+    urgent = dispatch_urgent(conn, settings.urgent, result, lane_kwargs, room)
+    return FastLaneOutcome(tried=outcome.tried | urgent.tried, pressure=outcome.pressure or urgent.pressure,
+                           first=urgent.first + outcome.first, urgent=urgent.urgent)
 
 
 def _run_created_by_lane(
@@ -265,6 +290,38 @@ def budget_after_fast_lane(
     return spawn_budget
 
 
+def cap_rooms(
+    conn: sqlite3.Connection, *, max_spawn: Optional[int], max_in_progress: Optional[int], board: Optional[str],
+) -> tuple[Optional[int], Optional[int]]:
+    """Free room under ``(max_spawn, host max_in_progress)``; ``None`` = that cap is unset.
+
+    ``max_spawn`` is a live per-board concurrency cap (running + this tick's spawns), not a
+    per-tick budget: running tasks stay running until the worker makes a terminal board call or the
+    TTL reclaims them. ``max_in_progress`` is HOST-level: running workers on every other board count
+    against the same budget, else N boards multiply the cap by N. A full ``max_spawn`` skips the
+    host read entirely.
+    """
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    if max_spawn is None and max_in_progress is None:
+        return None, None
+    running_count = kbd.count_running_tasks(conn)
+    max_spawn_room = None if max_spawn is None else max_spawn - running_count
+    host_room = None
+    if (max_spawn_room is None or max_spawn_room > 0) and max_in_progress is not None:
+        host_room = max_in_progress - (running_count + kbd.count_running_tasks_other_boards(board))
+    return max_spawn_room, host_room
+
+
+def free_room(conn: sqlite3.Connection, *, max_spawn: Optional[int], max_in_progress: Optional[int],
+              board: Optional[str]) -> Optional[int]:
+    """The tighter of the two totals' free room (``None`` = uncapped); what a lane that counts
+    toward the totals may still start."""
+    rooms = [r for r in cap_rooms(conn, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board)
+             if r is not None]
+    return min(rooms) if rooms else None
+
+
 def tick_spawn_budget(
     conn: sqlite3.Connection,
     result: DispatchResult,
@@ -290,30 +347,14 @@ def tick_spawn_budget(
     """
     from hermes_cli import kanban_db_dispatch as kbd
 
-    # Count already-running tasks so max_spawn enforces concurrency, not a
-    # per-tick budget: "running" tasks stay running until the worker makes a terminal
-    # board call (kanban_complete/kanban_block/kanban_request_review) or the TTL reclaims them.
-    # Counted before the pressure check too, which needs it to tell a full cap from a pure
-    # memory stop on a critical tick.
-    running_count = 0
-    if max_spawn is not None or max_in_progress is not None:
-        running_count = kbd.count_running_tasks(conn)
-
-    # Free room left under each configured cap, read once before the memory sample: the
-    # critical branch below only needs to know *whether* a cap was already full (a pure memory
-    # stop writes 0 to the health snapshot, a full cap keeps its count — #70 review arm a), and
-    # the normal branch needs the same numbers for the budget and the ``held_limit``
-    # attribution. ``max_spawn`` wins a both-full tie (``--ignore-caps`` cannot lift it), and a
-    # full ``max_spawn`` skips the host read entirely.
+    # Counted before the pressure check too, which needs it to tell a full cap from a pure memory
+    # stop on a critical tick. ``max_spawn`` wins a both-full tie (``--ignore-caps`` cannot lift it).
+    max_spawn_room, host_room = cap_rooms(conn, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board)
     full_cap: Optional[HeldByLimit] = None
-    host_room: Optional[int] = None
-    max_spawn_room = None if max_spawn is None else max_spawn - running_count
     if max_spawn_room is not None and max_spawn_room <= 0:
         full_cap = "max_spawn"
-    elif max_in_progress is not None:
-        host_room = max_in_progress - (running_count + kbd.count_running_tasks_other_boards(board))
-        if host_room <= 0:
-            full_cap = "host"
+    elif host_room is not None and host_room <= 0:
+        full_cap = "host"
 
     # Sampled before the caps, so a full cap under critical pressure is still attributed to
     # memory: that pass would spawn nothing even with the caps lifted, and naming the cap would
@@ -361,12 +402,14 @@ def tick_spawn_budget(
     return True, spawn_budget
 
 
-def lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, per_profile_running, disk):
+def lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, per_profile_running, disk,
+              soft_hold_ok=False):
     """Physical safety guards apply to every lane. Only bounded replies bypass soft throttles."""
     from hermes_cli import kanban_db_dispatch as kbd
     reply = lane == 'reply'
     if not reply and held_for_profile(conn, task_id, assignee, result, dry_run=dry_run,
-                                per_profile_cap=per_profile_cap, per_profile_running=per_profile_running):
+                                per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+                                soft_hold_ok=soft_hold_ok):
         return True
     if kbd._kbdg.hold_card(conn, task_id, assignee, result, disk, dry_run=dry_run):
         return True
