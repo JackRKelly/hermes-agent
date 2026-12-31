@@ -121,6 +121,13 @@ def test_totp_pin_not_generic_codes():
     assert [item.control.name for item in classify_otp_controls(inputs)] == ["totpPin"]
 
 
+def test_bundled_but_not_enabled_by_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    manager = PluginManager()
+    manager.discover_and_load()
+    assert not manager._plugins["ego_vault"].enabled
+
+
 @pytest.mark.platforms("posix")
 class TestEgo:
     @pytest.mark.parametrize("action,event", [("fill", "password"), ("enter_code", "otp")])
@@ -180,6 +187,16 @@ class TestEgo:
         assert not json.loads(vault.browser_vault_fill("login", task_id="normal"))["success"]
         supervisor.assert_called_with("normal")
         assert events.read_text() == before
+
+    def test_child_error_is_not_chained(self, ego, caplog):
+        _, events, _, transport = ego
+        (events.parent / "mode").write_text("error")
+        with pytest.raises(RuntimeError, match="^Ego page unavailable$") as caught:
+            transport.evaluate(_ARGS["space"], "p1", _PASSWORD, secret=True)
+        assert caught.value.__context__ is None
+        assert _PASSWORD not in caplog.text
+        assert "password" in events.read_text()
+        assert not list(get_scratch_dir().glob("ego-vault-*"))
 
     def test_parallel_targets(self, ego, monkeypatch):
         _, _, _, transport = ego

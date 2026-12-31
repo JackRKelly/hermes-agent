@@ -68,8 +68,9 @@ def evaluate(space: str, label: str, expression: str, *, secret: bool):
     try:
         return _invoke(space, label, expression, secret)
     except Exception:  # health: allow BLE001 -- discard even decoding and timeout errors containing output
-        pass
-    raise RuntimeError("Ego page unavailable")
+        refusal = RuntimeError("Ego page unavailable")
+    # Raise outside the handler: even __context__ must not retain child output.
+    raise refusal
 
 
 def _invoke(space: str, label: str, expression: str, secret: bool):
