@@ -535,9 +535,8 @@ def _cmd_show(args: argparse.Namespace) -> int:
             print(f"  max-retries: {kb.DEFAULT_FAILURE_LIMIT} (default)")
     field("created", f"{_fmt_ts(task.created_at)} by {task.created_by or '-'}")
     field("due", _fmt_due(task.due_at))
-    from hermes_cli.kanban_urgent_lane import current_mark
-    if (mark := current_mark(events)) is not None:
-        print(f"  Urgent for Jack since {_fmt_ts(mark['at'])}: {mark.get('words', '')} ({mark.get('source', '')})")
+    from hermes_cli.kanban_urgent_lane import print_mark
+    print_mark(events, _fmt_ts)
 
     # Diagnostics up top so CLI users see distress signals before scrolling.
     from hermes_cli import kanban_diagnostics as kd

@@ -2411,8 +2411,7 @@ def _dispatch_once_locked(
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running, disk=disk,
         claims_stopped=claims_stopped,
     )
-    fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs, lambda: _kbcaps.free_room(
-        conn, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board))
+    fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs, max_spawn, max_in_progress)
     may_spawn, spawn_budget = _kbcaps.tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
@@ -2426,12 +2425,7 @@ def _dispatch_once_locked(
 
     # Review rows are pre-enumerated so the reservation below can hold one shared slot for them when an EQUAL/higher-priority ready backlog would eat it all.
     review_rows = [r for r in rows if r["status"] == "review"]
-    ready_budget = spawn_budget
-    if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
-        conn, review_rows,
-        per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
-    ):
-        ready_budget = max(spawn_budget - 1, 0)
+    ready_budget = _kbcaps.ready_reservation(conn, review_rows, spawn_budget, per_profile_cap, per_profile_running)
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = ready_spawned = 0
     for row in rows:

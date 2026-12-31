@@ -188,13 +188,14 @@ def run_fast_lane(
     result: DispatchResult,
     settings: Optional[FastLaneSettings],
     lane_kwargs: dict[str, Any],
-    room: Optional[Callable[[], Optional[int]]] = None,
+    max_spawn: Optional[int] = None,
+    max_in_progress: Optional[int] = None,
 ) -> FastLaneOutcome:
     """The reserved lanes: ``created_by`` cards, approved sends, then urgent cards (each counts the
     earlier lanes' spawns against elevated memory pressure's one worker per tick).
 
-    ``room`` reads the free slots under ``max_spawn`` / ``max_in_progress`` (``None`` = uncapped);
-    only the urgent lane honours those totals.
+    ``max_spawn`` / ``max_in_progress`` are the board's totals (``None`` = uncapped); only the urgent
+    lane honours them, counting the free room under the tighter one.
     """
     if settings is None:
         return FastLaneOutcome()
@@ -208,8 +209,9 @@ def run_fast_lane(
         return outcome
     from hermes_cli.kanban_urgent_lane import dispatch as dispatch_urgent
     try:
-        urgent = dispatch_urgent(conn, settings.urgent, result, lane_kwargs, room)
-    except Exception:  # an opt-in speed-up must never stop normal dispatch for the whole board
+        urgent = dispatch_urgent(conn, settings.urgent, result, lane_kwargs, lambda: free_room(
+            conn, max_spawn=max_spawn, max_in_progress=max_in_progress, board=lane_kwargs["board"]))
+    except Exception:  # health: allow BLE001 -- an opt-in speed-up must never stop normal dispatch for the board
         _log.exception("kanban dispatch: urgent lane failed; normal dispatch continues")
         return outcome
     return FastLaneOutcome(tried=outcome.tried | urgent.tried, pressure=outcome.pressure or urgent.pressure,
@@ -327,6 +329,17 @@ def free_room(conn: sqlite3.Connection, *, max_spawn: Optional[int], max_in_prog
     rooms = [r for r in cap_rooms(conn, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board)
              if r is not None]
     return min(rooms) if rooms else None
+
+
+def ready_reservation(conn, review_rows, spawn_budget, per_profile_cap, per_profile_running) -> Optional[int]:
+    """The ready lane's share of ``spawn_budget``: one slot is held for a review row that can spawn."""
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    if spawn_budget is not None and spawn_budget > 0 and kbd._any_spawnable_review(
+        conn, review_rows, per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+    ):
+        return max(spawn_budget - 1, 0)
+    return spawn_budget
 
 
 def tick_spawn_budget(

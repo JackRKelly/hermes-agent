@@ -45,6 +45,12 @@ def current_mark(events) -> Optional[dict[str, Any]]:
     return None
 
 
+def print_mark(events, fmt_ts: Callable[[int], str]) -> None:
+    """``hermes kanban show``'s line for a card marked urgent; prints nothing for any other."""
+    if (mark := current_mark(events)) is not None:
+        print(f"  Urgent for Jack since {fmt_ts(mark['at'])}: {mark.get('words', '')} ({mark.get('source', '')})")
+
+
 def set_mark(conn: sqlite3.Connection, task_id: str, *, words: str, source: str, by: str) -> str:
     """Mark ``task_id`` urgent. Returns ``"marked"`` or ``"unchanged"`` (same source already marks it).
 
