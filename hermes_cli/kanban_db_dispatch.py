@@ -1646,7 +1646,8 @@ def check_respawn_guard(
     #    An infrastructure spawn refusal (#114720) shares the cooldown: the host
     #    condition is not the card's, so it retries forever, spaced, and never
     #    reaches the breaker.
-    rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
+    # ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS`` (0 = next tick, for tests) else default.
+    rl_cooldown = _kb._env_int("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", _kb.DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS)
     latest_run = conn.execute(
         "SELECT outcome, ended_at, metadata, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
@@ -2057,6 +2058,7 @@ def dispatch_once(
     max_in_progress_by_profile: Optional[Mapping[str, int]] = None,
     fast_lane: Optional[_kbcaps.FastLaneSettings] = None,
     disk_guard: Optional[_kbdg.DiskGuardSettings] = None,
+    claims_stopped: Optional[Callable[[], bool]] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -2083,6 +2085,7 @@ def dispatch_once(
             max_in_progress_by_profile=max_in_progress_by_profile,
             fast_lane=fast_lane,
             disk_guard=disk_guard,
+            claims_stopped=claims_stopped,
         )
 
     try:
@@ -2135,11 +2138,18 @@ def _dispatch_lane_task(
     per_profile_cap: Optional[_kcaps.ProfileCapPolicy],
     per_profile_running: dict[str, int],
     disk: Optional[_kbdg.DiskSnapshot] = None,
+    soft_hold_ok: bool = False,
+    claims_stopped: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
     skip is recorded on ``result``. ``disk`` is the tick's disk reading (``None`` = guard off).
+    ``claims_stopped`` is read live before any guard or claim, for every lane: a gateway that is
+    restarting admits no worker, so a card claimed now would only sit until the next gateway
+    starts. The row is left untouched: no event, no status change, no failure count.
     """
+    if claims_stopped is not None and claims_stopped():
+        return False
     task_id = row["id"]
     # Only the reserved lane can request a bounded first draft claim.
     reply = lane == 'reply'
@@ -2162,7 +2172,8 @@ def _dispatch_lane_task(
                         or last["payload"] != _kb._json_or_null({"assignee": assignee})):
                     _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
         return False
-    if _kbcaps.lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, per_profile_running, disk):
+    if _kbcaps.lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, per_profile_running, disk,
+                         soft_hold_ok):
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2367,13 +2378,16 @@ def _dispatch_once_locked(
     max_in_progress_by_profile: Optional[Mapping[str, int]] = None,
     fast_lane: Optional[_kbcaps.FastLaneSettings] = None,
     disk_guard: Optional[_kbdg.DiskGuardSettings] = None,
+    claims_stopped: Optional[Callable[[], bool]] = None,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote todo -> ready, then atomically claim
     each spawnable ready/review row in ONE priority order (:func:`_dispatch_rows`) and call
     ``spawn_fn(task, workspace_path, board) -> Optional[int]``, recording the PID so later ticks catch
     crashes before the TTL. Cap semantics: :func:`hermes_cli.kanban_db_dispatch_caps.tick_spawn_budget`;
     ``fast_lane`` cards spawn first, past the caps (:func:`hermes_cli.kanban_db_dispatch_caps.run_fast_lane`);
-    ``disk_guard`` holds spawns on a nearly full disk (:mod:`hermes_cli.kanban_disk_guard`)."""
+    ``disk_guard`` holds spawns on a nearly full disk (:mod:`hermes_cli.kanban_disk_guard`).
+    ``claims_stopped`` (the embedding gateway's "restart or stop requested", read live) makes every
+    lane stop claiming: a card it holds stays exactly as it was (:func:`_dispatch_lane_task`)."""
     result = DispatchResult()
     # Measured first, so the crash/timeout accounting below sees this tick's disk state.
     disk = _kbdg.begin_tick(conn, disk_guard, dry_run=dry_run)
@@ -2395,8 +2409,9 @@ def _dispatch_once_locked(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running, disk=disk,
+        claims_stopped=claims_stopped,
     )
-    fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs)
+    fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs, max_spawn, max_in_progress)
     may_spawn, spawn_budget = _kbcaps.tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
@@ -2410,12 +2425,7 @@ def _dispatch_once_locked(
 
     # Review rows are pre-enumerated so the reservation below can hold one shared slot for them when an EQUAL/higher-priority ready backlog would eat it all.
     review_rows = [r for r in rows if r["status"] == "review"]
-    ready_budget = spawn_budget
-    if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
-        conn, review_rows,
-        per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
-    ):
-        ready_budget = max(spawn_budget - 1, 0)
+    ready_budget = _kbcaps.ready_reservation(conn, review_rows, spawn_budget, per_profile_cap, per_profile_running)
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = ready_spawned = 0
     for row in rows:
@@ -2429,7 +2439,8 @@ def _dispatch_once_locked(
             elif _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
                 spawned += 1
             continue
-        if ((ready_budget is not None and ready_spawned >= ready_budget)
+        # An urgent card the lane left standing is never held back by the review reservation.
+        if ((ready_budget is not None and ready_spawned >= ready_budget and row["id"] not in fast.urgent)
                 or (spawn_budget is not None and spawned >= spawn_budget)):
             # Ready rows the tick's budget held back: the ready reservation or the shared budget.
             result.held_cap += 1
@@ -2628,33 +2639,6 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
             exc,
         )
         return None
-
-
-_retagged_workspace_roots: set[str] = set()
-
-def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
-    """Reclaim pre-tag worker rows in state.db so they leave the session lists.
-
-    Best-effort: the durable gate is ``state_meta`` in
-    ``retag_kanban_worker_sessions``; the in-process set avoids reopening
-    state.db on every spawn. A tick must never fail because a session DB was
-    busy or missing.
-    """
-    if workspaces_root_path in _retagged_workspace_roots:
-        return
-    try:
-        from hermes_state_registry import acquire, release_or_close
-
-        # Inside the gateway the dispatcher shares the process's registry handle; a bare
-        # SessionDB() here was one more writer connection on the same state.db (#100896).
-        db = acquire()
-        try:
-            db.retag_kanban_worker_sessions(workspaces_root_path)
-        finally:
-            release_or_close(db)
-        _retagged_workspace_roots.add(workspaces_root_path)
-    except Exception as exc:
-        _kb._log.debug("kanban worker: legacy session retag skipped (%s)", exc)
 
 
 def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:

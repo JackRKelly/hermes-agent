@@ -320,6 +320,13 @@ _SPECS = [
         _arg("--result", help="Backfilled task result text for a done task"),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),
+    _cmd("urgent", [
+        _TASK_ID,
+        _arg("--words", help="Jack's own words that made this urgent (required to mark)"),
+        _arg("--source", help="Where he said it: <platform>:<chat>:<thread>:<message id> (required to mark)"),
+        _arg("--off", action="store_true", help="Lift the mark (the priority stays)"),
+    ], help="Mark a card urgent for Jack: it takes the next free slot, past its profile's limit "
+            "(needs kanban.fast_lane.urgent)"),
     _cmd("block", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason (also appended as a comment)"),

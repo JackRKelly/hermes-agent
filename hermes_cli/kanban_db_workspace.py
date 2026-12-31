@@ -22,6 +22,7 @@ import contextlib
 from hermes_cli.kanban_worktree_clone import (
     clone_from_reference as _clone_from_reference, seed_reference as _seed_reference,
 )
+from hermes_cli.kanban_worktree_base import start_point as _start_point
 from hermes_cli.worktree_ops import (
     PARALLEL_CHECKOUT, _worktree_registry, release_lsp_clients, remove_worktree_atomically,
 )
@@ -847,7 +848,10 @@ def _add_worktree(root: Path, target: Path, branch: str) -> None:
         raise RuntimeError(f"Cannot add {target}: {FILTER_DISCOVERY_FAILED}")
     env["LC_ALL"] = "C"  # Git translates the initializing lock reason.
     branch_exists = _git_branch_exists(root, branch)
-    args = [str(target), branch] if branch_exists else ["-b", branch, str(target), "HEAD"]
+    # Only a branch that does not exist yet has a start point; an existing one (or a half-made
+    # tree's retry) keeps its own commit.
+    start = "HEAD" if branch_exists else _start_point(root)
+    args = [str(target), branch] if branch_exists else ["-b", branch, str(target), start]
     registry = _worktree_registry(str(root))
     if registry is None:
         raise RuntimeError(f"Cannot verify {target} is unregistered")
@@ -855,7 +859,7 @@ def _add_worktree(root: Path, target: Path, branch: str) -> None:
         raise RuntimeError(f"{target} is registered but missing; run `git worktree prune` in {root}")
     # Share the files of a clean reference tree instead of rewriting them all; False = nothing was
     # made and the normal checkout below runs.
-    if _clone_from_reference(root, target, branch, branch_exists):
+    if _clone_from_reference(root, target, branch, branch_exists, start):
         return
     # Exclusive creation gives only this launch permission to clean up on failure.
     target.mkdir(parents=True)
