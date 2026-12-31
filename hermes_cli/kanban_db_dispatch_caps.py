@@ -14,9 +14,12 @@ through ``_dispatch_lane_task``.
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Optional
+
+_log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_caps import ProfileCapPolicy
@@ -28,7 +31,7 @@ DEFAULT_FAST_LANE_MAX_RUNNING = 2
 
 @dataclass(frozen=True)
 class FastLaneSettings:
-    """Parsed ``kanban.fast_lane``; only built when ``created_by`` names at least one creator."""
+    """Parsed ``kanban.fast_lane``; built when ``created_by``, ``approved_sends`` or ``urgent`` is set."""
 
     created_by: tuple[str, ...]
     """``tasks.created_by`` values whose ready cards may spawn beyond the caps."""
@@ -204,7 +207,11 @@ def run_fast_lane(
     if not settings.urgent:
         return outcome
     from hermes_cli.kanban_urgent_lane import dispatch as dispatch_urgent
-    urgent = dispatch_urgent(conn, settings.urgent, result, lane_kwargs, room)
+    try:
+        urgent = dispatch_urgent(conn, settings.urgent, result, lane_kwargs, room)
+    except Exception:  # an opt-in speed-up must never stop normal dispatch for the whole board
+        _log.exception("kanban dispatch: urgent lane failed; normal dispatch continues")
+        return outcome
     return FastLaneOutcome(tried=outcome.tried | urgent.tried, pressure=outcome.pressure or urgent.pressure,
                            first=urgent.first + outcome.first, urgent=urgent.urgent)
 

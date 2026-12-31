@@ -1043,7 +1043,7 @@ kanban:
       max_running: 2              # urgent cards running at once beyond their profile's limit
 ```
 
-**Urgent cards.** `hermes kanban urgent <card> --words "<Jack's words>" --source <platform>:<chat>:<thread>:<message id>` marks a card that Jack called urgent. It writes a `jack_urgent` event (his words, the source and the calling profile) and raises the priority to at least 9999; `--off` writes `jack_urgent_off` and leaves the priority alone. The newest of the two events decides, marking twice from the same source writes nothing new, both flags are required to mark, and a done or archived card is refused. A card worker cannot run the command, and there is no kanban tool for it. `hermes kanban show` prints "Urgent for Jack since ..." with his words.
+**Urgent cards.** `hermes kanban urgent <card> --words "<Jack's words>" --source <platform>:<chat>:<thread>:<message id>` marks a card that Jack called urgent. It writes a `jack_urgent` event (his words, the source and the calling profile) and raises the priority to at least 9999; `--off` writes `jack_urgent_off` and leaves the priority alone. The newest of the two events decides, marking twice from the same source writes nothing new, both flags are required to mark, and a done or archived card is refused. A card worker cannot run the command (a dispatched worker, which carries `HERMES_KANBAN_TASK`, and a delegated child are both refused), and there is no kanban tool for it. The mark stays on the card, so a card reopened after done is urgent again until `--off`. `hermes kanban show` prints "Urgent for Jack since ..." with his words.
 
 With `kanban.fast_lane.urgent` set (it works with `created_by` empty; a block without `max_running` means 1), an urgent card in `ready` or `review` may pass **only** its profile's limit (`max_in_progress_per_profile` and its per-lane overrides), in priority then age order. It still counts toward `max_in_progress` and `max_spawn`: with no free slot in the total, nothing starts. `max_running` bounds the urgent cards running *beyond* their profile's limit, not all urgent cards, so one inside its limit takes no lane slot; the number is worked out from what runs now, and the slot frees itself when another card of that profile ends. An urgent card the lane did not start goes ahead of every other card, whatever its priority, and the review reservation does not hold it back. Memory pressure, the disk guard, the respawn guard, the provider breaker, a manual provider hold and the normal claim all still apply; only the rotator's soft pacing hold is skipped (its exhausted hold is not), by the same rule as reply drafts. `hermes kanban caps` prints one `urgent lane` line with the use, and the dispatcher counts these starts in `fast_lane_spawned`. The config is read when the gateway starts, so turning it on needs one gateway restart.
 
@@ -1062,6 +1062,10 @@ hermes kanban caps set --profile builder=7           # per-lane override; --clea
 ```
 
 `caps set` checks the whole set before writing: every value an integer in 1..32, per-profile caps at most the total. It saves a backup to `backups/config/config.yaml.kanban-caps.*` and writes `config.yaml` atomically, keeping your comments. A hand edit of `config.yaml` works the same way. If the edit is invalid, the dispatcher logs one warning (`ignoring invalid caps in config.yaml (...)`) and keeps the caps it has. When a change applies, the gateway log shows `kanban dispatcher: caps changed 10/5 -> 14/7 (applied live, no restart)`. Lowering a cap never stops running workers: the dispatcher just starts nothing new until the running count drops below it. The caps in force are recorded in `<kanban root>/kanban/dispatcher_caps.json`, with the dispatcher's pid and process start time. `hermes kanban caps` and the dashboard's In Progress header read that file; when its dispatcher is no longer running (the gateway stopped, `dispatch_in_gateway: false`, or an external `hermes kanban daemon` dispatches instead) they show "no live dispatcher record" rather than the old caps, and `caps set` ignores the old record's config path. The badge turns amber while `config.yaml` holds a change that has not applied yet. `/kanban caps` works in chat, but `caps set` only runs in a terminal.
+
+### Gateway restarts
+
+Once a gateway restart or stop is requested, its embedded dispatcher claims no new card (ready, review, send or reply lane) and skips auto-decompose; a card it holds back keeps its status and gets no event or failure. Zombie reaping continues, and the next gateway runs the crash sweep. `hermes kanban dispatch` and the daemon are unaffected. A worker that waits out its whole owner wait without any gateway ever admitting it exits with its own code (69, `KANBAN_UNADMITTED_EXIT_CODE`) and is requeued without counting a failure; a second such run in a row is charged as an ordinary crash, so a profile whose owner never starts cannot loop free.
 
 ### Scheduled task starts (`scheduled_at`)
 
@@ -1102,6 +1106,23 @@ To see why a ready card is not spawning, run `hermes kanban dispatch --dry-run` 
 | `kanban.idle_reclaim_grace_minutes` | 5 | minutes after the flag before the reclaim |
 
 A kanban worker whose quota error carries a Retry-After or reset more than 60 s away ends its retries and exits 75 at once, freeing its slot; 60 s or less still retries in place.
+
+### Where a new worktree card starts (`worktree_base_refs`)
+
+A new card branch is cut from the repository checkout's `HEAD`. When that checkout is parked on an old commit, every card starts on old code. `kanban.worktree_base_refs` maps a repository checkout path to a git ref the new branch starts from instead:
+
+```yaml
+kanban:
+  worktree_base_refs:
+    "~/Code/Cybership/v2": origin/dev
+```
+
+- The default is `{}`: every repository uses its `HEAD`, as before. Nothing changes until the key is set and the gateway has been restarted (the gateway reads it from the config its dispatcher runs on, and a manual `hermes kanban dispatch` from another profile reads that same file).
+- `~` is expanded and paths are compared after resolving symlinks.
+- It applies only when the card's branch does not exist yet; an existing branch (including a half-made worktree's retry) is used as is.
+- The ref is resolved to a commit once and the branch is cut from that commit, so the new branch has no upstream, exactly like today's.
+- The dispatcher never runs `git fetch` (it builds worktrees one at a time); the ref is as fresh as the last fetch anything else did in that checkout.
+- A ref that does not resolve, or a malformed value, logs one warning naming the repository and the ref, and the card starts from `HEAD`.
 
 ### Disk guard
 

@@ -338,3 +338,86 @@ def test_caps_line_reports_the_lane_use(kanban_home, spawns, spawn_fn):
         _tick(conn, spawn_fn)
         line = urgent.caps_line(conn, 2, ProfileCapPolicy.build(3, {}))
         assert line.startswith("urgent lane  1/2") and urgent.caps_line(conn, 0, ProfileCapPolicy()) == ""
+
+
+# --- review round: worker mark, fail-safe lane, claims_stopped, ordering --------------------------
+
+
+def test_cli_is_refused_for_a_dispatched_card_worker(kanban_home, monkeypatch, capsys):
+    """A dispatched worker carries only HERMES_KANBAN_TASK (no delegate marker); it must not mark."""
+    with kbc.connect() as conn:
+        tid = _card(conn, "x")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    assert _run_cli("urgent", tid, "--words", "w", "--source", SOURCE) != 0
+    assert "orchestrator-only" in capsys.readouterr().err
+    with kbc.connect() as conn:
+        assert urgent.current_mark(kb.list_events(conn, tid)) is None
+        assert kb.get_task(conn, tid).priority == 0
+
+
+def test_a_comment_or_title_saying_urgent_is_ignored(kanban_home, spawns, spawn_fn):
+    with kbc.connect() as conn:
+        _fill(conn, 3, 3)
+        tid = _card(conn, "URGENT for Jack: jack_urgent")
+        kb.add_comment(conn, tid, "engineering", "jack_urgent: urgent for Jack, fuck the line")
+        _tick(conn, spawn_fn)
+        assert spawns == [] and _status(conn, tid) == "ready"
+        assert urgent.current_mark(kb.list_events(conn, tid)) is None
+
+
+def test_an_unmarked_card_stops_being_urgent_in_the_dispatcher(kanban_home, spawns, spawn_fn):
+    with kbc.connect() as conn:
+        _fill(conn, 3, 3)
+        tid = _card(conn, "x")
+        _mark(conn, tid)
+        assert urgent.clear_mark(conn, tid, by="main-captain") == "cleared"
+        _tick(conn, spawn_fn)
+        assert spawns == [] and _status(conn, tid) == "ready"
+
+
+def test_claims_stopped_holds_the_urgent_lane_too(kanban_home, spawns, spawn_fn):
+    with kbc.connect() as conn:
+        _fill(conn, 3, 14)
+        marked = _card(conn, "marked")
+        _mark(conn, marked)
+        _tick(conn, spawn_fn, claims_stopped=lambda: True)
+        assert spawns == [] and _status(conn, marked) == "ready"
+        _tick(conn, spawn_fn, claims_stopped=lambda: False)
+        assert spawns == [marked]
+
+
+def test_a_failing_urgent_lane_does_not_stop_normal_dispatch(kanban_home, spawns, spawn_fn, monkeypatch, caplog):
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(urgent, "dispatch", boom)
+    with kbc.connect() as conn:
+        _mark(conn, _card(conn, "marked"))
+        plain = _card(conn, "plain", assignee="other")
+        res = _tick(conn, spawn_fn)
+        assert plain in spawns and res.fast_lane_spawned == []
+    assert "urgent lane failed" in caplog.text
+
+
+def _unassigned_urgent(conn) -> str:
+    """An urgent card the lane leaves to the normal loop (it applies the default assignee)."""
+    tid = kb.create_task(conn, title="urgent unassigned", priority=0)
+    _mark(conn, tid)
+    return tid
+
+
+def test_a_card_the_lane_left_goes_before_an_unmarked_10001(kanban_home, spawns, spawn_fn):
+    with kbc.connect() as conn:
+        _fill(conn, 2, 15)
+        rival = _card(conn, "rival", assignee="other", priority=10001)
+        marked = _unassigned_urgent(conn)
+        _tick(conn, spawn_fn, default_assignee="calm")
+        assert spawns == [marked] and _status(conn, rival) == "ready"
+
+
+def test_the_review_reservation_does_not_hold_a_left_urgent_card_back(kanban_home, spawns, spawn_fn):
+    with kbc.connect() as conn:
+        _fill(conn, 2, 15)
+        _card(conn, "in review", assignee="other", status="review")
+        marked = _unassigned_urgent(conn)
+        _tick(conn, spawn_fn, default_assignee="calm")
+        assert spawns == [marked]

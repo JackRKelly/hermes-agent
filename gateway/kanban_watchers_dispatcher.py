@@ -10,10 +10,11 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from gateway.kanban_watchers_common import _board_slugs, _positive_int_setting, logger
 from hermes_cli.kanban_caps import CapsReloader, KanbanCaps, parse_caps, write_live_caps
@@ -177,7 +178,8 @@ class _KanbanDispatcher:
     CORRUPT_BOARD_RETRY_AFTER_SECONDS = 300
 
     def __init__(self, kb: Any, settings: _DispatcherSettings, *,
-                 boot_kanban_cfg: Optional[dict] = None, config_path: Optional[Path] = None) -> None:
+                 boot_kanban_cfg: Optional[dict] = None, config_path: Optional[Path] = None,
+                 runner_stopping: Optional[Callable[[], bool]] = None) -> None:
         self.kb = kb
         self.settings = settings
         self.disabled_corrupt_boards: dict[str, tuple[tuple[str, int | None, int | None], float]] = {}
@@ -186,6 +188,25 @@ class _KanbanDispatcher:
         # The config.yaml this dispatcher reads, recorded so `hermes kanban caps set` can refuse
         # to edit a different profile's file (a write the dispatcher would never see).
         self.config_path = config_path
+        # Reads the runner live: True once a restart or stop is requested. A draining gateway admits
+        # no worker, so no card may be claimed from then on (``stopping``); None = never stops.
+        self._runner_stopping = runner_stopping
+        self._stop_logged = False
+        self._stop_log_lock = threading.Lock()
+
+    def stopping(self) -> bool:
+        """True once the gateway is restarting or stopping; logs that once per dispatcher.
+
+        Callable from any tick thread: it is the ``claims_stopped`` every dispatch lane reads
+        before a claim, and the check before each board and each auto-decompose card.
+        """
+        if self._runner_stopping is None or not self._runner_stopping():
+            return False
+        with self._stop_log_lock:
+            first, self._stop_logged = not self._stop_logged, True
+        if first:
+            logger.info("kanban dispatcher: gateway restarting or stopping; claiming no more cards")
+        return True
 
     def record_live_caps(self) -> None:
         write_live_caps(self.settings.configured_caps, effective_total=self.settings.max_in_progress,
@@ -266,6 +287,8 @@ class _KanbanDispatcher:
             # HERMES_KANBAN_DB every enumerated slug must resolve to the pinned
             # file, or the dispatcher reads per-slug DBs nobody writes.
             from hermes_cli import kanban_db as _kb
+            if self._runner_stopping is not None:
+                kwargs["claims_stopped"] = self.stopping
             with _kb.pin_first_board_resolution():
                 conn = _kbc().connect(board=slug)
                 return _kbd().dispatch_once(conn, board=slug, **kwargs)
@@ -290,7 +313,12 @@ class _KanbanDispatcher:
 
     def tick_once(self) -> list[tuple[str, Optional[object]]]:
         """Run one dispatch_once per board. Returns (slug, result) pairs."""
-        return [(slug, self.tick_once_for_board(slug)) for slug in self._board_slugs()]
+        results: list[tuple[str, Optional[object]]] = []
+        for slug in self._board_slugs():
+            if self.stopping():
+                break
+            results.append((slug, self.tick_once_for_board(slug)))
+        return results
 
     def ready_nonempty(self) -> bool:
         """Is there a ready+assigned+unclaimed task on ANY board the dispatcher would spawn for?
@@ -335,7 +363,7 @@ class _KanbanDispatcher:
         from hermes_cli import kanban_db as _kb
         with _default_profile_secret_scope(), _kb.pin_first_board_resolution():
             for slug in self._board_slugs():
-                if attempted >= auto_decompose_per_tick:
+                if attempted >= auto_decompose_per_tick or self.stopping():
                     break
                 # Pin the board via env for the call: the decomposer connects
                 # with no board kwarg (same pattern as the dashboard specify endpoint).
@@ -348,7 +376,7 @@ class _KanbanDispatcher:
                         logger.debug("kanban auto-decompose: list_triage_ids failed on board %s (%s)", slug, exc)
                         triage_ids = []
                     for tid in triage_ids:
-                        if attempted >= auto_decompose_per_tick:
+                        if attempted >= auto_decompose_per_tick or self.stopping():
                             break
                         attempted += 1
                         successes += self._decompose_one(_decomp, slug, tid)

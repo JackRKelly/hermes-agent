@@ -15,6 +15,8 @@ import sys
 import time
 from typing import Optional
 
+from hermes_cli.gateway_client import GatewayClientError
+
 # A worker that loses its owner (a dropped socket, a restart, `hermes update` draining it or a new
 # owner still starting) waits for it instead of exiting: the condition is the host's, not the card's,
 # and a failed exit here spends the card's failure budget and lets the owner end the turn. Asking
@@ -46,6 +48,10 @@ def admission_answer_budget():
     return lock_wait + ADMISSION_ANSWER_MARGIN_S
 
 
+class OwnerNeverAdmittedError(GatewayClientError):
+    """The owner stayed silent for ``OWNER_WAIT_S`` and never admitted the claim: nothing ran."""
+
+
 @dataclass
 class _Claim:
     """What the owner has said about this attempt, carried across connections."""
@@ -59,7 +65,7 @@ class _Claim:
 
 async def run(params, board_db):
     from agent.retry_utils import jittered_backoff
-    from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
+    from hermes_cli.gateway_client import connect_gateway, outside_restart_wait
     from websockets.exceptions import WebSocketException
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
         raise GatewayClientError('Kanban requires the assigned local profile owner')
@@ -105,7 +111,10 @@ async def run(params, board_db):
                 status = getattr(getattr(exc, 'response', None), 'status_code', None)
                 detail = exc if isinstance(exc, GatewayClientError) else type(exc).__name__ + (
                     f' (HTTP {status})' if status else '')
-                raise GatewayClientError(f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}') from exc
+                # Without an admission nothing ran for this card, which the dispatcher books apart
+                # from a worker whose admitted turn failed (a restart's gap, not the card's fault).
+                error = GatewayClientError if claim.admission_id else OwnerNeverAdmittedError
+                raise error(f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}') from exc
         else:
             return _exit_code(receipt, params, board_db)
         failures = 1 if progressed else failures + 1
@@ -165,7 +174,6 @@ async def _await_receipt(client, params, board_db, claim):
 
 
 def _exit_code(receipt, params, board_db):
-    from hermes_cli.gateway_client import GatewayClientError
     if receipt['status'] == 'unknown':
         raise GatewayClientError('Kanban execution unknown; retained by owner')
     from gateway.session_kanban import worker_result
@@ -205,6 +213,10 @@ def _submit():
         for key in ('HERMES_SESSION_SOURCE', 'HERMES_TENANT', 'TERMINAL_CWD'):
             os.environ.pop(key, None)
         return asyncio.run(run(params, board_db))
+    except OwnerNeverAdmittedError as exc:
+        print(f'Kanban owner refused: {exc}', file=sys.stderr)
+        from hermes_cli.kanban_db import KANBAN_UNADMITTED_EXIT_CODE
+        return KANBAN_UNADMITTED_EXIT_CODE
     except (KeyError, ValueError, OSError) as exc:
         print(f'Kanban owner refused: {exc}', file=sys.stderr)
         return 1

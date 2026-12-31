@@ -997,6 +997,9 @@ def _cmd_urgent(args: argparse.Namespace) -> int:
     """``hermes kanban urgent``: Jack's own mark, a native event the dispatcher's urgent lane reads."""
     from hermes_cli import kanban_urgent_lane as urgent
 
+    # A dispatched worker carries HERMES_KANBAN_TASK; only Jack's side may mark (like unblock).
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        return _err("kanban urgent is orchestrator-only; a card worker cannot mark a card urgent")
     words = (getattr(args, "words", None) or "").strip()
     source = (getattr(args, "source", None) or "").strip()
     off = getattr(args, "off", False)
