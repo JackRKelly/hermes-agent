@@ -10,7 +10,12 @@ when, walking back park by park:
   branch + method + admin + promotion for ``pr_merge``), and none of them was decided or withdrawn;
 * the earlier park carries a verified web approval (``action_item_decision.verify``);
 * no ``[action-done`` / ``[action-failed`` / ``[jack-rejected`` comment follows that approval before
-  the new park: one approval is one action, and a rejection or an attempt ends it.
+  the new park: one approval is one action, and a rejection or an attempt ends it;
+* no cancel follows it either: ``[send-cancel:<item id>]`` (Jack pressed Cancel) or
+  ``[send-cancelled] item=<item id>`` (a queued send was removed) that names the approved park or any
+  park the approval was carried to ends it. Ids compare whole (``b:c@5`` is not ``b:c@55``); a cancel
+  naming another item leaves it alone; a cancel whose item id cannot be read ends it (never carry on
+  doubt).
 
 Only the machine gates carry (``CARRY_KINDS``): their artifact is fully bound and their action is
 marked once by ``[action-done:<gate>]``. A ``design_decision`` / ``user_task`` / ``other`` approval
@@ -23,7 +28,8 @@ is recomputed from the card on every read, so it can never outlive the card's ow
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from tools.action_item_decision import decide
@@ -34,6 +40,10 @@ CARRY_KINDS = frozenset({"pr_merge", "send_email", "send_message"})
 # stays parked: only the merge executor merges, and it verifies its own approval.
 HAND_BACK_KINDS = frozenset({"send_email", "send_message"})
 _SPENT = ("[action-done", "[action-failed", "[jack-rejected")
+# A cancel ends the approval only when it names an item of the approval's chain; one it cannot parse
+# counts as naming it, because asking Jack twice beats sending a cancelled message.
+_CANCELS = ("[send-cancel:", "[send-cancelled]")
+_CANCEL_ID = re.compile(r"^\[send-cancel:([^\]\s]*)\]|^\[send-cancelled\][^\n]*?\bitem=(\S+)")
 _COPIED = ("verdict", "option", "answers", "note", "decided_by", "via", "at", "audit_id")
 
 
@@ -51,13 +61,22 @@ class _Held:
     source: ItemView  # the park Jack approved
     comment: Any  # his decision comment
     holder: dict  # the newest result holding the approval (the source's, then each carry's)
+    ids: set = field(default_factory=set)  # every item id the approval was parked as, for cancels
+
+
+def _cancels_chain(body: str, ids: set) -> bool:
+    """True when a cancel comment names an item of the chain, or names none we can read."""
+    match = _CANCEL_ID.match(body)
+    named = (match.group(1) or match.group(2)) if match else None
+    return not named or named.rstrip(".,;") in ids
 
 
 def _spent(held: _Held, comments: list, park_at: int) -> bool:
     """An action, an attempt or a rejection after the approval, up to the new park (same second
     included: an ambiguous order never carries)."""
-    return any(c.id > held.comment.id and c.created_at <= park_at and c.body.lstrip().startswith(_SPENT)
-               for c in comments)
+    return any(c.id > held.comment.id and c.created_at <= park_at and (
+        c.body.lstrip().startswith(_SPENT)
+        or (c.body.lstrip().startswith(_CANCELS) and _cancels_chain(c.body.lstrip(), held.ids))) for c in comments)
 
 
 def _outcome(comments: list, view: ItemView, until: Optional[int]) -> Optional[str]:
@@ -78,6 +97,7 @@ def _carry(held: _Held, view: ItemView, result: dict, comments: list, until: Opt
         result["status"] = result["outcome"] = outcome
     held.holder.update(status="carried", outcome="carried", carried_to=view.id)
     held.holder = result
+    held.ids.add(view.id)
 
 
 def card_decisions(kb, conn, board: str, card: str, assignee: Optional[str]) -> dict[int, dict]:
@@ -100,5 +120,5 @@ def card_decisions(kb, conn, board: str, card: str, assignee: Optional[str]) -> 
             continue
         verified_approval = (comment is not None and result["status"] == "decided"
                              and result["verdict"] == "approve" and result["verified"])
-        held = _Held(view, comment, result) if verified_approval and artifact(view) else None
+        held = _Held(view, comment, result, {view.id}) if verified_approval and artifact(view) else None
     return out
