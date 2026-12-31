@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 _log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from hermes_cli.kanban_cpu_guard import CpuTick
     from hermes_cli.kanban_caps import ProfileCapPolicy
     from hermes_cli.kanban_support_lane import SupportSettings
     from hermes_cli.kanban_db_dispatch import DispatchResult, HeldByLimit
@@ -367,6 +368,52 @@ def ready_reservation(conn, review_rows, spawn_budget, per_profile_cap, per_prof
     ):
         return max(spawn_budget - 1, 0)
     return spawn_budget
+
+
+class RowBudget:
+    """Share host/memory slots across all rows but spend CPU slots only on routine starts."""
+
+    def __init__(self, conn, board, rows, fast, budget, cpu: CpuTick | None, policy, running):
+        from hermes_cli import kanban_db_dispatch as kbd
+
+        self.total = budget
+        self.fast = fast
+        self.spawned = self.ready_spawned = 0
+        reviews = [r for r in rows if r["status"] == "review"]
+        self.ready = ready_reservation(conn, reviews, budget, policy, running)
+        self.cpu = cpu
+        self.routine = None
+        self.routine_ready = None
+        self.exempt = set(fast.first)  # includes support, urgent and approved send leftovers
+        if cpu is not None and rows and budget != 0:
+            count = kbd.count_running_tasks(conn) + kbd.count_running_tasks_other_boards(board)
+            self.routine = cpu.allowance(count)
+            # Keep the review reservation even when CPU alone shrinks an unbounded budget.
+            self.routine_ready = ready_reservation(conn, reviews, self.routine, policy, running)
+
+    def held(self, row, result: DispatchResult) -> bool:
+        """Respect the existing budget even for fast-lane spillover."""
+        ready = row["status"] == "ready"
+        if ((self.total is not None and self.spawned >= self.total)
+                or (ready and self.ready is not None and self.ready_spawned >= self.ready
+                    and row["id"] not in self.fast.urgent)):
+            result.held_cap += int(ready)
+            return True
+        if self.cpu is not None and row["id"] not in self.exempt and (
+                self.routine == 0 or (ready and self.routine_ready == 0)):
+            result.held_limit = "cpu"
+            result.held_cap += 1
+            self.cpu.held += 1
+            return True
+        return False
+
+    def started(self, row) -> None:
+        """Refusals and failed claims never consume a start."""
+        self.spawned += 1
+        self.ready_spawned += int(row["status"] == "ready")
+        if self.cpu is not None and row["id"] not in self.exempt:
+            self.routine = 0
+            self.cpu.spent = True
 
 
 def tick_spawn_budget(

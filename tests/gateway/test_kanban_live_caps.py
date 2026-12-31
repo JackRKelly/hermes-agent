@@ -80,6 +80,41 @@ def _tick(dispatcher: kwd._KanbanDispatcher) -> Any:
     return dispatcher.tick_once_for_board(kb.DEFAULT_BOARD)
 
 
+def test_cpu_guard_live_across_boards(home, spawn_capture, monkeypatch, caplog):
+    from collections import namedtuple
+    from unittest.mock import Mock
+    import psutil
+
+    times = namedtuple("Times", "user idle")
+    read = Mock(side_effect=[times(0, 0), times(90, 10), times(180, 20)])
+    monkeypatch.setattr(psutil, "cpu_times", read)
+    block = "  cpu_guard: {hold_below_idle_pct: 15, ease_below_idle_pct: 20, window_minutes: 5, min_running: 0}\n"
+    kb.create_board("second")
+    _write_caps(block)
+    dispatcher = _boot_dispatcher()
+    monkeypatch.setattr(dispatcher, "_board_slugs", lambda: [kb.DEFAULT_BOARD, "second"])
+    clock = Mock(side_effect=[0, 60, 120, 180])
+    monkeypatch.setattr(kwd, "monotonic", clock)
+
+    def tick():
+        dispatcher.refresh_caps(kanban_caps.read_kanban_section())
+        return [res for _, res in dispatcher.tick_once()]
+
+    tick()
+    for board in (kb.DEFAULT_BOARD, "second"):
+        with kbc.connect_closing(board=board) as conn:
+            kb.create_task(conn, title="ordinary", assignee="alpha")
+    with caplog.at_level(logging.INFO):
+        assert [r.held_limit for r in tick()] == ["cpu", "cpu"]
+        assert "held=2" in caplog.text
+        _write_caps(block.replace("15", "5"))
+        assert [len(r.spawned) for r in tick()] == [1, 0]
+        _write_caps("  max_in_progress: 10\n")
+        assert [len(r.spawned) for r in tick()] == [0, 1]
+        assert caplog.text.count("CPU hold ended after 120s") == 1
+    assert read.call_count == 3
+
+
 def test_config_edit_mid_run_applies_on_next_tick(home, spawn_capture, caplog):
     _write_caps("  max_in_progress: 10\n  max_in_progress_per_profile: 5\n")
     dispatcher = _boot_dispatcher()

@@ -28,6 +28,7 @@ from typing import Optional
 from typing import overload
 from typing import TYPE_CHECKING
 
+from hermes_cli.kanban_cpu_guard import CpuTick
 from hermes_cli.kanban_db_dispatch_argv import _hermes_path_argv, _looks_like_path, _path_search_names
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
@@ -85,7 +86,7 @@ _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
 
 # Which limit set a tick's spawn budget when it held ready rows back; read via
 # ``DispatchResult.held_limit`` so callers attribute a hold to the limit that caused it.
-HeldByLimit = Literal["host", "max_spawn", "memory"]
+HeldByLimit = Literal["host", "max_spawn", "memory", "cpu"]
 
 
 @dataclass
@@ -151,10 +152,10 @@ class DispatchResult:
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
     idle_reclaimed: list[str] = field(default_factory=list)  # kanban_db_idle: no progress past the grace
-    held_cap: int = 0  # ready rows the tick's budget held back (health snapshot, CLI held-back line)
+    held_cap: int = 0  # rows the tick's budget held back (health snapshot, CLI held-back line)
     held_limit: Optional[HeldByLimit] = None
-    """Which limit set this tick's spawn budget when it left ready rows unspawned: the host
-    total cap, a ``--max``/``kanban.max_spawn`` bound, or memory pressure. Set whenever a
+    """Which limit set this tick's spawn budget when it left rows unspawned: the host
+    total cap, a ``--max``/``kanban.max_spawn`` bound, or CPU/memory pressure. Set whenever a
     budget existed (meaningful only with ``held_cap > 0``); the CLI's held-back line and its
     ``--json`` attribution read it so a hold is never blamed on the wrong limit."""
     memory_pressure: Optional[str] = None
@@ -1910,13 +1911,16 @@ DERIVED_MAX_IN_PROGRESS_CEILING = 8
 
 
 def _system_memory_sample() -> dict:
-    """Best-effort system memory snapshot (KiB values), ``{}`` when unknown.
+    """System memory snapshot (KiB or Darwin pressure), ``{}`` when unknown.
 
     Local import keeps ``kanban_db`` importable without the gateway package.
     Module-level indirection is also the test seam — conftest patches this to
     ``{}`` so results don't depend on the CI runner's live memory.
     """
     try:
+        from hermes_platform.host import facts
+        if facts.os_family() == "darwin":
+            return {"darwin_pressure": facts.memory_pressure_level()}
         from gateway.lifecycle_ledger import sample_memory
         return sample_memory() or {}
     except Exception:
@@ -2025,16 +2029,15 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
     """Classify system memory pressure: ok/elevated/critical/unknown.
 
-    Reuses :func:`gateway.memory_status.classify_pressure` so "critical" matches
-    the dashboard banner and lifecycle-ledger OOM heuristics. ``unknown``
-    (non-Linux, read failure) imposes no restriction — never brick dispatch
-    where /proc is unavailable.
+    Linux uses the ledger classifier; macOS reports pressure directly, not free bytes.
     """
     if sample is None:
         sample = _system_memory_sample()
     if not sample:
         return "unknown"
     try:
+        if "darwin_pressure" in sample:
+            return {1: "ok", 2: "elevated", 4: "critical"}.get(sample["darwin_pressure"], "unknown")
         from gateway.memory_status import classify_pressure
         return classify_pressure(sample.get("mem_available_kib"), sample.get("mem_total_kib"))
     except Exception:
@@ -2057,6 +2060,7 @@ def dispatch_once(
     reconcile_orphans: bool = True,
     max_in_progress_by_profile: Optional[Mapping[str, int]] = None,
     fast_lane: Optional[_kbcaps.FastLaneSettings] = None,
+    cpu_tick: Optional[CpuTick] = None,
     disk_guard: Optional[_kbdg.DiskGuardSettings] = None,
     claims_stopped: Optional[Callable[[], bool]] = None,
 ) -> DispatchResult:
@@ -2083,7 +2087,7 @@ def dispatch_once(
             max_in_progress_per_profile=max_in_progress_per_profile,
             reconcile_orphans=reconcile_orphans,
             max_in_progress_by_profile=max_in_progress_by_profile,
-            fast_lane=fast_lane,
+            fast_lane=fast_lane, cpu_tick=cpu_tick,
             disk_guard=disk_guard,
             claims_stopped=claims_stopped,
         )
@@ -2377,6 +2381,7 @@ def _dispatch_once_locked(
     reconcile_orphans: bool = True,
     max_in_progress_by_profile: Optional[Mapping[str, int]] = None,
     fast_lane: Optional[_kbcaps.FastLaneSettings] = None,
+    cpu_tick: Optional[CpuTick] = None,
     disk_guard: Optional[_kbdg.DiskGuardSettings] = None,
     claims_stopped: Optional[Callable[[], bool]] = None,
 ) -> DispatchResult:
@@ -2420,30 +2425,20 @@ def _dispatch_once_locked(
     rows = _dispatch_rows(conn, include_review=review_dispatch_enabled())
     rows = _kbcaps.rows_after_fast_lane(rows, fast)
     if not may_spawn:
-        result.held_cap = sum(1 for r in rows if r["status"] == "ready")  # attributed via result.held_limit (host/max_spawn/memory)
+        result.held_cap = sum(1 for r in rows if r["status"] == "ready")
         return result
 
-    # Review rows are pre-enumerated so the reservation below can hold one shared slot for them when an EQUAL/higher-priority ready backlog would eat it all.
-    review_rows = [r for r in rows if r["status"] == "review"]
-    ready_budget = _kbcaps.ready_reservation(conn, review_rows, spawn_budget, per_profile_cap, per_profile_running)
+    budget = _kbcaps.RowBudget(conn, board, rows, fast, spawn_budget, cpu_tick, per_profile_cap, per_profile_running)
     default_assignee = _resolve_default_assignee(default_assignee)
-    spawned = ready_spawned = 0
     for row in rows:
+        if budget.held(row, result):
+            continue
         if row["status"] == "review":
-            # Review rows spend the FULL shared ``spawn_budget``: the reservation above caps the ready lane.
-            if spawn_budget is not None and spawned >= spawn_budget:
-                continue
             if not row["assignee"]:
                 # Review rows never take ``default_assignee``: an unassigned card waits.
                 result.skipped_unassigned.append(row["id"])
             elif _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
-                spawned += 1
-            continue
-        # An urgent card the lane left standing is never held back by the review reservation.
-        if ((ready_budget is not None and ready_spawned >= ready_budget and row["id"] not in fast.urgent)
-                or (spawn_budget is not None and spawned >= spawn_budget)):
-            # Ready rows the tick's budget held back: the ready reservation or the shared budget.
-            result.held_cap += 1
+                budget.started(row)
             continue
         row_assignee = row["assignee"]
         if not row_assignee:
@@ -2457,8 +2452,7 @@ def _dispatch_once_locked(
             row_assignee = default_assignee
             result.auto_assigned_default.append(row["id"])
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
-            spawned += 1
-            ready_spawned += 1
+            budget.started(row)
     return result
 
 

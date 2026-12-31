@@ -1913,11 +1913,11 @@ DEFAULT_CONFIG = {
         # machine, not each board; OOF-30). Unset (None) means "derive from system memory" (OOF-30/OOF-77):
         # the dispatcher caps concurrency at roughly MemTotal / 512 MiB, clamped to [2, 8] — e.g. 2 workers
         # on a 1 GiB VM. On hosts where total memory can't be read (macOS/Windows), unset falls back to no
-        # cap. Set an explicit value to override the derived default in either direction.
+        # cap. The optional CPU guard limits routine starts independently of this cap.
+        "cpu_guard": None,
         "max_in_progress": None,
         # Per-profile cap: positive int = no single profile runs more than N workers even if the
-        # global caps allow; blocked tasks defer to the next tick. None = no per-profile cap. Useful
-        # when fan-out would saturate one profile's model/API quota/browser pool (#21582).
+        # global caps allow; blocked tasks defer to the next tick. None = no per-profile cap.
         "max_in_progress_per_profile": None,
         # Per-lane overrides of max_in_progress_per_profile, {profile: N} (e.g. a builder lane at 7
         # while others stay at 4). The three caps apply live on the dispatcher's next tick, no

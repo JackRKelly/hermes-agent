@@ -84,14 +84,15 @@ _HOLD_CAUSES: dict[str, tuple[str, str]] = {
     "host": ("the host cap", "; --ignore-caps exceeds it"),
     "max_spawn": ("--max/kanban.max_spawn", "; raise it to spawn them"),
     "memory": ("memory pressure", "; deferred to a later tick"),
+    "cpu": ("CPU pressure", "; deferred to a later tick"),
 }
 
 
 def _held_back_report(res: kbd.DispatchResult) -> tuple[list[str], dict[str, int]]:
     """Human lines and JSON counts attributing this pass's holds to the limit that made them.
 
-    ``res.held_cap`` counts ready rows the tick's spawn budget left unspawned, and that budget
-    is the tightest of the host cap, ``--max``/``kanban.max_spawn`` and memory pressure
+    ``res.held_cap`` counts rows the tick's spawn budget left unspawned, and that budget
+    is the tightest of the host cap, ``--max``/``kanban.max_spawn``, CPU and memory pressure
     (``DispatchResult.held_limit``) — so the line names the real cause and recommends
     ``--ignore-caps`` only when a cap actually held. ``skipped_per_profile_capped`` is a
     separate bucket.
@@ -110,6 +111,8 @@ def _held_back_report(res: kbd.DispatchResult) -> tuple[list[str], dict[str, int
         "max_spawn": held_budget if res.held_limit == "max_spawn" else 0,
         "memory": held_budget if res.held_limit == "memory" else 0,
     }
+    if res.held_limit == "cpu":
+        counts["cpu"] = held_budget
     return lines, counts
 
 

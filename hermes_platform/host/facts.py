@@ -133,6 +133,11 @@ def _sysctl_int(name: bytes) -> int | None:
     return value.value
 
 
+def memory_pressure_level() -> int | None:
+    """Live Darwin kernel pressure, deliberately not cached like hardware facts."""
+    return _sysctl_int(b"kern.memorystatus_vm_pressure_level")
+
+
 def _sysctl_u64(name: bytes) -> int | None:
     import ctypes
     import ctypes.util
