@@ -1097,6 +1097,23 @@ To see why a ready card is not spawning, run `hermes kanban dispatch --dry-run` 
 
 A kanban worker whose quota error carries a Retry-After or reset more than 60 s away ends its retries and exits 75 at once, freeing its slot; 60 s or less still retries in place.
 
+### Where a new worktree card starts (`worktree_base_refs`)
+
+A new card branch is cut from the repository checkout's `HEAD`. When that checkout is parked on an old commit, every card starts on old code. `kanban.worktree_base_refs` maps a repository checkout path to a git ref the new branch starts from instead:
+
+```yaml
+kanban:
+  worktree_base_refs:
+    "~/Code/Cybership/v2": origin/dev
+```
+
+- The default is `{}`: every repository uses its `HEAD`, as before. Nothing changes until the key is set and the gateway has been restarted (the gateway reads it from the config its dispatcher runs on, and a manual `hermes kanban dispatch` from another profile reads that same file).
+- `~` is expanded and paths are compared after resolving symlinks.
+- It applies only when the card's branch does not exist yet; an existing branch (including a half-made worktree's retry) is used as is.
+- The ref is resolved to a commit once and the branch is cut from that commit, so the new branch has no upstream, exactly like today's.
+- The dispatcher never runs `git fetch` (it builds worktrees one at a time); the ref is as fresh as the last fetch anything else did in that checkout.
+- A ref that does not resolve, or a malformed value, logs one warning naming the repository and the ref, and the card starts from `HEAD`.
+
 ### Disk guard
 
 A full disk fails every spawn for a reason that is not the card's: the worker log, the git worktree and the board's own writes all hit `No space left on device`, and without a guard two such failures trip the breaker and park the card `gave_up`. Each tick the dispatcher reads free space (`statvfs`, `f_bavail * f_frsize`) on the kanban root, every board's `default_workdir` and `kanban.disk_guard.extra_paths`, once per volume, and uses the lowest value (cached for 10 s). GB means 10^9 bytes. When no path can be measured at all, the guard fails open: it logs a warning and dispatches as `ok`.
