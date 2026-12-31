@@ -198,6 +198,8 @@ def bind_worker_context(frame):
                              'started_at': fingerprint}, run_id=context['run_id'])
             claimed = conn.execute("SELECT payload, created_at FROM task_events WHERE task_id=? AND run_id=? AND kind='claimed' ORDER BY id DESC LIMIT 1",
                                    (task.id, context['run_id'])).fetchone()
+        from hermes_cli.kanban_remote_commands import bind_remote
+        bind_remote(conn, context, frame['policy'])
     # Heartbeats extend the claim by the TTL the dispatcher claimed it with (a spawned worker
     # inherited it from the dispatcher's environment); this daemon's own default is not that.
     expires = json.loads(claimed[0]).get('expires') if claimed else None
