@@ -144,6 +144,27 @@ def test_another_repository_keeps_the_merge_rule(db):
     assert len(calls) == 1
 
 
+MIXED = "[hold:jack] Wake after the release includes #4396 and JackRKelly/assistant#7 merges."
+
+
+def test_a_release_sentence_keeps_other_repos_on_the_merge_rule(db):
+    park(db, "hold", MIXED)
+    hold = hold_of(db)
+    assert hold["need"] == {"prs": ["JackRKelly/assistant#7"], "release": ["cybership-io/v2#4396"]}
+    # Query order is sorted by name: the assistant PR first, then the v2 one.
+    open_other = prs_payload(pr_node("OPEN"), pr_node())
+    assert holds.live_facts("default", {"hold": hold}, run=stub(open_other, ahead(0), [])) == {"holds": {}}
+    holds._cache.clear()
+    both = prs_payload(pr_node(), pr_node())
+    answer = holds.live_facts("default", {"hold": hold}, run=stub(both, ahead(0), []))
+    assert answer["holds"]["hold"]["ready"] == (
+        "JackRKelly/assistant#7 merged on Dec 20; #4396 is in a release that is out"
+    )
+    holds._cache.clear()
+    on_dev = holds.live_facts("default", {"hold": hold}, run=stub(both, ahead(5), []))
+    assert on_dev == {"holds": {}}
+
+
 WAITING = "[hold:captain] Waiting for the dev->main release carrying #4251 and #4809, then #4524 merge and release"
 
 

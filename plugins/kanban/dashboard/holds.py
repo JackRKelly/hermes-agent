@@ -94,8 +94,9 @@ class _End:
     sentence: str = ""  # for a "wake" end: the wake kind (ci, readiness, ...)
     detail: str = ""  # for a "wake" end: what follows the kind
     prs: list[tuple[str, int]] = field(default_factory=list)
-    # The end is "every PR in `prs` is on main", not "has merged": merged to dev is not out yet.
-    release: bool = False
+    # v2 PRs the end needs on main, not merely merged: merged to dev is not out yet.
+    # Other repos named in the same sentence stay in `prs` under the merge rule.
+    release_prs: list[tuple[str, int]] = field(default_factory=list)
     cards: list[str] = field(default_factory=list)  # cards whose completion ends the hold
     mentions: list[str] = field(default_factory=list)  # every card id the sentence names
     approved_max: int | None = None
@@ -152,16 +153,17 @@ def _from_sentence(sentence):
     mentions = _CARD.findall(sentence)
     # The leading [hold:jack] tag names who paused it, not a second condition.
     plain = re.sub(r"\[[^\]]*\]", " ", sentence)
+    named = _named_prs(plain)
     # A release end covers the main product repo only; other repos keep the merge rule below.
-    release_prs = [p for p in _named_prs(plain) if p[0] == _V2] if _RELEASE.search(plain) else []
+    release_prs = [p for p in named if p[0] == _V2] if _RELEASE.search(plain) else []
     # A PR only counts as the end when the sentence is about merging it.
-    prs = release_prs or (_named_prs(sentence) if "merg" in sentence.lower() else [])
+    prs = [p for p in _named_prs(sentence) if p not in release_prs] if "merg" in sentence.lower() else []
     cards = mentions if _DONE_WORD.search(plain) and not _SECOND_HALF.search(plain) else []
     return _End(
         "sentence",
         sentence=sentence,
         prs=prs,
-        release=bool(release_prs),
+        release_prs=release_prs,
         cards=cards,
         mentions=mentions,
     )
@@ -352,7 +354,9 @@ def read_holds(conn, items, titles, now):
         if end.approved_max is not None:
             need["approved_max"] = end.approved_max
         if end.prs:
-            need["release" if end.release else "prs"] = [f"{repo}#{number}" for repo, number in end.prs]
+            need["prs"] = [f"{repo}#{number}" for repo, number in end.prs]
+        if end.release_prs:
+            need["release"] = [f"{repo}#{number}" for repo, number in end.release_prs]
         if need:
             hold["need"] = need
         holds[key] = hold
@@ -521,15 +525,21 @@ def live_facts(board, holds, run=None, clock=time.monotonic):
                 facts["ready"] = f"{count} approved PRs are open, {limit} or fewer"
         named = need.get("prs") or []
         when = [merged.get(p) for p in named]
-        if named and all(when):
-            facts["ready"] = ", ".join(
-                f"{_pr_label(_split(p))} merged on {_day(w)}" for p, w in zip(named, when)
-            )
         out_prs = need.get("release") or []
-        if out_prs and all(on_main.get(p) for p in out_prs):
-            labels = [_pr_label(_split(p)) for p in out_prs]
-            verb = "are" if len(labels) > 1 else "is"
-            facts["ready"] = f"{_join(labels)} {verb} in a release that is out"
+        merged_ok = bool(named) and all(when)
+        out_ok = bool(out_prs) and all(on_main.get(p) for p in out_prs)
+        # A sentence naming both kinds is ready only when each part is met.
+        if (merged_ok or not named) and (out_ok or not out_prs) and (merged_ok or out_ok):
+            parts = []
+            if merged_ok:
+                parts.append(
+                    ", ".join(f"{_pr_label(_split(p))} merged on {_day(w)}" for p, w in zip(named, when))
+                )
+            if out_ok:
+                labels = [_pr_label(_split(p)) for p in out_prs]
+                verb = "are" if len(labels) > 1 else "is"
+                parts.append(f"{_join(labels)} {verb} in a release that is out")
+            facts["ready"] = "; ".join(parts)
         if facts:
             out[card] = facts
     return {"holds": out}
