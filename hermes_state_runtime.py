@@ -210,12 +210,55 @@ def latest_native_envelope(db, *, session_id: str):
     fallback. ``session_admissions_target_seq`` serves ``ORDER BY seq DESC LIMIT 1`` straight off
     the index, so a chat whose newest row has the key reads exactly one row.
     """
+    payload = latest_native_payload(db, session_id=session_id)
+    return None if payload is None else payload['native_text_v1']
+
+
+def latest_native_payload(db, *, session_id: str):
+    """The whole stored payload of the row ``latest_native_envelope`` picks, for a caller that
+    needs the sibling keys (``text``) as well as the envelope."""
     with db._read_ctx() as conn:
         row = conn.execute(
             "SELECT payload_json FROM session_admissions WHERE target_session_id=? "
             "AND json_type(payload_json, '$.native_text_v1') IS NOT NULL ORDER BY seq DESC LIMIT 1",
             (session_id,)).fetchone()
-    return None if row is None else json.loads(row[0])['native_text_v1']
+    return None if row is None else json.loads(row[0])
+
+
+_AUTOMATION_IDENTITY_PATHS = ('$.local_automation_v1.identities', '$.native_text_v1.automation.identities')
+_AUTOMATION_IDENTITY_KEYS = ('$.local_automation_v1.identity', '$.native_text_v1.automation.identity')
+
+
+def list_session_admissions_matching(db, *, session_id: str, request_id: str | None = None,
+                                     request_prefix: str | None = None,
+                                     automation_identity: str | None = None) -> list[dict]:
+    """A SUPERSET of the rows ``list_session_admissions(pending_only=False)`` holds that match every
+    given filter, in ``seq`` order: the caller re-applies its own exact test to what comes back,
+    so its answer (and which row wins) is the full scan's. The filter runs in SQLite, so a long
+    history is not handed to Python row by row (each row is a chance to wait for the GIL).
+
+    ``request_id`` is exact, ``request_prefix`` a literal prefix (``substr``, not the case-blind
+    ``LIKE``), ``automation_identity`` a producer identity named by either automation descriptor's
+    ``identities`` list or ``identity`` field.
+    """
+    if request_id is None and request_prefix is None and automation_identity is None:
+        raise ValueError('list_session_admissions_matching needs a filter; use list_session_admissions')
+    where, args = ['target_session_id=?'], [session_id]
+    if request_id is not None:
+        where.append('request_id=?')
+        args.append(request_id)
+    if request_prefix is not None:
+        where.append('substr(request_id,1,?)=?')
+        args += [len(request_prefix), request_prefix]
+    if automation_identity is not None:
+        lists = ' OR '.join(f"EXISTS (SELECT 1 FROM json_each(payload_json, '{path}') WHERE value=?)"
+                            for path in _AUTOMATION_IDENTITY_PATHS)
+        keys = ' OR '.join(f"json_extract(payload_json, '{path}')=?" for path in _AUTOMATION_IDENTITY_KEYS)
+        where.append(f'({lists} OR {keys})')
+        args += [automation_identity] * 4
+    with db._read_ctx() as conn:
+        return [_row(row) for row in conn.execute(
+            'SELECT * FROM session_admissions WHERE ' + ' AND '.join(where) + ' ORDER BY seq', args)]
 
 
 _ANY_HEAD = object()

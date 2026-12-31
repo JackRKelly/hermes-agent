@@ -12,7 +12,7 @@ import re
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session_contract import SessionRef
-from hermes_state_runtime import RuntimeStoreError, admit_session_input, list_session_admissions
+from hermes_state_runtime import RuntimeStoreError, admit_session_input, list_session_admissions, list_session_admissions_matching
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +33,9 @@ def completion_admission(runner, event):
     entry = route_entry(authority, str(event.get('session_key') or ''))
     if entry is None:
         return None
-    from hermes_state_runtime import list_session_admissions
     identity = producer_identity(runner, event)
-    for row in list_session_admissions(authority.db, session_id=_route_owner(authority, entry), pending_only=False):
+    for row in list_session_admissions_matching(authority.db, session_id=_route_owner(authority, entry),
+                                                automation_identity=identity):
         descriptor = row['payload'].get('local_automation_v1') or row['payload'].get('native_text_v1', {}).get('automation', {})
         if identity in descriptor.get('identities', [descriptor.get('identity')]):
             return row
@@ -312,7 +312,7 @@ def _process_completed(runner, authority, owner, event):
         if conn.execute('SELECT 1 FROM session_admissions WHERE target_session_id=? AND request_id=?',
                         (owner, identity)).fetchone():
             return True
-    for row in list_session_admissions(authority.db, session_id=owner, pending_only=False):
+    for row in list_session_admissions_matching(authority.db, session_id=owner, automation_identity=identity):
         descriptor = row['payload'].get('local_automation_v1') or row['payload'].get('native_text_v1', {}).get('automation', {})
         if identity in (descriptor.get('identities') or ()):
             return True

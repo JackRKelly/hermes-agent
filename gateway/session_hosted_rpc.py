@@ -14,7 +14,7 @@ import json
 from gateway.hosted_room_driver import TaskIdentity
 from gateway.owner_identity import same_owner
 from gateway.session_contract import SessionRef, Submission
-from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+from hermes_state_runtime import RuntimeStoreError, list_session_admissions_matching
 
 _RESULTLESS_OUTCOMES = frozenset({'interrupted', 'cancelled'})
 # Encoded receipts per ``results`` read; under the 512 KiB private-socket response line.
@@ -119,7 +119,8 @@ class HostedRoomAuthorityRPC:
 
     def _rows(self):
         self.authority.authorize(self.principal, self.ref, 'session:read')
-        rows = list_session_admissions(self.authority.db, session_id=self.ref.session_id, pending_only=False)
+        rows = list_session_admissions_matching(self.authority.db, session_id=self.ref.session_id,
+                                                request_prefix='hosted:')
         result = []
         for row in rows:
             if not same_owner(row['principal_id'], self.principal.subject) or not row['request_id'].startswith('hosted:'):
