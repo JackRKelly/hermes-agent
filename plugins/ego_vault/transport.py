@@ -4,6 +4,7 @@ import errno
 import json
 import os
 import secrets
+import signal
 import subprocess
 import tempfile
 import threading
@@ -90,12 +91,24 @@ def _invoke(space: str, label: str, expression: str, secret: bool):
         writer = spawn_context_thread(_feed, name="ego-vault", args=(pipe, expression.encode(), stop, sent))
         writer.start()
         try:
-            child = subprocess.run([*ego.command, "nodejs"], input=script, env=env, timeout=_TIMEOUT,
-                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+            # Own session: a timeout must kill anything the CLI forked, not only its direct pid.
+            child = subprocess.Popen([*ego.command, "nodejs"], env=env, start_new_session=True,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                stdout, _ = child.communicate(script, timeout=_TIMEOUT)
+            except BaseException:
+                # Killed before reaping, so the group id cannot have been recycled yet.
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.kill()
+                child.wait()
+                raise
         finally:
             stop.set()
             writer.join()
         if child.returncode or not sent.is_set():
             raise RuntimeError("Ego evaluation refused")
-        line = next(line for line in child.stdout.splitlines() if line.startswith(marker.encode()))
+        line = next(line for line in stdout.splitlines() if line.startswith(marker.encode()))
         return json.loads(line[len(marker):])
