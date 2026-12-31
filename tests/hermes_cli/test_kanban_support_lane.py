@@ -69,6 +69,32 @@ def priority(db, tid):
     return task.priority
 
 
+@pytest.mark.parametrize("ref", [
+    "slack:C1:123.4", "slack:T1:C1:123.4", "slack:T1:C1:123.4:125.6",
+    "email:work:thread:msg", "email:personal:thread:msg", "gvoice:acct:thread:msg",
+    "imessage:chat:msg", "sms:acct:chat:msg", "linear:issue:msg", "linkedin:thread:msg",
+])
+def test_monitor_stamps(db, spawn_fn, monkeypatch, ref):
+    monkeypatch.setattr(kbd, "_memory_pressure_level", lambda: "critical")
+    stamp = f' \t[customer-origin] {ref} contact=Jane "JJ" Doe'
+    plain = kb.create_task(db, title="plain", body=stamp, assignee="main-captain")
+    child = kb.create_task(db, title="fix", body=f"{stamp} (inherited from {plain})  ",
+                           assignee="engineering", creator_task_id=plain)
+    tick(db, spawn_fn)
+    assert marks(db, plain) and marks(db, child)
+
+
+def test_invalid_monitor_refs_and_archived_source(db, spawn_fn, monkeypatch):
+    monkeypatch.setattr(kbd, "_memory_pressure_level", lambda: "critical")
+    archived = _card(db, "old", status="archived")
+    excluded = [fix(db, archived)]
+    for ref in ("email:thread:msg", "email:unknown:thread:msg", "slack:X1:msg", "slack:T1:C1:bad:msg"):
+        excluded.append(kb.create_task(db, title="bad", assignee="engineering",
+                                       body=f"[customer-origin] {ref} contact=Jane Doe"))
+    tick(db, spawn_fn)
+    assert not any(marks(db, tid) for tid in excluded)
+
+
 def test_structural_intake_and_lifts(db, spawn_fn, monkeypatch, capsys):
     monkeypatch.setattr(kbd, "_memory_pressure_level", lambda: "critical")
     owner = _card(db, "no header", CAPTAIN, status="review")

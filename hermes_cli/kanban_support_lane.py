@@ -9,11 +9,15 @@ from dataclasses import dataclass
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_urgent_lane as urgent
 
-# Keep an inherited suffix out of the contact even when the named card is missing.
+# Match customer_followup.read_origin's conversation formats, including team-less
+# Slack stamps. Only the final component is the message id.
 _ORIGIN = re.compile(
-    r"^\[customer-origin\] (?:slack|email|gvoice|imessage|sms|linear|linkedin):[^:\s]+:[^:\s]+ "
-    r"contact=([^\r\n]+?)\r?$", re.MULTILINE)
-_PARENT = re.compile(r"(.+) \(inherited from (t_\w+)\)")
+    r"[ \t]*\[customer-origin\][ \t]+(?:"
+    r"slack:(?:[TE][A-Z0-9]+:)?[CDG][A-Z0-9]+(?::\d+\.\d+)?"
+    r"|email:(?:work|personal):[^:\s]+|gvoice:[^:\s]+:[^:\s]+"
+    r"|(?:imessage|sms):[^:\s]+(?::[^:\s]+)*|(?:linear|linkedin):[^:\s]+"
+    r"):[^:\s]+[ \t]+contact=(.+)")
+_PARENT = re.compile(r"(.+)[ \t]\(inherited from (t_[a-zA-Z0-9]+)\)")
 _MAX_FIXES = 2  # One incident can generate dozens of test and fix cards.
 
 
@@ -49,14 +53,14 @@ def _contacts(body):
     """Pasted examples are not provenance, even if their closing fence is missing."""
     fence = ""
     for line in body.splitlines():
-        marker = re.match(r" {0,3}(`{3,}|~{3,})", line)
+        marker = re.match(r"[ \t]*(`{3,}|~{3,})", line)
         if fence:
             if marker and marker[1].startswith(fence) and not line[marker.end():].strip():
                 fence = ""
         elif marker:
             fence = marker[1]
         elif match := _ORIGIN.fullmatch(line):
-            yield match[1]
+            yield match[1].rstrip()
 
 
 def _classify(row, settings):
@@ -68,7 +72,7 @@ def _classify(row, settings):
     for contact in _contacts(row["body"] or ""):
         if "(inherited from" in contact:
             parent = _PARENT.fullmatch(contact)
-            if parent and parent[1].strip():
+            if parent and parent[1].strip() and "(inherited from" not in parent[1]:
                 parents.add(parent[2])
         elif contact.strip() and row["outside"]:
             return True, set()
@@ -113,7 +117,8 @@ def _fill(conn, lane, candidates, active_fixes):
     # One board-local lookup even for a large fan-out, without SQLite's variable limit.
     ids = {tid for _, _, parents in candidates for tid in parents}
     existing = {r[0] for r in conn.execute(
-        "SELECT id FROM tasks WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(list(ids)),)
+        "SELECT id FROM tasks WHERE status != 'archived' AND id IN (SELECT value FROM json_each(?))",
+        (json.dumps(list(ids)),)
     )} if ids else set()
     new = []
     for row, answer, parents in candidates:
