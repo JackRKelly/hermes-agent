@@ -92,8 +92,20 @@ def assert_index_equals_lstat(tree):
 def test_index_holds_the_clones_own_stat_data_and_nothing_was_hashed(repo, rich, monkeypatch):
     advance(repo)
     calls, sources = record_git_calls(monkeypatch), record_clone_sources(monkeypatch)
+    written = []
+    original = restat_mod.restat_file
+
+    def check_written_index(src_index, dst_index, tree):
+        original(src_index, dst_index, tree)
+        # Right after the writer and before ``reset --hard`` can refresh anything: what the
+        # writer produced must already equal the clone's lstat (a plain index copy would not).
+        assert_index_equals_lstat(tree)
+        written.append(tree)
+
+    monkeypatch.setattr(restat_mod, 'restat_file', check_written_index)
     card = add(repo, 'card')
     assert calls, 'the clone path did not run'
+    assert written, 'the index writer did not run'
     assert not ran_mixed(calls)
     assert_index_equals_lstat(card)
     # whole top-level entries, not one clone per file
