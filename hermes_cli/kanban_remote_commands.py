@@ -40,7 +40,7 @@ def _prepare(cfg, machine, task, run, deadline):
         return dict(machine=machine['name'], host=machine['host'], user=machine['user'], cwd=cwd, env=env)
     except subprocess.TimeoutExpired:
         return {'machine': None, 'reason': 'prepare timed out'}
-    except Exception:
+    except Exception:  # health: allow BLE001 -- any helper failure keeps the card on this Mac; the event records it
         return {'machine': None, 'reason': 'prepare failed'}
 
 
