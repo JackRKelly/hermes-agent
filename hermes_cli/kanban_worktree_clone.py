@@ -2,8 +2,8 @@
 
 ``git worktree add`` of a big repository writes every file again (v2: 1.3 GB, 19k files, per card).
 On APFS a file can share its data blocks with another file (``clonefile(2)``), so a new worktree
-is made by cloning the *tracked* files of one clean reference worktree and letting Git move only
-the difference between the reference commit and the card's commit.
+is made by cloning the top-level entries of one clean reference worktree (it holds only tracked
+files) and letting Git move only the difference between the reference commit and the card's commit.
 
 Layout, all inside the repository's common git dir (so ``.worktrees/`` sweepers never see it):
 
@@ -33,6 +33,8 @@ import time
 import uuid
 from pathlib import Path
 from typing import Iterator, Optional
+
+from hermes_cli import git_index_restat as git_restat
 
 logger = logging.getLogger(__name__)
 
@@ -196,30 +198,43 @@ def _ready_commit(git: _Git, refdir: Path) -> Optional[str]:
 def _populate(git: _Git, src: Path, dst: Path) -> None:
     """Fill the empty (``--no-checkout``) worktree *dst* from the clean tree *src*.
 
-    1. clone only the files *src* tracks (never ``node_modules``, ``.env`` or build output);
-    2. ``reset --mixed`` makes the index describe *dst*'s commit and hashes every file once, so the
-       index holds this tree's own inode/ctime data (a shortcut that trusts *src*'s index stats
-       leaves them stale and ``reset --hard`` then rewrites every file, which is the write we avoid);
+    1. ``clonefile`` each top-level entry of *src* once, except ``.git`` and the janitor marker. A
+       directory clone shares everything under it, so this is ~0.5 s for 19k files where one
+       clone per file took 5-12 s. *src* is proven to hold only tracked files (never
+       ``node_modules``, ``.env`` or build output), so only those arrive;
+    2. copy *src*'s index with each entry's stat data replaced by the clone's own ``lstat``
+       (:mod:`hermes_cli.git_index_restat`), so Git has nothing to hash. A plain copy of *src*'s
+       index does not work: it carries *src*'s inodes and ctimes, Git then distrusts every file
+       and ``reset --hard`` rewrites all of them, the write we avoid. An index that module
+       refuses (another version, ``skipHash``, split or sparse index, damage) gets
+       ``reset --mixed`` instead: it hashes every file once, slower and still correct;
     3. ``reset --hard`` rewrites only the files that differ between the two commits, ``clean``
        removes what the newer commit deleted or ignores, and ``status`` must then be empty.
+
+    Known cost: Apple's man page discourages ``clonefile`` on a directory. While one runs, other
+    processes' small writes on the volume wait, at most 0.26 s in three runs (0.02-0.05 s with
+    per-file clones), once per new worktree. ``copyfile(3)``, which Apple suggests, was not
+    measured; it is expected to clone file by file and be slow again.
     """
-    made: set[str] = set()
-    for entry in git(src, "ls-files", "-z", "--stage").split("\0"):
-        if not entry:
-            continue
-        meta, _, name = entry.partition("\t")
-        if meta.split()[0] == _GITLINK_MODE:
-            raise CloneFailed("repository has submodules")
-        parent = os.path.dirname(name)
-        if parent not in made:
-            os.makedirs(dst / parent, exist_ok=True)
-            made.add(parent)
-        _clone_file(str(src / name), str(dst / name))
-    git(dst, "reset", "-q", "--mixed")
+    if any(entry.startswith(_GITLINK_MODE) for entry in git(src, "ls-files", "-z", "--stage").split("\0")):
+        raise CloneFailed("repository has submodules")
+    for entry in os.scandir(src):
+        if entry.name not in (".git", KEEP_FULL_MARKER):
+            _clone_file(entry.path, str(dst / entry.name))
+    try:
+        git_restat.restat_file(_index_path(git, src), _index_path(git, dst), dst)
+    except git_restat.IndexUnsupported as exc:
+        logger.info("index of the reference not reusable (%s); hashing with reset --mixed", exc)
+        git(dst, "reset", "-q", "--mixed")
     git(dst, "reset", "-q", "--hard")
     git(dst, "clean", "-fdxq")
     if not _pristine(git, dst):
         raise CloneFailed("new tree is not clean")
+
+
+def _index_path(git: _Git, tree: Path) -> Path:
+    """The index file of the worktree *tree* (a linked worktree keeps it outside the tree)."""
+    return Path(git(tree, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
 
 
 def _remove_tree(root: Path, path: Path, git: Optional[_Git] = None) -> None:
