@@ -373,14 +373,18 @@ def ready_reservation(conn, review_rows, spawn_budget, per_profile_cap, per_prof
 class RowBudget:
     """Share host/memory slots across all rows but spend CPU slots only on routine starts."""
 
-    def __init__(self, conn, board, rows, fast, budget, cpu: CpuTick | None, policy, running):
+    def __init__(
+        self, conn: sqlite3.Connection, board: str | None, rows: list[sqlite3.Row],
+        fast: FastLaneOutcome, budget: int | None, cpu: CpuTick | None,
+        per_profile_cap: ProfileCapPolicy | None, per_profile_running: dict[str, int],
+    ) -> None:
         from hermes_cli import kanban_db_dispatch as kbd
 
         self.total = budget
         self.fast = fast
         self.spawned = self.ready_spawned = 0
         reviews = [r for r in rows if r["status"] == "review"]
-        self.ready = ready_reservation(conn, reviews, budget, policy, running)
+        self.ready = ready_reservation(conn, reviews, budget, per_profile_cap, per_profile_running)
         self.cpu = cpu
         self.routine = None
         self.routine_ready = None
@@ -389,9 +393,9 @@ class RowBudget:
             count = kbd.count_running_tasks(conn) + kbd.count_running_tasks_other_boards(board)
             self.routine = cpu.allowance(count)
             # Keep the review reservation even when CPU alone shrinks an unbounded budget.
-            self.routine_ready = ready_reservation(conn, reviews, self.routine, policy, running)
+            self.routine_ready = ready_reservation(conn, reviews, self.routine, per_profile_cap, per_profile_running)
 
-    def held(self, row, result: DispatchResult) -> bool:
+    def held(self, row: sqlite3.Row, result: DispatchResult) -> bool:
         """Respect the existing budget even for fast-lane spillover."""
         ready = row["status"] == "ready"
         if ((self.total is not None and self.spawned >= self.total)
@@ -407,7 +411,7 @@ class RowBudget:
             return True
         return False
 
-    def started(self, row) -> None:
+    def started(self, row: sqlite3.Row) -> None:
         """Refusals and failed claims never consume a start."""
         self.spawned += 1
         self.ready_spawned += int(row["status"] == "ready")

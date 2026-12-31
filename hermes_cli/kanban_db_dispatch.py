@@ -152,7 +152,7 @@ class DispatchResult:
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
     idle_reclaimed: list[str] = field(default_factory=list)  # kanban_db_idle: no progress past the grace
-    held_cap: int = 0  # rows the tick's budget held back (health snapshot, CLI held-back line)
+    held_cap: int = 0  # Ready rows for legacy caps; CPU holds include reviews so review-only stalls show up.
     held_limit: Optional[HeldByLimit] = None
     """Which limit set this tick's spawn budget when it left rows unspawned: the host
     total cap, a ``--max``/``kanban.max_spawn`` bound, or CPU/memory pressure. Set whenever a
@@ -2030,6 +2030,7 @@ def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
     """Classify system memory pressure: ok/elevated/critical/unknown.
 
     Linux uses the ledger classifier; macOS reports pressure directly, not free bytes.
+    Unknown pressure never restricts dispatch.
     """
     if sample is None:
         sample = _system_memory_sample()

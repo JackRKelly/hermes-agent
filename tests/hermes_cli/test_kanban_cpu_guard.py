@@ -7,6 +7,7 @@ import psutil
 import pytest
 
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_health as health
 from hermes_cli import kanban_urgent_lane as urgent
 from hermes_cli.kanban_cpu_guard import CpuGuard, CpuPolicy, CpuTick
 from hermes_cli.kanban_db_dispatch_caps import parse_fast_lane
@@ -20,13 +21,37 @@ POLICY = CpuPolicy(15, 20, 5, 8)
 LOG = logging.getLogger(__name__)
 
 
-@pytest.mark.parametrize("idle,running,limit", [(20, 8, None), (19.99, 8, 1), (15, 8, 1), (14.99, 8, 0), (0, 7, 1)])
+@pytest.mark.parametrize("idle,running,limit", [
+    (20, 8, None), (19.99, 8, 1), (15, 8, 1), (14.99, 8, 0), (14.99, 7, 1), (0, 7, 1),
+])
 def test_idle_edges(monkeypatch, idle, running, limit):
     guard = CpuGuard()
     monkeypatch.setattr(psutil, "cpu_times", Mock(side_effect=[Times(0, 0), Times(100 - idle, idle)]))
     assert guard.begin(vars(POLICY), 0, LOG) is None
     tick = guard.begin(vars(POLICY), 60, LOG)
     assert (tick.allowance(running) if tick else None) == limit
+
+
+@pytest.mark.parametrize("second", [
+    pytest.param(Times(80, 20), id="total-backwards"),
+    pytest.param(Times(190, 19), id="idle-backwards"),
+    pytest.param(Times(90, 20), id="equal-totals"),
+])
+def test_invalid_counter_delta_never_limits(monkeypatch, second):
+    guard = CpuGuard()
+    monkeypatch.setattr(psutil, "cpu_times", Mock(side_effect=[Times(90, 20), second]))
+    assert guard.begin(vars(POLICY), 0, LOG) is None
+    assert guard.begin(vars(POLICY), 60, LOG) is None
+
+
+def test_gap_beyond_window_requires_a_fresh_minute(monkeypatch):
+    guard = CpuGuard()
+    readings = [Times(0, 0), Times(100, 0), Times(153, 6), Times(154, 6)]
+    monkeypatch.setattr(psutil, "cpu_times", Mock(side_effect=readings))
+    for now in (0, 301, 360):
+        assert guard.begin(vars(POLICY), now, LOG) is None
+    tick = guard.begin(vars(POLICY), 361, LOG)
+    assert tick is not None and tick.idle == 10
 
 
 def test_window_and_fail_open(monkeypatch, caplog):
@@ -65,6 +90,7 @@ def test_urgent_and_support_pass_cpu_hold(db, spawn_fn, spawns, monkeypatch, spi
     assert spawns == [answer, marked]
     assert bool(result.fast_lane_spawned) is not spill
     assert result.held_limit == "cpu" and result.held_cap == 2
+    assert health.describe_suppression([result]) == "cpu_pressure=2"
     lines, counts = _held_back_report(result)
     assert "CPU pressure" in lines[0] and counts["cpu"] == 2
 
