@@ -2138,6 +2138,7 @@ def _dispatch_lane_task(
     per_profile_cap: Optional[_kcaps.ProfileCapPolicy],
     per_profile_running: dict[str, int],
     disk: Optional[_kbdg.DiskSnapshot] = None,
+    soft_hold_ok: bool = False,
     claims_stopped: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
@@ -2171,7 +2172,8 @@ def _dispatch_lane_task(
                         or last["payload"] != _kb._json_or_null({"assignee": assignee})):
                     _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
         return False
-    if _kbcaps.lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, per_profile_running, disk):
+    if _kbcaps.lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, per_profile_running, disk,
+                         soft_hold_ok):
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2409,7 +2411,7 @@ def _dispatch_once_locked(
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running, disk=disk,
         claims_stopped=claims_stopped,
     )
-    fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs)
+    fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs, max_spawn, max_in_progress)
     may_spawn, spawn_budget = _kbcaps.tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
@@ -2423,12 +2425,7 @@ def _dispatch_once_locked(
 
     # Review rows are pre-enumerated so the reservation below can hold one shared slot for them when an EQUAL/higher-priority ready backlog would eat it all.
     review_rows = [r for r in rows if r["status"] == "review"]
-    ready_budget = spawn_budget
-    if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
-        conn, review_rows,
-        per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
-    ):
-        ready_budget = max(spawn_budget - 1, 0)
+    ready_budget = _kbcaps.ready_reservation(conn, review_rows, spawn_budget, per_profile_cap, per_profile_running)
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = ready_spawned = 0
     for row in rows:
@@ -2442,7 +2439,8 @@ def _dispatch_once_locked(
             elif _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
                 spawned += 1
             continue
-        if ((ready_budget is not None and ready_spawned >= ready_budget)
+        # An urgent card the lane left standing is never held back by the review reservation.
+        if ((ready_budget is not None and ready_spawned >= ready_budget and row["id"] not in fast.urgent)
                 or (spawn_budget is not None and spawned >= spawn_budget)):
             # Ready rows the tick's budget held back: the ready reservation or the shared budget.
             result.held_cap += 1

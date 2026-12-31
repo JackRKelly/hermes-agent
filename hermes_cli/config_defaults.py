@@ -1926,7 +1926,9 @@ DEFAULT_CONFIG = {
         # Fast lane: ready cards whose created_by is listed (e.g. email reply drafts) spawn past
         # max_in_progress / max_spawn / the per-profile cap, at most max_running at once on the
         # board. Keyed on creator, never priority. Memory pressure still applies. [] = off.
-        "fast_lane": {"created_by": [], "max_running": 2},
+        # urgent.max_running: cards Jack marked urgent (`hermes kanban urgent`) may also pass their
+        # profile's limit, that many at once; they still count toward the totals. 0 = off.
+        "fast_lane": {"created_by": [], "max_running": 2, "urgent": {"max_running": 0}},
         # Disk guard (GB free): hold heavy cards below heavy_min, every card below all_min; ENOSPC
         # never counts against a card. See the kanban docs, "Disk guard".
         "disk_guard": {"enabled": True, "heavy_min_free_gb": 40, "all_min_free_gb": 20, "resume_margin_gb": 5,

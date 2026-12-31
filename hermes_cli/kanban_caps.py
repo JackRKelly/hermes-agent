@@ -621,9 +621,24 @@ def caps_snapshot() -> dict[str, Any]:
     lanes = lane_counts()
     return {
         **summary,
+        "urgent_lane": _urgent_lane_line(summary, policy),
         "running_total": sum(lane["running"] for lane in lanes.values()),
         "lanes": {name: {**lane, "cap": policy.limit(name)} for name, lane in sorted(lanes.items())},
     }
+
+
+def _urgent_lane_line(summary: Mapping[str, Any], policy: ProfileCapPolicy) -> str:
+    """The urgent lane's use on the current board, or ``""`` when ``kanban.fast_lane.urgent`` is off."""
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_db_dispatch_caps import parse_fast_lane
+    from hermes_cli.kanban_urgent_lane import caps_line
+
+    _, section = _dispatcher_kanban_section(summary["live"])
+    fast = parse_fast_lane((section or {}).get("fast_lane"))
+    if fast is None or not fast.urgent:
+        return ""
+    with kbc.connect_closing() as conn:
+        return caps_line(conn, fast.urgent, policy)
 
 
 def _print_snapshot(snap: dict[str, Any]) -> None:
@@ -644,6 +659,8 @@ def _print_snapshot(snap: dict[str, Any]) -> None:
         print(f"  live        {KanbanCaps.from_dict(live).label()} (applied {applied}; {state})")
     total = snap["effective_total"]
     print(f"  running     {snap['running_total']}/{total if total is not None else 'uncapped'} host-wide")
+    if snap.get("urgent_lane"):
+        print(f"  {snap['urgent_lane']}")
     if snap["lanes"]:
         width = max(len(name) for name in snap["lanes"])
         print(f"\n  {'lane'.ljust(width)}  running  ready  cap")
