@@ -21,6 +21,22 @@ from tests.gateway.test_holder_lock import _start_holder
 from tests.waiting import async_wait_until
 
 
+class _ThreadSet(set):
+    """A set that records which thread added to or discarded from it."""
+
+    def __init__(self, data, name, log):
+        super().__init__(data)
+        self._name, self._log = name, log
+
+    def add(self, item):
+        self._log.append((self._name, threading.get_ident()))
+        super().add(item)
+
+    def discard(self, item):
+        self._log.append((self._name, threading.get_ident()))
+        super().discard(item)
+
+
 class _ThreadLog(dict):
     """A dict that records which thread wrote to it."""
 
@@ -63,6 +79,7 @@ def _record(monkeypatch, authority, ref, order, writes):
     real_plan, real_publish = recovery.plan_local_restore, mutations._publish_boundary_entry
 
     def plan(auth, sid):
+        order.append(("plan", threading.get_ident()))  # the plan reads ``authority.sessions``: loop only
         inner = real_plan(auth, sid)
         step, apply = inner.store_step, inner.apply
 
@@ -85,6 +102,7 @@ def _record(monkeypatch, authority, ref, order, writes):
     monkeypatch.setattr(mutations, "_publish_boundary_entry", publish)
     authority.runner._evict_cached_agent = lambda route: order.append(("evict", threading.get_ident()))
     authority.sessions = _ThreadLog(authority.sessions, "sessions", writes)
+    authority.retired_local = _ThreadSet(authority.retired_local, "retired_local", writes)
     adapter = recovery.local_adapter(authority)
     adapter.policies = _ThreadLog(adapter.policies, "policies", writes)
     real_register = adapter.register_source
@@ -146,9 +164,10 @@ async def test_a_live_boundary_restores_off_loop_and_applies_on_the_loop(tmp_pat
 
     # Restore (lock step in a worker, apply on the loop), the eviction, the entry publish, and only
     # then the event: a subscriber never sees ``session.updated`` before the route moved.
-    assert [name for name, _ in order] == ["store_step", "apply", "evict", "publish_entry", "session.updated"]
+    assert [name for name, _ in order] == ["plan", "store_step", "apply", "evict", "publish_entry", "session.updated"]
     threads = dict(order)
     assert threads["store_step"] != loop_thread and threads["publish_entry"] != loop_thread
+    assert threads["plan"] == loop_thread  # off the loop it would iterate ``authority.sessions`` under the loop
     assert threads["apply"] == threads["evict"] == threads["session.updated"] == loop_thread
     assert {thread for _, thread in writes} <= {loop_thread}
     with store._lock:
@@ -166,10 +185,10 @@ async def test_a_cold_branch_restores_off_loop_and_changes_loop_state_on_the_loo
     await _while_held(store, monkeypatch, lambda: _project_session_boundary(
         authority, SessionRef(authority.profile_id, "parent"), "branch", {"branched_session_id": ref.session_id}))
 
-    assert [name for name, _ in order] == ["store_step", "apply"]
-    assert dict(order)["store_step"] != loop_thread
+    assert [name for name, _ in order] == ["plan", "store_step", "apply"]
+    assert dict(order)["store_step"] != loop_thread and dict(order)["plan"] == loop_thread
     # Every in-memory change landed, each one on the loop thread.
-    assert {name for name, _ in writes} == {"sessions", "policies", "register_source"}
+    assert {name for name, _ in writes} == {"sessions", "retired_local", "policies", "register_source"}
     assert {thread for _, thread in writes} == {loop_thread}
     assert ref.session_id in authority.sessions
 
@@ -196,3 +215,31 @@ async def test_a_refused_restore_surfaces_and_leaves_nothing_half_applied(tmp_pa
     assert raised.value.reason == "admission_conflict"
     assert dict(authority.sessions) == before  # no live session adopted, none dropped
     assert not store._lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_a_branch_with_an_adoptable_compression_schedules_it_instead_of_committing_inline(
+        tmp_path, monkeypatch):
+    """The plan runs on the loop, so a due compression catch-up goes to a tracked worker and this
+    restore is refused for now (``_CatchUpPending``). Planned off the loop it would commit inline."""
+    import hermes_state_local_lineage
+    import gateway.session_local_adoption as adoption
+    from gateway.session_local_recovery import _CatchUpPending
+    from gateway.session_mutations import _project_session_boundary
+
+    authority, store, ref = await _authority(tmp_path, monkeypatch)
+    authority.sessions.pop(ref.session_id)
+    scheduled, inline = [], []
+    monkeypatch.setattr(hermes_state_local_lineage, "adoptable_compression", lambda conn, receipt: object())
+    monkeypatch.setattr(hermes_state_local_lineage, "adopt_untracked_compression",
+                        lambda *a, **kw: inline.append(threading.get_ident()))
+    monkeypatch.setattr(adoption, "schedule_adoption",
+                        lambda auth, sid, receipt: scheduled.append((sid, threading.get_ident())))
+
+    with pytest.raises(_CatchUpPending):
+        await _project_session_boundary(authority, SessionRef(authority.profile_id, "parent"), "branch",
+                                        {"branched_session_id": ref.session_id})
+
+    assert scheduled == [(ref.session_id, threading.get_ident())]
+    assert inline == []
+    assert ref.session_id not in authority.sessions
