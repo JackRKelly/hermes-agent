@@ -326,7 +326,10 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
             except Exception:  # health: allow BLE001 -- the move is committed: it must still publish
                 logger.warning('Session %s moved without dropping its terminal environment', ref.session_id,
                                exc_info=True)
-        _project_committed(authority, ref, operation, result)
+        if operation in _BOUNDARY_OPERATIONS:
+            await _project_session_boundary(authority, ref, operation, result)
+        else:
+            _project_committed(authority, ref, operation, result)
     if live is not None:
         if operation == 'rewind' and owns_projection:
             authority.runner._evict_cached_agent(live.route)
@@ -334,6 +337,39 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
             live.event_stream.publish(ref.session_id, result, event_type='session.updated')
             from gateway.session_local_mcp import announce_tools_changed
             announce_tools_changed(live, ref.session_id, result)
+
+
+# Operations whose projection takes ``SessionStore._lock`` (a worker holds it across state.db writes,
+# up to the 20 s write patience). The receipt is already committed, so the projection must wait for
+# it: on the loop that wait is capped at 5 s and a ``LoopLockTimeout`` would leave the route on the
+# old session and skip the ``session.updated`` event.
+_BOUNDARY_OPERATIONS = frozenset({'branch', 'reset', 'compress'})
+
+
+async def _project_session_boundary(authority, ref, operation, result):
+    """``_project_committed`` for branch, reset and compress: the store-lock steps run in a worker,
+    in the original order (restore, evict the agent on the loop, publish the prepared entry)."""
+    from gateway.session_local_recovery import restore_local_session
+    if operation == 'branch':
+        await asyncio.to_thread(restore_local_session, authority, result['branched_session_id'])
+        return
+    await asyncio.to_thread(restore_local_session, authority, ref.session_id)
+    # A session boundary, not a resource evict: memory providers get on_session_end first.
+    evict = getattr(authority.runner, '_evict_cached_agent_at_boundary', None) or authority.runner._evict_cached_agent
+    evict(authority.sessions[ref.session_id].route)
+    await asyncio.to_thread(_publish_boundary_entry, authority, ref)
+
+
+def _publish_boundary_entry(authority, ref):
+    """Publish the prepared entry, not just its target ID, so fresh-reset and per-session counters
+    match cold recovery in this process too."""
+    from hermes_state_local import local_receipt
+    from gateway.session import SessionEntry
+    store = authority.runner.session_store
+    with store._lock:
+        entry = SessionEntry.from_dict(local_receipt(authority.db, ref.session_id)['entry'])
+        entry.origin = authority.sessions[ref.session_id].source
+        store._entries[entry.session_key] = entry
 
 
 def _project_committed(authority, ref, operation, result):
@@ -357,24 +393,6 @@ def _project_committed(authority, ref, operation, result):
         from gateway.session_local import local_session_info
         authority.sessions[ref.session_id].event_stream.publish(
             ref.session_id, local_session_info(authority, ref), event_type='session.info')
-    if operation == 'branch':
-        from gateway.session_local_recovery import restore_local_session
-        restore_local_session(authority, result['branched_session_id'])
-    if operation in {'reset', 'compress'}:
-        from gateway.session_local_recovery import restore_local_session
-        restore_local_session(authority, ref.session_id)
-        # A session boundary, not a resource evict: memory providers get on_session_end first.
-        evict = getattr(authority.runner, '_evict_cached_agent_at_boundary', None) or authority.runner._evict_cached_agent
-        evict(authority.sessions[ref.session_id].route)
-        # Publish the prepared entry, not just its target ID, so fresh-reset and
-        # per-session counters match cold recovery in this process too.
-        from hermes_state_local import local_receipt
-        from gateway.session import SessionEntry
-        store = authority.runner.session_store
-        with store._lock:
-            entry = SessionEntry.from_dict(local_receipt(authority.db, ref.session_id)['entry'])
-            entry.origin = authority.sessions[ref.session_id].source
-            store._entries[entry.session_key] = entry
     if operation == 'delete':
         # Repeat local retirement on an exact retry too: publication may have
         # failed after the transaction committed. Never repeat the event.
