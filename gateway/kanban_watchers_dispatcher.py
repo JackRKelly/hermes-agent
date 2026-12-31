@@ -136,8 +136,9 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
     from hermes_cli.kanban_db_dispatch_caps import parse_fast_lane
     fast_lane = parse_fast_lane(kanban_cfg.get("fast_lane"))
     if fast_lane is not None:
-        logger.info("kanban dispatcher: fast_lane created_by=%s max_running=%d approved_sends=%d urgent=%d",
-                    list(fast_lane.created_by), fast_lane.max_running, fast_lane.approved_sends, fast_lane.urgent)
+        logger.info("kanban dispatcher: fast_lane created_by=%s max_running=%d approved_sends=%d urgent=%d support=%d",
+                    list(fast_lane.created_by), fast_lane.max_running, fast_lane.approved_sends, fast_lane.urgent,
+                    fast_lane.support.max_running if fast_lane.support else 0)
 
     # Holds spawns while the disk is nearly full; on unless kanban.disk_guard.enabled is false.
     from hermes_cli.kanban_disk_guard import parse_disk_guard
