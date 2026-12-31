@@ -18,6 +18,8 @@ Nothing is stored: how many urgent cards run past their limit is worked out from
 from __future__ import annotations
 
 import sqlite3
+from collections import Counter
+from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional
 
 from hermes_cli import kanban_db as kb
@@ -48,7 +50,20 @@ def current_mark(events) -> Optional[dict[str, Any]]:
 def print_mark(events, fmt_ts: Callable[[int], str]) -> None:
     """``hermes kanban show``'s line for a card marked urgent; prints nothing for any other."""
     if (mark := current_mark(events)) is not None:
-        print(f"  Urgent for Jack since {fmt_ts(mark['at'])}: {mark.get('words', '')} ({mark.get('source', '')})")
+        label = "Urgent (support rule)" if mark.get("rule") == "support" else "Urgent for Jack"
+        print(f"  {label} since {fmt_ts(mark['at'])}: {mark.get('words', '')} ({mark.get('source', '')})")
+
+
+def valid_evidence(words, source) -> bool:
+    """Use the CLI's source format for both hand marks and standing instructions."""
+    parts = source.strip().split(":") if isinstance(source, str) else []
+    return bool(isinstance(words, str) and words.strip() and len(parts) >= 4 and parts[0] and parts[-1])
+
+
+def append_mark(conn, task_id, payload):
+    """Write the event and priority together inside the caller's validation transaction."""
+    kb._append_event(conn, task_id, MARK, payload)
+    conn.execute("UPDATE tasks SET priority = MAX(priority, ?) WHERE id = ?", (URGENT_PRIORITY, task_id))
 
 
 def set_mark(conn: sqlite3.Connection, task_id: str, *, words: str, source: str, by: str) -> str:
@@ -61,8 +76,7 @@ def set_mark(conn: sqlite3.Connection, task_id: str, *, words: str, source: str,
         mark = current_mark(kb.list_events(conn, task_id))
         if mark is not None and mark.get("source") == source:
             return "unchanged"
-        kb._append_event(conn, task_id, MARK, {"words": words, "source": source, "by": by})
-        conn.execute("UPDATE tasks SET priority = MAX(priority, ?) WHERE id = ?", (URGENT_PRIORITY, task_id))
+        append_mark(conn, task_id, {"words": words, "source": source, "by": by})
     return "marked"
 
 
@@ -98,11 +112,11 @@ def _waiting(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         "ORDER BY t.priority DESC, t.created_at ASC, t.rowid ASC", _lane_status()).fetchall()
 
 
-def running_urgent(conn: sqlite3.Connection) -> dict[str, int]:
-    """Urgent cards running now, per assignee."""
-    return {row["assignee"]: int(row["n"]) for row in conn.execute(
-        "SELECT t.assignee, COUNT(*) AS n FROM tasks t WHERE t.status = 'running' AND t.assignee IS NOT NULL "
-        f"AND {_IS_URGENT} GROUP BY t.assignee")}
+def running_urgent(conn: sqlite3.Connection, exclude=()) -> Counter:
+    """Filter by ID: simulated support starts are not in the database to subtract."""
+    rows = conn.execute("SELECT t.id, t.assignee FROM tasks t WHERE t.status = 'running' "
+                        f"AND t.assignee IS NOT NULL AND {_IS_URGENT}")
+    return Counter(row["assignee"] for row in rows if row["id"] not in exclude)
 
 
 def over_limit(urgent: Mapping[str, int], running: Mapping[str, int], limit: Callable[[str], Optional[int]]) -> int:
@@ -120,64 +134,122 @@ def over_limit(urgent: Mapping[str, int], running: Mapping[str, int], limit: Cal
     return used
 
 
-def caps_line(conn: sqlite3.Connection, max_running: int, policy: Any) -> str:
-    """The one line ``hermes kanban caps`` prints for the lane (empty when the lane is off)."""
+@dataclass
+class Lane:
+    """One tick's waiting cards and running counts, including simulated starts in a dry run."""
+
+    maximum: int
+    support: bool = False
+    rows: list[sqlite3.Row] = field(default_factory=list)
+    answers: set[str] = field(default_factory=set)
+    owned: set[str] = field(default_factory=set)
+    running: Counter = field(default_factory=Counter)
+    answer_runs: Counter = field(default_factory=Counter)
+    statuses: tuple[str, ...] = ()
+    # Shared by both lanes: True for support, False for manual, oldest claim first.
+    order: dict[str, list[bool]] = field(default_factory=dict)
+
+    def record_order(self, marked_runs):
+        """Reconstruct claim order each tick; creation times need not match start order."""
+        for row in sorted(marked_runs, key=lambda r: r["current_run_id"] or 0):
+            self.order.setdefault(row["assignee"], []).append(row["id"] in self.owned)
+
+    def include(self, row, answer):
+        """A mark survives disabled review dispatch, but cannot start a review then."""
+        self.owned.add(row["id"])
+        if answer:
+            self.answers.add(row["id"])
+        if row["status"] == "running":
+            self.started(row)
+        elif row["status"] in self.statuses and row["claim_lock"] is None:
+            self.rows.append(row)
+
+    def started(self, row):
+        """Charge only successful starts."""
+        self.running[row["assignee"]] += 1
+        if row["id"] in self.answers:
+            self.answer_runs[row["assignee"]] += 1
+
+    def used(self, counts, limit, room):
+        """An answer beyond both limits costs one slot, not two; fixes never cover total excess."""
+        # Older claims occupy ordinary capacity first. Remove only the other lane's
+        # overflow: subtracting all its runs would manufacture free profile slots.
+        counts = Counter(counts)
+        for who, owners in self.order.items():
+            cap = limit(who)
+            if cap is not None and counts[who] > cap:
+                counts[who] -= owners[-(counts[who] - cap):].count(not self.support)
+        profiles = over_limit(self.running, counts, limit)
+        total = min(sum(self.answer_runs.values()), max(0, -(room or 0)))
+        return profiles + max(0, total - over_limit(self.answer_runs, counts, limit))
+
+    def admits(self, row, counts, limit, room):
+        """Ordinary headroom is free. Reserve the last support bypass for an answer."""
+        answer = row["id"] in self.answers
+        full = room is not None and room <= 0
+        if full and not answer:
+            return False
+        who = row["assignee"]
+        cap = limit(who)
+        if not full and (cap is None or counts.get(who, 0) < cap):
+            return True
+        reserve = int(self.support and not answer)
+        return self.used(counts, limit, room) < self.maximum - reserve
+
+
+def manual_lane(conn, maximum, support):
+    """Exclude support-owned cards while sharing the tick's claim order."""
+    lane = Lane(maximum, order=support.order)
+    lane.rows = [row for row in _waiting(conn) if row["id"] not in support.owned]
+    lane.running = running_urgent(conn, support.owned)
+    return lane
+
+
+def caps_line(conn, max_running: int, policy: Any, support=None) -> str:
+    """Report only the slots belonging to Jack's lane."""
     if not max_running:
         return ""
+    support = support or Lane(0)
     running = {row["assignee"]: int(row["n"]) for row in conn.execute(
         "SELECT assignee, COUNT(*) AS n FROM tasks WHERE status = 'running' AND assignee IS NOT NULL "
         "GROUP BY assignee")}
-    urgent = running_urgent(conn)
-    used = over_limit(urgent, running, policy.limit)
-    return (f"urgent lane  {used}/{max_running} past a profile limit; {len(_waiting(conn))} waiting, "
-            f"{sum(urgent.values())} running")
+    lane = manual_lane(conn, max_running, support)
+    used = lane.used(running, policy.limit, None)
+    return (f"urgent lane  {used}/{max_running} past a profile limit; {len(lane.rows)} waiting, "
+            f"{sum(lane.running.values())} running")
 
 
-def dispatch(conn, max_running: int, result, kwargs, room: Optional[Callable[[], Optional[int]]] = None):
-    """Start waiting urgent cards past their profile's limit, never past the totals.
-
-    ``max_running`` bounds the urgent cards running beyond their profile's limit, not the urgent
-    cards running: one inside its limit takes no lane slot. Cards the lane does not start come back
-    in ``first`` so the normal loop tries them before everything else, and in ``urgent`` so the
-    review reservation does not hold them back.
-    """
+def dispatch(conn, lane, result, kwargs, room, previous):
+    """Run either urgent queue through the normal claim, excluding earlier attempts."""
     from hermes_cli import kanban_db_dispatch as kbd
     from hermes_cli.kanban_db_dispatch_caps import FastLaneOutcome
 
-    rows = _waiting(conn)
+    rows = [r for r in lane.rows if r["id"] not in previous.tried]
     if not rows:
         return FastLaneOutcome()
-    ids = tuple(row["id"] for row in rows)
-    pressure = kbd._memory_pressure_level()
-    if pressure == "critical":
-        kbd._kb._log.warning("kanban dispatch: memory pressure is critical; %d urgent card(s) wait", len(rows))
-        return FastLaneOutcome(pressure=pressure, first=ids, urgent=frozenset(ids))
-    slots = room() if room is not None else None  # None = no total caps this tick
-    if pressure == "elevated":
-        # One new worker per tick in total, and the earlier lanes may have used it.
-        slots = min(1 - len(result.fast_lane_spawned), slots if slots is not None else 1)
-    counts: dict[str, int] = kwargs["per_profile_running"]
+    pressure = previous.pressure if previous.pressure in ("critical", "elevated") else kbd._memory_pressure_level()
+    slots = room()
+    if slots is not None and kwargs["dry_run"]:
+        slots -= len(result.fast_lane_spawned)
+    counts = kwargs["per_profile_running"]
     policy = kwargs["per_profile_cap"]
     limit = policy.limit if policy is not None else (lambda _who: None)
-    urgent = running_urgent(conn)
-    tried: list[str] = []
+    tried = set()
     for row in rows:
-        if slots is not None and slots <= 0:
+        if pressure == "critical" or (pressure == "elevated" and result.fast_lane_spawned):
             break
         who = row["assignee"]
-        if not who:  # unassigned: the normal loop applies the default assignee
+        if not who or not lane.admits(row, counts, limit, slots):
             continue
-        cap = limit(who)
-        if cap is not None and counts.get(who, 0) >= cap and over_limit(urgent, counts, limit) >= max_running:
-            continue  # the lane is full: it waits, still first
-        tried.append(row["id"])
+        tried.add(row["id"])
         if kbd._dispatch_lane_task(conn, row, who, result, lane=row["status"], soft_hold_ok=True,
                                    **{**kwargs, "per_profile_cap": None}):
             if slots is not None:
                 slots -= 1
             counts[who] = counts.get(who, 0) + 1
-            urgent[who] = urgent.get(who, 0) + 1
+            lane.started(row)
+            lane.order.setdefault(who, []).append(lane.support)
             result.fast_lane_spawned.append(row["id"])
-    left = tuple(i for i in ids if i not in tried)
-    return FastLaneOutcome(tried=frozenset(tried), pressure=pressure if pressure == "elevated" else None,
+    left = tuple(r["id"] for r in rows if r["id"] not in tried)
+    return FastLaneOutcome(tried=frozenset(tried), pressure=pressure if pressure in ("critical", "elevated") else None,
                            first=left, urgent=frozenset(left))

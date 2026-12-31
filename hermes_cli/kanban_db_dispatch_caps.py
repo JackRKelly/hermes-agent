@@ -23,6 +23,7 @@ _log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_caps import ProfileCapPolicy
+    from hermes_cli.kanban_support_lane import SupportSettings
     from hermes_cli.kanban_db_dispatch import DispatchResult, HeldByLimit
 
 # Used when ``kanban.fast_lane.max_running`` is absent or not a positive integer.
@@ -31,7 +32,7 @@ DEFAULT_FAST_LANE_MAX_RUNNING = 2
 
 @dataclass(frozen=True)
 class FastLaneSettings:
-    """Parsed ``kanban.fast_lane``; built when ``created_by``, ``approved_sends`` or ``urgent`` is set."""
+    """Parsed ``kanban.fast_lane``; built when any of the independent lanes is enabled."""
 
     created_by: tuple[str, ...]
     """``tasks.created_by`` values whose ready cards may spawn beyond the caps."""
@@ -43,6 +44,7 @@ class FastLaneSettings:
     """Slots for cards whose send Jack approved (``fast_lane.approved_sends.max_running``); 0 = off."""
     urgent: int = 0
     """Slots past a profile's limit for cards Jack marked urgent (``fast_lane.urgent.max_running``); 0 = off."""
+    support: Optional[SupportSettings] = None
 
 
 def parse_fast_lane(raw: Any) -> Optional[FastLaneSettings]:
@@ -69,11 +71,13 @@ def parse_fast_lane(raw: Any) -> Optional[FastLaneSettings]:
     # Same rule as approved_sends: a block without max_running is one slot, an explicit 0 is off.
     urgent = (1 if "max_running" not in urgent_raw else (kbd._positive_int(urgent_raw["max_running"]) or 0)
               ) if isinstance(urgent_raw, dict) else 0
-    if not created_by and not approved and not urgent:
+    from hermes_cli.kanban_support_lane import parse
+    support = parse(raw.get("support"))
+    if not (created_by or approved or urgent or support):
         return None
     return FastLaneSettings(
         created_by=created_by, reply_only=raw.get("reply_only") is True, approved_sends=approved, urgent=urgent,
-        max_running=kbd._positive_int(raw.get("max_running"), DEFAULT_FAST_LANE_MAX_RUNNING),
+        max_running=kbd._positive_int(raw.get("max_running"), DEFAULT_FAST_LANE_MAX_RUNNING), support=support,
     )
 
 
@@ -148,12 +152,16 @@ def _fast_lane_rows_sql(settings: FastLaneSettings) -> str:
     card that the normal loop spawned never holds a fast-lane slot.
     """
     marks = ",".join("?" for _ in settings.created_by)
-    return (
-        f"t.created_by IN ({marks}) AND EXISTS (SELECT 1 FROM task_events e "
-        "WHERE e.task_id = t.id AND e.kind = 'created' AND json_valid(e.payload) "
-        "AND json_extract(e.payload, '$.creator_task_id') IS NULL "
-        "AND json_extract(e.payload, '$.worker_lineage') IS NULL)"
-    )
+    return f"t.created_by IN ({marks}) AND {OUTSIDE_FLEET}"
+
+
+# Shared with plain customer origins: a creator name alone is not provenance.
+OUTSIDE_FLEET = (
+    "EXISTS (SELECT 1 FROM task_events e "
+    "WHERE e.task_id = t.id AND e.kind = 'created' AND json_valid(e.payload) "
+    "AND json_extract(e.payload, '$.creator_task_id') IS NULL "
+    "AND json_extract(e.payload, '$.worker_lineage') IS NULL)"
+)
 
 
 @dataclass(frozen=True)
@@ -191,12 +199,7 @@ def run_fast_lane(
     max_spawn: Optional[int] = None,
     max_in_progress: Optional[int] = None,
 ) -> FastLaneOutcome:
-    """The reserved lanes: ``created_by`` cards, approved sends, then urgent cards (each counts the
-    earlier lanes' spawns against elevated memory pressure's one worker per tick).
-
-    ``max_spawn`` / ``max_in_progress`` are the board's totals (``None`` = uncapped); only the urgent
-    lane honours them, counting the free room under the tighter one.
-    """
+    """Replies, approved sends, support, then manual urgency share one memory budget."""
     if settings is None:
         return FastLaneOutcome()
     outcome = _run_created_by_lane(conn, result, settings, lane_kwargs) if settings.created_by else FastLaneOutcome()
@@ -205,17 +208,39 @@ def run_fast_lane(
         sends = dispatch(conn, settings.approved_sends, result, lane_kwargs)
         outcome = FastLaneOutcome(tried=outcome.tried | sends.tried, pressure=outcome.pressure or sends.pressure,
                                   first=sends.first)
-    if not settings.urgent:
+    if not (settings.support or settings.urgent):
         return outcome
-    from hermes_cli.kanban_urgent_lane import dispatch as dispatch_urgent
-    try:
-        urgent = dispatch_urgent(conn, settings.urgent, result, lane_kwargs, lambda: free_room(
-            conn, max_spawn=max_spawn, max_in_progress=max_in_progress, board=lane_kwargs["board"]))
-    except Exception:  # health: allow BLE001 -- an opt-in speed-up must never stop normal dispatch for the board
-        _log.exception("kanban dispatch: urgent lane failed; normal dispatch continues")
-        return outcome
-    return FastLaneOutcome(tried=outcome.tried | urgent.tried, pressure=outcome.pressure or urgent.pressure,
-                           first=urgent.first + outcome.first, urgent=urgent.urgent)
+    from hermes_cli import kanban_urgent_lane as urgent
+
+    def room():
+        return free_room(conn, max_spawn=max_spawn, max_in_progress=max_in_progress, board=lane_kwargs["board"])
+
+    support = urgent.Lane(0)
+    first = ()
+    if settings.support:
+        try:
+            from hermes_cli.kanban_support_lane import prepare
+            support = prepare(conn, settings.support, outcome.tried, dry_run=lane_kwargs["dry_run"])
+            starts = urgent.dispatch(conn, support, result, lane_kwargs, room, outcome)
+            first = starts.first
+            outcome = _combine(outcome, starts)
+        except Exception:  # health: allow BLE001 -- optional support acceleration cannot stop later lanes
+            _log.exception("kanban dispatch: support lane failed; continuing")
+    if settings.urgent:
+        try:
+            manual = urgent.manual_lane(conn, settings.urgent, support)
+            starts = urgent.dispatch(conn, manual, result, lane_kwargs, room, outcome)
+            outcome = _combine(outcome, starts, len(first))
+        except Exception:  # health: allow BLE001 -- an opt-in speed-up must never stop normal dispatch for the board
+            _log.exception("kanban dispatch: urgent lane failed; normal dispatch continues")
+    return outcome
+
+
+def _combine(earlier, lane, offset=0):
+    # Support leftovers lead manual ones, both before any approved sends.
+    order = earlier.first[:offset] + lane.first + earlier.first[offset:]
+    return FastLaneOutcome(earlier.tried | lane.tried, lane.pressure or earlier.pressure,
+                           tuple(dict.fromkeys(order)), earlier.urgent | lane.urgent)
 
 
 def _run_created_by_lane(
@@ -301,6 +326,7 @@ def budget_after_fast_lane(
 
 def cap_rooms(
     conn: sqlite3.Connection, *, max_spawn: Optional[int], max_in_progress: Optional[int], board: Optional[str],
+    measure_excess: bool = False,
 ) -> tuple[Optional[int], Optional[int]]:
     """Free room under ``(max_spawn, host max_in_progress)``; ``None`` = that cap is unset.
 
@@ -317,7 +343,7 @@ def cap_rooms(
     running_count = kbd.count_running_tasks(conn)
     max_spawn_room = None if max_spawn is None else max_spawn - running_count
     host_room = None
-    if (max_spawn_room is None or max_spawn_room > 0) and max_in_progress is not None:
+    if (measure_excess or max_spawn_room is None or max_spawn_room > 0) and max_in_progress is not None:
         host_room = max_in_progress - (running_count + kbd.count_running_tasks_other_boards(board))
     return max_spawn_room, host_room
 
@@ -326,7 +352,8 @@ def free_room(conn: sqlite3.Connection, *, max_spawn: Optional[int], max_in_prog
               board: Optional[str]) -> Optional[int]:
     """The tighter of the two totals' free room (``None`` = uncapped); what a lane that counts
     toward the totals may still start."""
-    rooms = [r for r in cap_rooms(conn, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board)
+    rooms = [r for r in cap_rooms(conn, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
+                                  measure_excess=True)
              if r is not None]
     return min(rooms) if rooms else None
 

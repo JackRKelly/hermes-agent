@@ -1005,8 +1005,7 @@ def _cmd_urgent(args: argparse.Namespace) -> int:
     if off and (words or source):
         return _err("kanban urgent: --off takes no --words or --source", 2)
     if not off:
-        parts = source.split(":")
-        if not words or len(parts) < 4 or not parts[0] or not parts[-1]:
+        if not urgent.valid_evidence(words, source):
             return _err("kanban urgent: marking needs --words \"<Jack's words>\" and "
                         "--source <platform>:<chat>:<thread>:<message id>", 2)
     with kbc.connect_closing() as conn:

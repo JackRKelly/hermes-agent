@@ -1041,7 +1041,21 @@ kanban:
       max_running: 1              # approved send cards running at once, beyond the caps
     urgent:                       # optional; absent or 0 = off
       max_running: 2              # urgent cards running at once beyond their profile's limit
+    support:                      # optional; independent of all other lanes
+      max_running: 2
+      words: "<Jack's words>"
+      source: "telegram:<chat>:<thread>:<message id>"
+      assignees: [support-captain]
+      skip_created_by: [customer-release-notify, awaiting-reply]
 ```
+
+**Automatic support urgency.** This is off by default. Set a positive `support.max_running` and supply the actual words and source of the standing instruction. Missing evidence disables the rule with a warning. Restart the gateway to apply it and look for `support=2` in the dispatcher start line. `hermes kanban caps` shows support separately from hand marks.
+
+After first drafts and approved sends, support goes before hand-marked work. An answer is a card assigned to a listed profile or a card made outside the worker fleet with a body line like `[customer-origin] slack:T12:C123:123.45 contact=Jane Doe` or `[customer-origin] email:work:thread:message contact=Jane Doe`. Slack thread stamps can include a thread timestamp before the message ID. The other accepted platforms are `gvoice`, `imessage`, `sms`, `linear` and `linkedin`. A line ending in ` (inherited from t_abc12345)` instead qualifies an investigation or fix if the named card exists on this board and is not archived. Leading spaces and tabs are allowed. Quoted lines, fenced examples, comments and keywords do not qualify. The excluded creators apply to both rules.
+
+The dispatcher marks unclaimed ready and review cards once (`jack_urgent`, `by: support-rule`, `rule: support`, priority at least 9999). `show` prints “Urgent (support rule) since ...”. A hand mark stays intact; a hand-marked answer uses support capacity. `urgent --off` prevents automatic re-marking. Only two automatically marked fixes at a time may be active (ready, review or running); excess fixes keep their ordinary priority.
+
+Answers go first, then fixes, oldest first in each group. Only runs beyond a limit use a support slot. Both may pass profile limits, but the last slot is reserved for answers and only answers may exceed `max_spawn` or `max_in_progress`. Ordinary work waits until there is room again. The same safety checks as manual urgency apply. A held first draft stays with the reply lane. This changes dispatch order, not permission to send a reply.
 
 **Urgent cards.** `hermes kanban urgent <card> --words "<Jack's words>" --source <platform>:<chat>:<thread>:<message id>` marks a card that Jack called urgent. It writes a `jack_urgent` event (his words, the source and the calling profile) and raises the priority to at least 9999; `--off` writes `jack_urgent_off` and leaves the priority alone. The newest of the two events decides, marking twice from the same source writes nothing new, both flags are required to mark, and a done or archived card is refused. A card worker cannot run the command (a dispatched worker, which carries `HERMES_KANBAN_TASK`, and a delegated child are both refused), and there is no kanban tool for it. The mark stays on the card, so a card reopened after done is urgent again until `--off`. `hermes kanban show` prints "Urgent for Jack since ..." with his words.
 
