@@ -14,8 +14,8 @@ when, walking back park by park:
 * no cancel follows it either: ``[send-cancel:<item id>]`` (Jack pressed Cancel) or
   ``[send-cancelled] item=<item id>`` (a queued send was removed) that names the approved park or any
   park the approval was carried to ends it. Ids compare whole (``b:c@5`` is not ``b:c@55``); a cancel
-  naming another item leaves it alone; a cancel whose item id cannot be read ends it (never carry on
-  doubt).
+  naming another item leaves it alone; a cancel with any item id missing, quoted or malformed ends it
+  (never carry on doubt).
 
 Only the machine gates carry (``CARRY_KINDS``): their artifact is fully bound and their action is
 marked once by ``[action-done:<gate>]``. A ``design_decision`` / ``user_task`` / ``other`` approval
@@ -29,21 +29,23 @@ is recomputed from the card on every read, so it can never outlive the card's ow
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from tools.action_item_decision import decide
-from tools.action_item_view import ItemView, load_item
+from tools.action_item_view import ITEM_ID_RE, ItemView, load_item
 
 CARRY_KINDS = frozenset({"pr_merge", "send_email", "send_message"})
 # The kinds whose owner acts on the approval: a carried one hands the card straight back. A merge
 # stays parked: only the merge executor merges, and it verifies its own approval.
 HAND_BACK_KINDS = frozenset({"send_email", "send_message"})
 _SPENT = ("[action-done", "[action-failed", "[jack-rejected")
-# A cancel ends the approval only when it names an item of the approval's chain; one it cannot parse
-# counts as naming it, because asking Jack twice beats sending a cancelled message.
+# A cancel ends the approval unless every item id it names is a well-formed id outside the chain:
+# asking Jack twice beats sending a cancelled message. Unlike the assistant's ``send_settled`` (which
+# reads only token 2 of ``[send-cancelled]``), this reads every ``item=`` token and the tag id, so a
+# quoted, prefixless or second-position id can never slip past as "another item".
 _CANCELS = ("[send-cancel:", "[send-cancelled]")
-_CANCEL_ID = re.compile(r"^\[send-cancel:([^\]\s]*)\]|^\[send-cancelled\][^\n]*?\bitem=(\S+)")
+_CANCEL_IDS = re.compile(r"^\[send-cancel:([^\]\s]*)\]|\bitem=(\S+)")
 _COPIED = ("verdict", "option", "answers", "note", "decided_by", "via", "at", "audit_id")
 
 
@@ -61,14 +63,14 @@ class _Held:
     source: ItemView  # the park Jack approved
     comment: Any  # his decision comment
     holder: dict  # the newest result holding the approval (the source's, then each carry's)
-    ids: set = field(default_factory=set)  # every item id the approval was parked as, for cancels
+    ids: set[str]  # every item id the approval was parked as, for cancels
 
 
-def _cancels_chain(body: str, ids: set) -> bool:
-    """True when a cancel comment names an item of the chain, or names none we can read."""
-    match = _CANCEL_ID.match(body)
-    named = (match.group(1) or match.group(2)) if match else None
-    return not named or named.rstrip(".,;") in ids
+def _cancels_chain(body: str, ids: set[str]) -> bool:
+    """True unless the cancel names at least one item and every one is a valid id outside the chain."""
+    named = [(m.group(1) if m.group(1) is not None else m.group(2)).rstrip(".,;")
+             for m in _CANCEL_IDS.finditer(body)]
+    return not named or any(not ITEM_ID_RE.match(n) or n in ids for n in named)
 
 
 def _spent(held: _Held, comments: list, park_at: int) -> bool:

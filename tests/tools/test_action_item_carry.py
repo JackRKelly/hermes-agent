@@ -246,6 +246,37 @@ def test_a_cancel_with_no_readable_item_id_does_not_carry(board, monkeypatch, bo
     _assert_asks_jack(tid, _readd())
 
 
+@pytest.mark.parametrize("shape", ["quoted", "no_board", "chain_id_second", "tag_quoted"])
+def test_a_cancel_with_a_malformed_or_second_item_id_does_not_carry(board, monkeypatch, shape):
+    tid, first = _email_card(monkeypatch)
+    Jack(board).decide(first)
+    _hand_back(tid, monkeypatch)
+    fid = first["id"]
+    body = {"quoted": f"[send-cancelled] item=`{fid}` removed from the queue",
+            "no_board": "[send-cancelled] item=" + fid.split(":", 1)[1],
+            "chain_id_second": f"[send-cancelled] item=default:t_b@1 and item={fid} both removed",
+            "tag_quoted": f"[send-cancel:`{fid}`] source=webapp:a9"}[shape]
+    _comment(tid, "action-items", body)
+    _assert_asks_jack(tid, _readd())
+
+
+def test_a_new_approval_after_a_cancel_carries_and_its_own_cancel_ends_it(board, monkeypatch):
+    tid, first = _email_card(monkeypatch)
+    jack = Jack(board)
+    jack.decide(first)
+    _hand_back(tid, monkeypatch)
+    _comment(tid, *_cancel_forms(first["id"])[0])
+    second = _readd(why="Asked again.")
+    _assert_asks_jack(tid, second)
+    jack.decide(second)
+    _hand_back(tid, monkeypatch)
+    third = _readd(why="A third run.")
+    assert third["carried_from"] == second["id"], third
+    _reclaim(tid, monkeypatch)
+    _comment(tid, *_cancel_forms(second["id"])[1])
+    _assert_asks_jack(tid, _readd(why="A fourth run."))
+
+
 def test_a_carried_approval_is_used_once_in_total(board, monkeypatch):
     tid, first = _email_card(monkeypatch)
     Jack(board).decide(first)
