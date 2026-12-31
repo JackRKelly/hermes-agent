@@ -810,7 +810,8 @@ def _rule_stale_running(task, events, runs, now, cfg) -> list[Diagnostic]:
 # Event kinds the rules below read. Board-wide callers load only these: ``heartbeat``
 # alone is ~42% of ``task_events`` and no rule looks at it, so loading everything
 # cost a 7.9 MB sort file and 57k rows per board read. A rule that reads a new kind
-# MUST add it here, or board-wide diagnostics silently miss it.
+# MUST add it here: compute_task_diagnostics hides every other kind from the rules,
+# so an unlisted kind finds nothing in any caller and the rule's own test fails.
 DIAGNOSTIC_EVENT_KINDS: tuple[str, ...] = (
     "blocked", "claimed", "commented", "completed", "completion_blocked_hallucination",
     "created", "edited", "gave_up", "promoted", "reclaimed", "spawned",
@@ -909,6 +910,8 @@ def compute_task_diagnostics(
             config.get("failure_limit"), DEFAULT_CONFIG["failure_threshold"],
         )
     out: list[Diagnostic] = []
+    # Every caller sees what the board-wide loaders see: a rule that reads an unlisted kind finds nothing anywhere.
+    events = [ev for ev in events if _event_kind(ev) in DIAGNOSTIC_EVENT_KINDS]
     for rule in _RULES:
         try:
             out.extend(rule(task, events, runs, now_ts, cfg))
