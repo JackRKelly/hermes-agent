@@ -2,14 +2,12 @@
 
 Board-wide callers load only these kinds (heartbeats are never read), so a kind missing from the tuple makes
 board diagnostics silently wrong. Two guards: every listed kind changes some rule's result when dropped, and
-the kinds the rule source compares against are all listed.
+``compute_task_diagnostics`` hides unlisted kinds from every rule, so a rule reading one fails its own test.
 """
 from __future__ import annotations
 
 import os
-import re
 import time
-from pathlib import Path
 
 import pytest
 
@@ -84,20 +82,10 @@ def test_heartbeat_rows_never_change_the_diagnostics() -> None:
         assert _diagnostics(task, events) == _diagnostics(task, noisy)
 
 
-# A rule compares an event kind through one of these shapes; ``Diagnostic(kind=...)`` is an output, not a read.
-_COMPARE = re.compile(r"""\b(?:k\b|kind\b|_event_kind\([^)]*\))\s*(?:==|in)\s*([^:]*):""")
-_KIND_ARG = re.compile(r"""_(?:latest_event_ts|active_hallucination_events)\(\s*events\s*,\s*([^)\n]*)\)""")
-
-
-def test_every_kind_the_rule_source_reads_is_listed() -> None:
-    """Fails loudly when a new rule reads a kind that DIAGNOSTIC_EVENT_KINDS does not load."""
-    src = Path(kd.__file__).read_text()
-    # Only the rule code reads events; the tuple itself and anything after it are not comparisons.
-    body = src.split("DIAGNOSTIC_EVENT_KINDS: tuple", 1)[0]
-    found: set[str] = set()
-    for pattern in (_COMPARE, _KIND_ARG):
-        for m in pattern.finditer(body):
-            found |= set(re.findall(r'"([a-z_]+)"', m.group(1)))
-    assert found >= {"blocked", "worker_bound", "gave_up", "completion_blocked_hallucination"}, "scan found nothing"
-    assert found <= set(kd.DIAGNOSTIC_EVENT_KINDS), sorted(found - set(kd.DIAGNOSTIC_EVENT_KINDS))
-    assert found == set(kd.DIAGNOSTIC_EVENT_KINDS), "a listed kind no rule reads"
+def test_rules_never_see_an_unlisted_kind(monkeypatch) -> None:
+    """A rule that reads a kind missing from the tuple finds nothing in ANY caller, so its own test fails."""
+    seen: set[str] = set()
+    monkeypatch.setattr(kd, "_RULES", [lambda task, events, *_: seen.update(e["kind"] for e in events) or []])
+    every = [e for _, events in _SCENARIOS.values() for e in events] + [_ev("heartbeat", 5), _ev("brand_new_kind", 5)]
+    kd.compute_task_diagnostics(_BLOCKED, _numbered(every), [], now=NOW)
+    assert seen == set(kd.DIAGNOSTIC_EVENT_KINDS)
