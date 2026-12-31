@@ -297,14 +297,20 @@ def _owner_exited_mid_attempt(conn, task_id) -> bool:
 OWNER_EXITED_MARK = "owner_exited"
 """Run-metadata key set on every attempt whose admitting owner died mid-attempt (free or charged)."""
 
+UNADMITTED_MARK = "unadmitted"
+"""Run-metadata key set on every attempt no gateway admitted (free or charged)."""
 
-def _previous_run_owner_exited(conn, task_id) -> bool:
-    """True when the card's last ENDED run before its current one also lost its owner mid-attempt.
+UNADMITTED_CAUSE = "no gateway admitted this worker before it gave up waiting; nothing ran"
+"""``_apply_gateway_stop`` cause for a worker that exited ``KANBAN_UNADMITTED_EXIT_CODE`` unadmitted."""
 
-    This bounds ``OWNER_EXITED_CAUSE``: one restart costs a card nothing, but a card whose every
-    attempt takes the shared gateway down would otherwise be requeued free forever. Both a free
-    reclaim and a charged repeat carry ``OWNER_EXITED_MARK``, so from the second death in a row
-    each one is charged until an attempt ends some other way.
+
+def _previous_run_marked(conn, task_id, mark) -> bool:
+    """True when the card's last ENDED run before its current one carries run-metadata ``mark``.
+
+    This bounds the free requeues: one restart costs a card nothing, but a card whose every
+    attempt hits the same condition would otherwise be requeued free forever. Both a free
+    reclaim and a charged repeat carry the mark, so from the second one in a row each is
+    charged until an attempt ends some other way.
     """
     row = conn.execute(
         "SELECT r.metadata FROM task_runs r JOIN tasks t ON t.id=r.task_id "
@@ -314,7 +320,27 @@ def _previous_run_owner_exited(conn, task_id) -> bool:
         metadata = json.loads(row["metadata"]) if row and row["metadata"] else {}
     except (ValueError, TypeError):
         return False
-    return isinstance(metadata, dict) and metadata.get(OWNER_EXITED_MARK) is True
+    return isinstance(metadata, dict) and metadata.get(mark) is True
+
+
+def _unadmitted_cause(conn, task_id, dead) -> str:
+    """``UNADMITTED_CAUSE`` when the worker gave up unadmitted, else ``""``.
+
+    Both halves are needed: the exit code says the worker never got an answer, but an admission
+    can commit while its answer is lost, and then the owner may be running the turn. Only the
+    absence of the ``owner_admitted`` receipt on this run says nothing was admitted.
+    """
+    from hermes_cli.kanban_db import KANBAN_UNADMITTED_EXIT_CODE
+    if dead.kind != "nonzero_exit" or dead.code != KANBAN_UNADMITTED_EXIT_CODE:
+        return ""
+    return UNADMITTED_CAUSE if _owner_receipt(conn, task_id) is None else ""
+
+
+# cause -> (run-metadata mark, text for a repeat that is charged as an ordinary crash).
+_BOUNDED_STOPS = {
+    OWNER_EXITED_CAUSE: (OWNER_EXITED_MARK, "the owner gateway exited mid-attempt again: charged"),
+    UNADMITTED_CAUSE: (UNADMITTED_MARK, "no gateway admitted this worker again: charged"),
+}
 
 
 def _apply_gateway_stop(conn, task_id, pid, dead) -> None:
@@ -324,22 +350,26 @@ def _apply_gateway_stop(conn, task_id, pid, dead) -> None:
     the same-error systemic trip, and the card goes back to its source phase for a fresh attempt
     in the same workspace. A rate-limit requeue stays one, and a terminal provider error keeps
     its immediate block: those say something about the profile the next attempt would repeat.
+    A worker no gateway admitted (a restart's gap) is the same stop; both it and an owner death
+    are free once in a row (``_BOUNDED_STOPS``).
     """
     if dead.rate_limited or dead.terminal_provider:
         return
-    cause = gateway_stop_cause(conn, task_id)
+    cause = gateway_stop_cause(conn, task_id) or _unadmitted_cause(conn, task_id, dead)
     if not cause:
         return
     from hermes_cli.kanban_db_dispatch import WORKER_OUTPUT_SEP
-    if cause == OWNER_EXITED_CAUSE:
-        # The run metadata mark ``_previous_run_owner_exited`` reads on the card's next attempt.
-        dead.event_payload[OWNER_EXITED_MARK] = True
-        if _previous_run_owner_exited(conn, task_id):
-            # Unlike a noted Stop, an owner death may be this attempt's own doing (an OOM, a crash
-            # in its turn): a second one in a row is charged, but as an ordinary crash.
+    if cause in _BOUNDED_STOPS:
+        mark, again = _BOUNDED_STOPS[cause]
+        # The run metadata mark ``_previous_run_marked`` reads on the card's next attempt.
+        dead.event_payload[mark] = True
+        if _previous_run_marked(conn, task_id, mark):
+            # Unlike a noted Stop, this may be the attempt's own doing (an owner death from an OOM
+            # or a crash in its turn; a profile whose owner never comes up): a second one in a row
+            # is charged, but as an ordinary crash.
             dead.owner_wide = True
             head, sep, output = dead.error_text.partition(WORKER_OUTPUT_SEP)
-            dead.error_text = f"{head} [the owner gateway exited mid-attempt again: charged]{sep}{output}"
+            dead.error_text = f"{head} [{again}]{sep}{output}"
             return
     _, sep, output = dead.error_text.partition(WORKER_OUTPUT_SEP)
     dead.gateway_stopped, dead.protocol_violation = True, False
