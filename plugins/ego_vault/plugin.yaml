@@ -1,0 +1,4 @@
+name: ego_vault
+kind: standalone
+version: 1.0.0
+description: Fill saved login passwords and authenticator codes on existing ego pages.
