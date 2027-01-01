@@ -386,12 +386,16 @@ class RowBudget:
         reviews = [r for r in rows if r["status"] == "review"]
         self.ready = ready_reservation(conn, reviews, budget, per_profile_cap, per_profile_running)
         self.cpu = cpu
+        self.places = None
+        self.remote_only = False
         self.routine = None
         self.routine_ready = None
         self.exempt = set(fast.first)  # includes support, urgent and approved send leftovers
         if cpu is not None and rows and budget != 0:
             count = kbd.count_running_tasks(conn) + kbd.count_running_tasks_other_boards(board)
             self.routine = cpu.allowance(count)
+            from hermes_cli.kanban_remote_commands import remote_places
+            self.places = remote_places(conn)
             # Keep the review reservation even when CPU alone shrinks an unbounded budget.
             self.routine_ready = ready_reservation(conn, reviews, self.routine, per_profile_cap, per_profile_running)
 
@@ -403,7 +407,8 @@ class RowBudget:
                     and row["id"] not in self.fast.urgent)):
             result.held_cap += int(ready)
             return True
-        if self.cpu is not None and row["id"] not in self.exempt and (
+        self.remote_only = bool(self.places and row['id'] not in self.exempt and self.places.eligible(row))
+        if self.cpu is not None and not self.remote_only and row["id"] not in self.exempt and (
                 self.routine == 0 or (ready and self.routine_ready == 0)):
             result.held_limit = "cpu"
             result.held_cap += 1
@@ -411,13 +416,25 @@ class RowBudget:
             return True
         return False
 
-    def started(self, row: sqlite3.Row) -> None:
+    def started(self, row: sqlite3.Row, assignee: str | None = None) -> None:
         """Refusals and failed claims never consume a start."""
         self.spawned += 1
         self.ready_spawned += int(row["status"] == "ready")
-        if self.cpu is not None and row["id"] not in self.exempt:
+        if self.places:
+            self.places.started(row['id'], assignee or row['assignee'])
+        if self.cpu is not None and self.remote_only:
+            self.cpu.remote += 1
+        elif self.cpu is not None and row["id"] not in self.exempt:
             self.routine = 0
             self.cpu.spent = True
+
+
+def mark_remote_only(conn, claimed, required: bool) -> None:
+    """Commit before spawn: failure follows the existing pre-spawn failure path."""
+    if required:
+        from hermes_cli import kanban_db as kb
+        with kb.write_txn(conn):
+            kb._append_event(conn, claimed.id, 'remote_only', {'cause': 'cpu'}, run_id=claimed.current_run_id)
 
 
 def tick_spawn_budget(

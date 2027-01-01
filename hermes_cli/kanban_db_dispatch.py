@@ -2144,6 +2144,7 @@ def _dispatch_lane_task(
     per_profile_running: dict[str, int],
     disk: Optional[_kbdg.DiskSnapshot] = None,
     soft_hold_ok: bool = False,
+    remote_only: bool = False,
     claims_stopped: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
@@ -2163,11 +2164,7 @@ def _dispatch_lane_task(
     profile_exists = _profile_exists_fn()
     if profile_exists is not None and not profile_exists(assignee):
         result.skipped_nonspawnable.append(task_id)
-        # Per-task diagnostic so ``show``/``tail`` name the missing profile instead of leaving
-        # the card in ``ready`` with zero board evidence (#122422). Unlike a respawn guard the
-        # condition never expires on its own, so write it once: a repeat only when something
-        # else happened on the card since (reassign, comment) — not one row per tick forever,
-        # and not one row per foreign home per tick on a shared board (#101015).
+        # Only repeat the missing-profile diagnostic after another event (#122422, #101015).
         if not dry_run:
             with _kb.write_txn(conn):
                 last = conn.execute(
@@ -2196,6 +2193,7 @@ def _dispatch_lane_task(
     if claimed is None:
         return False
     try:
+        _kbcaps.mark_remote_only(conn, claimed, remote_only)
         resolved_branch_name = None
         if claimed.workspace_kind == "worktree":
             workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
@@ -2434,6 +2432,7 @@ def _dispatch_once_locked(
     for row in rows:
         if budget.held(row, result):
             continue
+        lane_kwargs['remote_only'] = budget.remote_only
         if row["status"] == "review":
             if not row["assignee"]:
                 # Review rows never take ``default_assignee``: an unassigned card waits.
@@ -2453,7 +2452,7 @@ def _dispatch_once_locked(
             row_assignee = default_assignee
             result.auto_assigned_default.append(row["id"])
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
-            budget.started(row)
+            budget.started(row, row_assignee)
     return result
 
 
