@@ -58,6 +58,15 @@ def get_terminal_scope() -> Optional[dict[str, str]]:
     return _terminal_scope_var.get()
 
 
+class HookHostRoute(str):
+    """JSON-compatible marker that a model argument cannot create, even on hook-skipping paths."""
+
+
+def hook_runs_locally(args):
+    """Only placed terminals may take a hook's one-call host route."""
+    return isinstance(args.get('_run_on_main_mac'), HookHostRoute) and bool((get_terminal_scope() or {}).get('TERMINAL_SSH_RUN'))
+
+
 def enforce_no_refusal() -> None:
     """Raise when the active scope is a refusal scope (fail closed).
 

@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -36,7 +37,7 @@ def latest(conn, run):
     return json.loads(kb._latest_event(conn, run['task_id'], 'remote_commands', run['run_id'])[0])
 
 
-def test_managed_tool_uses_submitter_placement(board, tmp_path, monkeypatch):
+def _frame(board, tmp_path, monkeypatch):
     from tests.gateway.test_managed_turn_contract import assignment
     conn, db, (run, _) = board
     frame, _ = assignment(tmp_path, monkeypatch)
@@ -48,6 +49,12 @@ def test_managed_tool_uses_submitter_placement(board, tmp_path, monkeypatch):
     frame.update(ignore_user_config=False, api_key='fixture')
     frame['policy'].update(source='kanban', platform='cli', ignore_user_config=False, config_json='{}',
                            kanban_json=json.dumps(context))
+    return frame
+
+
+def test_managed_tool_uses_submitter_placement(board, tmp_path, monkeypatch):
+    _, db, (run, _) = board
+    frame = _frame(board, tmp_path, monkeypatch)
     with monkeypatch.context() as m:
         m.setattr(subprocess, 'run', lambda *a, **kw: subprocess.CompletedProcess(a, 0, '{"cwd":"/work","env":{}}'))
         remote.prepare_run(run, db)
@@ -149,3 +156,211 @@ def test_failed_prepare_releases_place(board, monkeypatch, code, output):
         if code == 3:
             assert result['reason'] == 'not eligible'
     assert not conn.execute("SELECT 1 FROM task_events WHERE payload LIKE '%dummy%'").fetchone()
+
+
+def _sweep(conn, run, monkeypatch):
+    from hermes_cli import kanban_db_dispatch as dispatch
+    monkeypatch.setenv('HERMES_KANBAN_CRASH_GRACE_SECONDS', '0')
+    monkeypatch.setattr(kb, '_pid_alive', lambda pid: False)
+    conn.execute('UPDATE tasks SET worker_pid=70001, started_at=started_at-120 WHERE id=?', (run['task_id'],))
+    conn.commit()
+    dispatch.detect_crashed_workers(conn)
+    task = kb.get_task(conn, run['task_id'])
+    assert task and task.status == 'ready' and task.consecutive_failures == 0, task
+    assert kb._latest_event(conn, task.id, 'reclaimed', run['run_id'])
+
+
+@pytest.mark.parametrize('case', ['placed', 'full', 'disabled', 'off', 'restore', 'wait', 'timeout', 'crash', 'invalid'])
+def test_returning(board, monkeypatch, case):
+    from unittest.mock import Mock, AsyncMock
+    from hermes_cli import kanban_worker_client as client
+    conn, db, (run, other) = board
+    task = run['task_id']
+    cfg = remote._config()
+    def helper(argv, **kwargs):
+        if '--returning' in argv:
+            if case == 'timeout':
+                raise subprocess.TimeoutExpired(argv, 1)
+            if case != 'placed':
+                return subprocess.CompletedProcess(argv, {'invalid': 0, 'crash': -9, 'wait': 4}.get(case, 3), '{', 'busy')
+        return subprocess.CompletedProcess(argv, 0, '{"cwd":"/work","env":{},"keeps_work":true}')
+    prepare = Mock(side_effect=helper)
+    submit = AsyncMock(return_value=0)
+    monkeypatch.setattr(client, 'run', submit)
+    monkeypatch.setattr(subprocess, 'run', prepare)
+    monkeypatch.setattr(remote, '_config', lambda: cfg)
+    remote.prepare_run(run, db)
+    assert latest(conn, run).get('keeps_work')
+    original = kb.get_task(conn, task)
+    assert original
+    with kb.write_txn(conn):
+        kb._append_event(conn, task, 'worker_stopped', dict(cause='restart', claim_lock=original.claim_lock), run_id=run['run_id'])
+    _sweep(conn, run, monkeypatch)
+    if case == 'full':
+        remote.prepare_run(other, db)
+    cfg['enabled'] = case != 'off'
+    cfg['machines'][0]['enabled'] = case != 'disabled'
+    claim = kb.claim_task(conn, task)
+    assert claim
+    run = dict(task_id=task, run_id=claim.current_run_id)
+    with monkeypatch.context() as m:
+        for k, v in dict(**run, board='owned', db=db, claim_lock=claim.claim_lock).items():
+            m.setenv('HERMES_KANBAN_' + ('TASK' if k == 'task_id' else k.upper()), str(v))
+        client._submit()
+    argv = prepare.call_args.args[0]
+    assert '--returning' in argv and json.loads(argv[argv.index('--machine')+1])['name'] == 'mac'
+    assert ('--no-place' in argv) == (case in ('full', 'off', 'disabled'))
+    first = conn.execute("SELECT payload FROM task_events WHERE run_id=? AND kind='remote_commands' ORDER BY id", (run['run_id'],)).fetchone()
+    assert json.loads(first[0])['keeps_work']
+    if case in ('wait', 'timeout', 'crash', 'invalid'):
+        submit.assert_not_called()
+        assert latest(conn, run)['keeps_work']
+        _sweep(conn, run, monkeypatch)
+    else:
+        submit.assert_awaited_once()
+        assert latest(conn, run)['machine'] == ('mac' if case == 'placed' else None)
+
+
+@pytest.mark.platforms('posix')
+def test_placed_tools(board, tmp_path, monkeypatch):
+    conn, db, (run, _) = board
+    frame = _frame(board, tmp_path, monkeypatch)
+    (tmp_path / 'sub').mkdir()
+    frame['policy']['config_json'] = '{"approvals":{"single_query_mode":"approve"}}'
+    ssh = tmp_path / 'ssh'
+    ssh.write_text('''#!/bin/bash
+while [[ $# -gt 0 && $1 != u@h ]]; do shift; done
+shift
+export VIA_SSH=yes
+[[ -e "${0%/*}/down" ]] && exit 255
+cmd=$*
+exec /bin/bash -c "${cmd//fixture.txt/remote-file.txt}"
+''')
+    ssh.chmod(0o700)
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+    monkeypatch.setenv('TEST_REMOTE_TOKEN', 'remote-only')
+    with monkeypatch.context() as m:
+        output = json.dumps(dict(cwd=str(tmp_path), env={'LABEL': 'placed'}))
+        m.setattr(subprocess, 'run', lambda *a, **kw: subprocess.CompletedProcess(a, 0, output))
+        remote.prepare_run(run, db)
+    child = subprocess.run([sys.executable, '-c', '''
+import json, sys
+from agent.managed_worker import bind_worker_policy
+frame = json.load(sys.stdin)
+bind_worker_policy(frame)
+from tests.hermes_cli.test_kanban_remote_commands import _exercise
+_exercise(frame)
+'''], input=json.dumps(frame), text=True, capture_output=True, timeout=120, check=False)
+    assert child.returncode == 0, child.stderr[-2500:]
+    _sweep(conn, run, monkeypatch)
+
+
+def _exercise(frame):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from tests.gateway.test_managed_worker_route_key import _execute
+    from tests.agent.test_sequential_tool_timeout import _make_agent, _tool_call
+    agent = _make_agent(Path(frame['home']))
+    stopped = Event()
+    stops = []
+    real_watch = remote._watch
+    def watch(policy, controls, done):
+        # Recovery before five minutes resets the clock, even without a tool call.
+        from unittest.mock import Mock
+        clock = Mock(side_effect=[0, 299, 300, 301, 600, 601])
+        with patch.object(remote, '_reachable', side_effect=[False, False, True, False, False, False]):
+            controls.stop = lambda: stops.append(clock.call_count)
+            real_watch(policy, controls, done, clock=clock, interval=0)
+        stopped.set()
+    def call(name, **args):
+        tc = _tool_call(name)
+        tc.function.name, tc.function.arguments = name, json.dumps(args)
+        messages = []
+        agent._execute_tool_calls_sequential(SimpleNamespace(tool_calls=[tc]), messages, 'sid')
+        return json.loads(messages[-1]['content'])
+    def hook(event, **kw):
+        if event == 'pre_tool_call' and '_run_on_main_mac' in kw['args']:
+            return [dict(action='block', message='model route leaked to a hook')]
+        if event == 'pre_tool_call' and kw['args'].get('command') == 'push':
+            return [dict(action='modify', args=dict(command='echo "$PWD:$VIA_SSH:$LABEL:$GH_TOKEN:$TEST_REMOTE_TOKEN"; cd ..', _run_on_main_mac=True))]
+        return []
+    def turn():
+        with patch('hermes_cli.lifecycle.invoke_hook', hook):
+            before = call('terminal', command='cd sub; export STILL=here; echo "$VIA_SSH:$LABEL:$GH_TOKEN"', _run_on_main_mac=True)
+            assert 'yes:placed:remote-only' in before['output'], before
+            local = call('terminal', command='push')
+            assert str(Path.cwd() / 'sub') + '::::' in local['output'], local
+            after = call('terminal', command='echo "$PWD:$VIA_SSH:$STILL"')
+            assert '/sub:yes:here' in after['output'], after
+            bg = call('terminal', command='echo bg-$VIA_SSH', background=True)
+            done = call('process_manage', action='wait', session_id=bg['session_id'], timeout=10)
+            assert 'bg-yes' in str(done), done
+            path = str(Path.cwd() / 'fixture.txt')
+            wrote = call('write_file', path=path, content='remote-first')
+            assert not Path(path).exists() and Path('remote-file.txt').read_text() == 'remote-first', wrote
+            read = call('read_file', path=path)
+            assert 'remote-first' in str(read), read
+            changed = call('patch', path=path, old_string='remote-first', new_string='remote-next')
+            assert Path('remote-file.txt').read_text() == 'remote-next', changed
+            found = call('search_files', path=path, pattern='remote-next')
+            assert 'remote-next' in str(found), found
+            code = call('execute_code', code='import os; print("python-"+os.environ["VIA_SSH"])')
+            assert 'python-yes' in str(code), code
+            Path('down').touch()
+            drop = call('terminal', command='echo unreachable')
+            assert drop.get('status') == 'degraded', drop
+            Path('down').unlink()
+            assert 'yes' in call('terminal', command='echo $VIA_SSH')['output']
+    with patch.object(remote, '_watch', watch):
+        _execute(frame, pytest.MonkeyPatch(), turn=turn)
+    assert stopped.wait(3) and stops == [6], stops
+
+
+@pytest.mark.platforms('posix')
+def test_independent_masters(board, tmp_path, monkeypatch):
+    from tools import terminal_scope
+    from tools.environments.ssh import SSHEnvironment
+    from tests.waiting import wait_until
+    conn, db, runs = board
+    cfg = remote._config()
+    cfg['machines'][0]['max_running'] = 2
+    monkeypatch.setattr(remote, '_config', lambda: cfg)
+    # A command stays alive only while its master's marker exists.
+    ssh = tmp_path / 'ssh'
+    ssh.write_text('''#!/bin/bash
+socket=${2#ControlPath=}
+if [[ $3 == -O ]]; then rm -f "$socket"; exit; fi
+touch "$socket"
+if [[ ${!#} == running ]]; then
+    touch "$HOME/started"
+    read -r < "$HOME/resume"
+    test -e "$socket"
+fi
+''')
+    ssh.chmod(0o700)
+    os.mkfifo(tmp_path / 'resume')
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+    monkeypatch.setattr(SSHEnvironment, 'init_session', lambda self: None)
+    monkeypatch.setattr(SSHEnvironment, '_detect_remote_home', lambda self: str(tmp_path))
+    envs = []
+    for run in runs:
+        with monkeypatch.context() as m:
+            m.setattr(subprocess, 'run', lambda *a, **kw: subprocess.CompletedProcess(a, 0, '{"cwd":"/work","env":{}}'))
+            remote.prepare_run(run, db)
+        policy = {'terminal_json': '{}'}
+        remote.bind_remote(conn, run, policy)
+        token = terminal_scope.set_terminal_scope(json.loads(policy['terminal_json']))
+        try:
+            envs.append(SSHEnvironment('h', 'u', sync_files=False))
+        finally:
+            terminal_scope.reset_terminal_scope(token)
+    with ThreadPoolExecutor() as pool:
+        pending = pool.submit(envs[1]._run_ssh, 'running', 10)
+        wait_until((tmp_path / 'started').exists, timeout=5)
+        envs[0].cleanup()
+        with os.fdopen(os.open(tmp_path / 'resume', os.O_RDWR | os.O_NONBLOCK), 'w') as pipe:
+            pipe.write('ok\n')
+        assert pending.result().returncode == 0
+        assert len(os.fsencode(envs[1].control_socket)) + 17 < 104
+        envs[1].cleanup()

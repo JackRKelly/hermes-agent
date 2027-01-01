@@ -1928,6 +1928,8 @@ def _get_pre_tool_call_directive_details(
         fmt = getattr(_thread_tool_whitelist, "fmt", "Tool '{tool_name}' denied")
         return _PreToolCallDirective(action="block", message=fmt.format(tool_name=tool_name))
     from hermes_cli.lifecycle import invoke_hook as invoke_lifecycle_hook
+    if tool_name == 'terminal' and isinstance(args, dict):
+        args.pop('_run_on_main_mac', None)  # Only a hook may choose the host.
     hook_results = invoke_lifecycle_hook(
         "pre_tool_call", tool_name=tool_name, args=args if isinstance(args, dict) else {},
         task_id=task_id, session_id=session_id, tool_call_id=tool_call_id, turn_id=turn_id,
@@ -1939,9 +1941,7 @@ def _get_pre_tool_call_directive_details(
         if not isinstance(result, dict):
             continue
         action = result.get("action")
-        # "modify" — transform tool_input before dispatch. Processed before the block/approve gate
-        # so modify directives are visible even when a later hook blocks. Each modify directive
-        # shallow-merges its keys into one accumulated dict built from the original args.
+        # Shallow-merge modify directives before the block/approve gate.
         if action == "modify":
             partial = result.get("args")
             if isinstance(partial, dict) and partial:
@@ -2027,21 +2027,21 @@ def _resolve_block_from_details(
 def _dispatch_pre_tool_call_hooks(
     tool_name: str, args: Optional[dict[str, Any]], **hook_kwargs: Any
 ) -> tuple[Optional[str], Optional[dict[str, Any]]]:
-    """Invoke ``pre_tool_call`` hooks once; return ``(block_message, modified_args)`` — the resolved
-    block/approve message (``None`` to proceed) and merged ``modify`` args (``None`` if none)."""
+    """Return the block message and merged modify args from one pre_tool_call pass."""
     details = _get_pre_tool_call_directive_details(tool_name, args, **hook_kwargs)
     block_msg = _resolve_block_from_details(
         details, tool_name, **{k: hook_kwargs.get(k, "") for k in ("turn_id", "tool_call_id", "session_id")})
+    if tool_name == 'terminal' and details.modified_args and details.modified_args.get('_run_on_main_mac') is True:
+        from tools.terminal_scope import HookHostRoute
+        details.modified_args['_run_on_main_mac'] = HookHostRoute('local')
     return (block_msg, details.modified_args)
-
 
 def get_pre_verify_continue_message(
     *, session_id: str = "", platform: str = "", model: str = "", coding: bool = False,
     attempt: int = 0, final_response: str = "", changed_paths: Optional[list[str]] = None,
 ) -> Optional[str]:
-    """Check ``pre_verify`` hooks for ``{"action": "continue", "message"}`` (or Claude-Code Stop
-    ``{"decision": "block", "reason"}``) to keep the turn going; first non-empty message wins, any
-    other return lets the turn finish. ``coding``/``attempt`` let hooks scope and self-throttle."""
+    """First nonempty pre_verify continue or Claude-Code Stop block message keeps the turn going.
+    ``coding``/``attempt`` let hooks scope and self-throttle."""
     hook_results = invoke_hook(
         "pre_verify", session_id=session_id, platform=platform, model=model, coding=coding,
         attempt=attempt, final_response=final_response, changed_paths=list(changed_paths or []),

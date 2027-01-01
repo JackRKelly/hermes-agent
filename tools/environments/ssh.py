@@ -69,13 +69,22 @@ class SSHEnvironment(BaseEnvironment):
             # Exclude even the login snapshot, including outside multiplex mode.
             self._snapshot_passthrough_names.update(('GH_TOKEN', 'LC_HERMES_GH_TOKEN'))
         self.host, self.user, self.port, self.key_path = host, user, port, key_path
+        self.placed_run = scope.get('TERMINAL_SSH_RUN')
         self.control_dir = Path(tempfile.gettempdir()) / "hermes-ssh"
+        if self.placed_run:
+            # Keep the SendEnv siblings private and leave space for OpenSSH's temporary suffix.
+            from hermes_constants import socket_safe_tmpdir
+            self._socket_dir = tempfile.TemporaryDirectory(dir=socket_safe_tmpdir(), prefix='hssh-')
+            self.control_dir = Path(self._socket_dir.name)
         self.control_dir.mkdir(parents=True, exist_ok=True)
         # Short, deterministic socket name: the path must stay under macOS's 104-byte sun_path
         # limit (raw user@host:port + SSH's 16-byte suffix under a deep $TMPDIR exceeds it), and
         # stability across reconnects keeps ControlMaster reuse working. A probe gets its own
         # per-instance socket so its cleanup() can never close the agent's shared master.
         socket_key = f"{user}@{host}:{port}"
+        if self.placed_run:
+            # cleanup sends -O exit: never reuse another card's master.
+            socket_key += ':' + self.placed_run
         if probe_only:
             socket_key = f"{socket_key}:probe:{self._session_id}"
         _socket_id = hashlib.sha256(socket_key.encode()).hexdigest()[:16]
@@ -319,3 +328,5 @@ class SSHEnvironment(BaseEnvironment):
                 subprocess.run(cmd, capture_output=True, timeout=5, stdin=subprocess.DEVNULL, check=False)
             with contextlib.suppress(OSError):
                 socket.unlink()
+        if getattr(self, '_socket_dir', None):
+            self._socket_dir.cleanup()
