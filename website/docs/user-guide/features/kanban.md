@@ -1069,7 +1069,16 @@ With `kanban.fast_lane.urgent` set (it works with `created_by` empty; a block wi
 
 #### Changing concurrency live (no restart)
 
-With the `cpu_guard` example above, the gateway averages idle CPU over five minutes across the host. At 20% idle or more, CPU imposes no limit. From 15% to below 20%, at most one routine ready or review card starts per tick across all boards. Below 15%, routine starts wait unless fewer than eight cards are running on the host, in which case one may start. Replies, approved sends, support and urgent cards bypass this CPU limit. A failed reading or less than a minute of history imposes no CPU limit.
+With the `cpu_guard` example above, the gateway averages idle CPU over five minutes across the host. At 20% idle or more, CPU imposes no limit. From 15% to below 20%, at most one routine ready or review card starts per tick across all boards. Below 15%, routine starts wait unless fewer than eight cards are running on the host, in which case one may start. Replies, approved sends, support and urgent cards bypass this CPU limit. Remote-only starts also bypass it, but still count toward the eight running cards and obey memory pressure and concurrency limits. A failed reading or less than a minute of history imposes no CPU limit.
+
+With `kanban.remote_commands` enabled, Hermes first tries the usable machine with the most free places (`max_running` minus running reservations), breaking ties in configuration order. All attempts share `prepare_timeout_seconds` (default 90 seconds). Each attempt gets an equal share of the remaining time among machines still available. The `prepare` helper must keep its output free of secrets:
+
+- Exit `0` supplies a remote `cwd` and `env`.
+- Exit `3` means the card must stay local. Stop trying and record the first line of stderr.
+- Exit `5` means only this machine is unavailable. Record its first stderr line if placement fails and try the next machine. Timeouts and other failures also allow another try, with a generic reason.
+- Retained work (`keeps_work`) goes only to its original machine with `--returning`. Exit `4` or another failure leaves the work there and stops the start. Exit `3` confirms local work instead.
+
+With `kanban.remote_commands` enabled, the dispatcher can mark a ready or review attempt `remote_only` during CPU pressure. It checks the profile, previous placement and available places, including starts awaiting placement. Only the worker runs the preparation helper. If preparation fails or there is no place, the card returns to its queue without a failure and waits for an ordinary start. Work retained remotely still needs its original machine. A later failure binding the prepared terminal can still fall back locally for work that isn't retained. The CPU log's `remote` count tracks conditional starts, not successful placements; check the run's latest `remote_commands` event for the result.
 
 Memory pressure applies independently. On macOS the dispatcher reads the kernel's `kern.memorystatus_vm_pressure_level` (1 normal, 2 warning, 4 critical), not free memory. Critical pressure stops new starts in every lane. Neither guard stops running cards.
 

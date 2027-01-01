@@ -30,6 +30,7 @@ class CpuTick:
     spent: bool = False
     running: int = 0
     held: int = 0
+    remote: int = 0
 
     def allowance(self, running: int) -> int:
         """Never let a busy non-Hermes process strand an almost idle board."""
@@ -88,9 +89,9 @@ class CpuGuard:
             if self.since is not None:
                 logger.info('kanban dispatcher: CPU hold ended after %.0fs', now - self.since)
                 self.since = None
-        elif tick.held:
+        elif tick.held or tick.remote:
             if self.since is None:
                 self.since = now
-            logger.info('kanban dispatcher: CPU idle=%.2f%% hold<%g%% ease<%g%% running=%d held=%d',
+            logger.info('kanban dispatcher: CPU idle=%.2f%% hold<%g%% ease<%g%% running=%d held=%d remote=%d',
                         tick.idle, tick.policy.hold_below_idle_pct, tick.policy.ease_below_idle_pct,
-                        tick.running, tick.held)
+                        tick.running, tick.held, tick.remote)
