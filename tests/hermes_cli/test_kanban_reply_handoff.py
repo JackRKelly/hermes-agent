@@ -54,6 +54,31 @@ LANES = parse_fast_lane({'support': SUPPORT, 'urgent': {}, 'approved_sends': {},
                          'created_by': ['email-monitor'], 'reply_only': True})
 
 
+def test_missing_profile_lookup_preserves_dispatch(db, monkeypatch, spawn_fn, spawns):
+    monkeypatch.setattr(kbd, '_profile_exists_fn', lambda **kwargs: None)
+    tid = kb.create_task(db, title='normal', assignee=OWNER)
+    tick(db, spawn_fn)
+    assert spawns == [tid]
+
+
+@pytest.mark.parametrize('invalid', ['worker', 'header'])
+def test_wind_down_rechecks_handoff(db, kanban_home, monkeypatch, spawn_fn, spawns, invalid):
+    (kanban_home / 'config.yaml').write_text(WIND_DOWN)
+    with monkeypatch.context() as creator:
+        if invalid == 'worker':
+            creator.setenv('HERMES_KANBAN_TASK', 't_worker')
+        tid = draft(db)
+    # Seed the outcome directly: the reserved lane would never pick a worker copy.
+    with kb.write_txn(db):
+        db.execute("INSERT INTO task_runs(task_id, status, started_at, ended_at, outcome) "
+                   "VALUES (?, 'released', 1, 2, 'reply_handoff')", (tid,))
+        if invalid == 'header':
+            db.execute("UPDATE tasks SET body='not a draft' WHERE id=?", (tid,))
+    result = tick(db, spawn_fn, fast_lane=LANE)
+    assert tid in result.skipped_nonspawnable
+    assert not spawns
+
+
 @pytest.mark.parametrize('before_draft', [True, False])
 def test_wind_down_keeps_reply_through_handoff(db, kanban_home, monkeypatch, spawn_fn, before_draft):
     if before_draft:

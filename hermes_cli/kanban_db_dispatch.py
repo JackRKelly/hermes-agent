@@ -1757,7 +1757,9 @@ def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
 
 
 def _profile_exists_fn(*, lane_exception: Optional[Callable[[], bool]] = None) -> Optional[Callable[[str], bool]]:
-    """Check a local profile and its claim scope. Only check lane provenance on a list miss."""
+    """If profiles cannot be imported, return ``None`` so callers trust the assignee.
+    Only a miss on a nonempty list needs the extra lane provenance queries.
+    """
     try:
         from hermes_cli.profiles import normalize_profile_name, profile_exists
     except Exception:
@@ -2159,7 +2161,7 @@ def _dispatch_lane_task(
     from hermes_cli import kanban_reply_lane
     profile_exists = _profile_exists_fn(lane_exception=lambda: kanban_reply_lane.claim_exception(
         conn, task_id, assignee, lane, fast_lane))
-    if profile_exists is None or not profile_exists(assignee):
+    if profile_exists is not None and not profile_exists(assignee):
         result.skipped_nonspawnable.append(task_id)
         # Per-task diagnostic so ``show``/``tail`` name the missing profile instead of leaving
         # the card in ``ready`` with zero board evidence (#122422). Unlike a respawn guard the
