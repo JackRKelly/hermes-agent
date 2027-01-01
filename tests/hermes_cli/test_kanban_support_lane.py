@@ -84,10 +84,19 @@ def test_monitor_stamps(db, spawn_fn, monkeypatch, ref):
     assert marks(db, plain) and marks(db, child)
 
 
-def test_invalid_monitor_refs_and_archived_source(db, spawn_fn, monkeypatch):
+def test_inherited_source_can_be_archived_but_not_missing(db, spawn_fn, monkeypatch):
     monkeypatch.setattr(kbd, "_memory_pressure_level", lambda: "critical")
     archived = _card(db, "old", status="archived")
-    excluded = [fix(db, archived)]
+    child = fix(db, archived)
+    missing = fix(db, "t_missing")
+    tick(db, spawn_fn)
+    assert marks(db, child)
+    assert not marks(db, missing)
+
+
+def test_invalid_monitor_refs(db, spawn_fn, monkeypatch):
+    monkeypatch.setattr(kbd, "_memory_pressure_level", lambda: "critical")
+    excluded = []
     for ref in ("email:thread:msg", "email:unknown:thread:msg", "slack:X1:msg", "slack:T1:C1:bad:msg"):
         excluded.append(kb.create_task(db, title="bad", assignee="engineering",
                                        body=f"[customer-origin] {ref} contact=Jane Doe"))
@@ -122,6 +131,32 @@ def test_structural_intake_and_lifts(db, spawn_fn, monkeypatch, capsys):
         assert priority(db, tid) == 9999
     urgent.print_mark(kb.list_events(db, plain), str)
     assert "Urgent (support rule) since" in capsys.readouterr().out
+
+
+def test_full_total_holds_fix_even_with_both_support_slots_free(db, spawn_fn, spawns):
+    parent = _running(db, 1, "other")[0]
+    child = fix(db, parent)
+    # Try the fix alone so the reserved answer slot cannot mask a broken total check.
+    tick(db, spawn_fn, max_in_progress=1)
+    assert marks(db, child) and not spawns
+    answer = _card(db, "answer", CAPTAIN)
+    tick(db, spawn_fn, max_in_progress=1)
+    assert spawns == [answer]
+
+
+def test_reopened_fix_marks_count_toward_two_active_fixes(db, spawn_fn, monkeypatch):
+    monkeypatch.setattr(kbd, "_memory_pressure_level", lambda: "critical")
+    parent = _card(db, "customer", status="done")
+    fixes = [fix(db, parent) for _ in range(2)]
+    tick(db, spawn_fn)
+    for tid in fixes:
+        assert marks(db, tid)
+        assert kb.block_task(db, tid, reason="waiting")
+        assert kb.unblock_task(db, tid)
+    third = fix(db, parent)
+    tick(db, spawn_fn)
+    assert not marks(db, third)
+    assert all(len(marks(db, tid)) == 1 for tid in fixes)
 
 
 def test_two_active_fixes_and_last_slot_for_answer(db, spawn_fn, spawns):

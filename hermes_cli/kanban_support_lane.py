@@ -117,7 +117,7 @@ def _fill(conn, lane, candidates, active_fixes):
     # One board-local lookup even for a large fan-out, without SQLite's variable limit.
     ids = {tid for _, _, parents in candidates for tid in parents}
     existing = {r[0] for r in conn.execute(
-        "SELECT id FROM tasks WHERE status != 'archived' AND id IN (SELECT value FROM json_each(?))",
+        "SELECT id FROM tasks WHERE id IN (SELECT value FROM json_each(?))",
         (json.dumps(list(ids)),)
     )} if ids else set()
     new = []
