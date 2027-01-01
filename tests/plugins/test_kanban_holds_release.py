@@ -165,6 +165,38 @@ def test_a_release_sentence_keeps_other_repos_on_the_merge_rule(db):
     assert on_dev == {"holds": {}}
 
 
+@pytest.mark.parametrize(
+    "words",
+    [
+        "includes #4396 and JackRKelly/assistant#7.",
+        "carrying #4396 and assistant#7.",
+        "includes #4396 and JackRKelly/assistant#7 lands.",
+    ],
+)
+def test_an_open_pr_in_another_repo_blocks_the_flag_however_it_is_worded(db, words):
+    park(db, "hold", "[hold:jack] Wake after the release " + words)
+    hold = hold_of(db)
+    assert hold["need"] == {"prs": ["JackRKelly/assistant#7"], "release": ["cybership-io/v2#4396"]}
+    open_other = prs_payload(pr_node("OPEN"), pr_node())
+    assert holds.live_facts("default", {"hold": hold}, run=stub(open_other, ahead(0), [])) == {"holds": {}}
+
+
+def test_a_bracketed_pr_in_a_release_sentence_needs_main_too(db):
+    park(db, "hold", "[hold:jack] Wake after the release merges #4251 [and #4809].")
+    assert hold_of(db)["need"] == {"release": ["cybership-io/v2#4251", "cybership-io/v2#4809"]}
+
+
+def test_a_release_sentence_about_another_repo_only_is_still_not_checked(db):
+    park(db, "hold", "[hold:jack] Wake after the release includes JackRKelly/assistant#7.")
+    assert "need" not in hold_of(db)
+
+
+@pytest.mark.parametrize("words", ["includes #4396 and docs#7.", "merges #4396 and docs#7."])
+def test_a_pr_whose_repo_is_unknown_means_no_check_at_all(db, words):
+    park(db, "hold", "[hold:jack] Wake after the release " + words)
+    assert "need" not in hold_of(db)
+
+
 WAITING = "[hold:captain] Waiting for the dev->main release carrying #4251 and #4809, then #4524 merge and release"
 
 

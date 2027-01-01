@@ -153,11 +153,14 @@ def _from_sentence(sentence):
     mentions = _CARD.findall(sentence)
     # The leading [hold:jack] tag names who paused it, not a second condition.
     plain = re.sub(r"\[[^\]]*\]", " ", sentence)
-    named = _named_prs(plain)
-    # A release end covers the main product repo only; other repos keep the merge rule below.
+    named = _named_prs(sentence)
+    # A release end covers the main product repo only.
     release_prs = [p for p in named if p[0] == _V2] if _RELEASE.search(plain) else []
-    # A PR only counts as the end when the sentence is about merging it.
-    prs = [p for p in _named_prs(sentence) if p not in release_prs] if "merg" in sentence.lower() else []
+    # A PR only counts as the end when the sentence is about merging it. Beside a release PR,
+    # one from another repo always counts: dropping it would flag the hold while it is open.
+    prs = [p for p in named if p not in release_prs] if release_prs or "merg" in sentence.lower() else []
+    if release_prs and re.search(r"#\d", _PR.sub(" ", sentence)):
+        release_prs = prs = []  # it also names a PR whose repo is unknown: nothing to check
     cards = mentions if _DONE_WORD.search(plain) and not _SECOND_HALF.search(plain) else []
     return _End(
         "sentence",
