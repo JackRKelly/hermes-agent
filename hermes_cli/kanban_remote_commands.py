@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -29,7 +30,7 @@ def _prepare(cfg, machine, task, run, deadline, flags):
             raise ValueError('unexpected credential')
         if result.returncode == 3:
             return {'machine': None, 'reason': ((result.stderr or '').strip() or 'local').splitlines()[0][:240]}
-        if result.returncode:
+        if result.returncode or '--no-place' in flags:
             raise ValueError('prepare failed')
         data = json.loads(result.stdout)
         cwd, env = data['cwd'], data['env']
@@ -77,13 +78,34 @@ def _reserve(conn, cfg, task, run, previous):
 
 def prepare_run(params, db):
     """False prevents admission until the helper confirms where retained work lives."""
+    try:
+        return _place(params, db)
+    except sqlite3.OperationalError:
+        # Unknown ownership isn't permission to start locally. Record a free reclaim.
+        with connect_closing(Path(db)) as conn:
+            return _stop(conn, params, 'cannot read remote work location')
+
+
+def _stop(conn, params, reason):
+    with kb.write_txn(conn):
+        kb._append_event(conn, params['task_id'], 'worker_stopped',
+                         dict(claim_lock=params['claim_lock'], cause=reason), run_id=params['run_id'])
+    return False
+
+
+def _place(params, db):
     task, run = params['task_id'], params['run_id']
     with connect_closing(Path(db)) as conn:
-        row = kb._latest_event(conn, task, 'remote_commands')
+        # Reviews share the card, not the builder's worktree or its restoration receipt.
+        row = conn.execute("""SELECT e.payload, e.run_id FROM task_events e JOIN task_runs r ON r.id=e.run_id
+            WHERE e.task_id=? AND e.kind='remote_commands' AND r.profile=(SELECT profile FROM task_runs WHERE id=?)
+            ORDER BY e.id DESC LIMIT 1""", (task, run)).fetchone()
         previous = json.loads(row[0]) if row else {}
-        if kb._latest_event(conn, task, 'remote_commands', run):
+        if row and row[1] == run:
             return not previous.get('keeps_work') or 'cwd' in previous
         try:
+            if not previous.get('keeps_work'):
+                conn.execute('PRAGMA busy_timeout=50')
             cfg = _config()
             deadline = time.monotonic() + float(cfg.get('prepare_timeout_seconds', 90))
             machine, flags = _reserve(conn, cfg, task, run, previous)
@@ -102,9 +124,7 @@ def prepare_run(params, db):
             if not previous.get('keeps_work'):
                 return True
             reason = 'cannot prepare retained remote work'
-        with kb.write_txn(conn):
-            kb._append_event(conn, task, 'worker_stopped', dict(claim_lock=params['claim_lock'], cause=reason), run_id=run)
-        return False
+        return _stop(conn, params, reason)
 
 
 def bind_remote(conn, context, policy):

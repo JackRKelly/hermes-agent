@@ -1920,9 +1920,7 @@ def _get_pre_tool_call_directive_details(
     """Check ``pre_tool_call`` hooks for ``{"action": "block", "message"}`` (veto; message becomes
     the tool result) or ``{"action": "approve", "message", "rule_key"?}`` (escalate ANY tool to the
     human-approval gate; ``rule_key`` picks the ``[a]lways`` allowlist grain). Precedence is
-    ``block`` > ``approve`` > none, not registration order: any plugin's valid veto wins over an
-    earlier plugin's request for human confirmation (#87420); among approves the first valid one
-    wins. Irrelevant returns are ignored."""
+    ``block`` > first valid ``approve`` > none, regardless of order (#87420). Irrelevant returns are ignored."""
     allowed = getattr(_thread_tool_whitelist, "allowed", None)
     if allowed is not None and tool_name not in allowed:
         fmt = getattr(_thread_tool_whitelist, "fmt", "Tool '{tool_name}' denied")
@@ -2027,21 +2025,23 @@ def _resolve_block_from_details(
 def _dispatch_pre_tool_call_hooks(
     tool_name: str, args: Optional[dict[str, Any]], **hook_kwargs: Any
 ) -> tuple[Optional[str], Optional[dict[str, Any]]]:
-    """Return the block message and merged modify args from one pre_tool_call pass."""
+    """Invoke ``pre_tool_call`` hooks once; return ``(block_message, modified_args)`` — the resolved
+    block/approve message (``None`` to proceed) and merged ``modify`` args (``None`` if none)."""
     details = _get_pre_tool_call_directive_details(tool_name, args, **hook_kwargs)
     block_msg = _resolve_block_from_details(
         details, tool_name, **{k: hook_kwargs.get(k, "") for k in ("turn_id", "tool_call_id", "session_id")})
-    if tool_name == 'terminal' and details.modified_args and details.modified_args.get('_run_on_main_mac') is True:
-        from tools.terminal_scope import HookHostRoute
-        details.modified_args['_run_on_main_mac'] = HookHostRoute('local')
+    from tools.terminal_scope import mark_hook_route
+    mark_hook_route(tool_name, details.modified_args)
     return (block_msg, details.modified_args)
+
 
 def get_pre_verify_continue_message(
     *, session_id: str = "", platform: str = "", model: str = "", coding: bool = False,
     attempt: int = 0, final_response: str = "", changed_paths: Optional[list[str]] = None,
 ) -> Optional[str]:
-    """First nonempty pre_verify continue or Claude-Code Stop block message keeps the turn going.
-    ``coding``/``attempt`` let hooks scope and self-throttle."""
+    """Check ``pre_verify`` hooks for ``{"action": "continue", "message"}`` (or Claude-Code Stop
+    ``{"decision": "block", "reason"}``) to keep the turn going; first non-empty message wins, any
+    other return lets the turn finish. ``coding``/``attempt`` let hooks scope and self-throttle."""
     hook_results = invoke_hook(
         "pre_verify", session_id=session_id, platform=platform, model=model, coding=coding,
         attempt=attempt, final_response=final_response, changed_paths=list(changed_paths or []),

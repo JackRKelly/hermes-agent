@@ -170,7 +170,51 @@ def _sweep(conn, run, monkeypatch):
     assert kb._latest_event(conn, task.id, 'reclaimed', run['run_id'])
 
 
-@pytest.mark.parametrize('case', ['placed', 'full', 'disabled', 'off', 'restore', 'wait', 'timeout', 'crash', 'invalid'])
+@pytest.mark.parametrize('review_enabled', [False, True])
+def test_retained_work_survives_review(board, monkeypatch, review_enabled):
+    conn, db, _ = board
+    task = kb.create_task(conn, title='build', assignee='builder', body='test')
+    kb.recompute_ready(conn)
+    cfg = remote._config()
+    cfg['profiles'] = ['builder', 'review'] if review_enabled else ['builder']
+    monkeypatch.setattr(remote, '_config', lambda: cfg)
+    calls = []
+
+    def helper(argv, **kwargs):
+        calls.append((os.environ['HERMES_PROFILE'], '--returning' in argv))
+        if os.environ['HERMES_PROFILE'] == 'review':
+            return subprocess.CompletedProcess(argv, 3, '', 'local review')
+        return subprocess.CompletedProcess(argv, 0, '{"cwd":"/work","env":{},"keeps_work":true}')
+
+    def start(claim):
+        assert claim
+        monkeypatch.setenv('HERMES_PROFILE', claim.assignee)
+        assert remote.prepare_run(dict(task_id=task, run_id=claim.current_run_id, claim_lock=claim.claim_lock), db)
+
+    monkeypatch.setattr(subprocess, 'run', helper)
+    start(kb.claim_task(conn, task))
+    assert kb.request_review(conn, task, reviewer='review', summary='built')
+    start(kb.claim_review_task(conn, task))
+    assert calls == [('builder', False)] + ([('review', False)] if review_enabled else [])
+    assert kb.request_changes(conn, task, reason='revise') == (True, 'builder')
+    start(kb.claim_task(conn, task))
+    assert calls[-1] == ('builder', True)
+
+
+def test_locked_board_before_placement(board, monkeypatch):
+    import sqlite3
+    from unittest.mock import Mock
+    conn, db, (run, _) = board
+    connect = Mock(side_effect=[sqlite3.OperationalError('database is locked'), remote.connect_closing(board='owned')])
+    monkeypatch.setattr(remote, 'connect_closing', connect)
+    monkeypatch.setattr(remote, '_config', dict)
+    claim = kb.get_task(conn, run['task_id'])
+    assert claim
+    assert not remote.prepare_run(dict(run, claim_lock=claim.claim_lock), db)
+    _sweep(conn, run, monkeypatch)
+
+
+@pytest.mark.parametrize('case', ['placed', 'full', 'disabled', 'off', 'override', 'restore', 'wait', 'timeout', 'crash', 'invalid'])
 def test_returning(board, monkeypatch, case):
     from unittest.mock import Mock, AsyncMock
     from hermes_cli import kanban_worker_client as client
@@ -181,7 +225,7 @@ def test_returning(board, monkeypatch, case):
         if '--returning' in argv:
             if case == 'timeout':
                 raise subprocess.TimeoutExpired(argv, 1)
-            if case != 'placed':
+            if case not in ('placed', 'override'):
                 return subprocess.CompletedProcess(argv, {'invalid': 0, 'crash': -9, 'wait': 4}.get(case, 3), '{', 'busy')
         return subprocess.CompletedProcess(argv, 0, '{"cwd":"/work","env":{},"keeps_work":true}')
     prepare = Mock(side_effect=helper)
@@ -198,7 +242,7 @@ def test_returning(board, monkeypatch, case):
     _sweep(conn, run, monkeypatch)
     if case == 'full':
         remote.prepare_run(other, db)
-    cfg['enabled'] = case != 'off'
+    cfg['enabled'] = case not in ('off', 'override')
     cfg['machines'][0]['enabled'] = case != 'disabled'
     claim = kb.claim_task(conn, task)
     assert claim
@@ -209,10 +253,10 @@ def test_returning(board, monkeypatch, case):
         client._submit()
     argv = prepare.call_args.args[0]
     assert '--returning' in argv and json.loads(argv[argv.index('--machine')+1])['name'] == 'mac'
-    assert ('--no-place' in argv) == (case in ('full', 'off', 'disabled'))
+    assert ('--no-place' in argv) == (case in ('full', 'off', 'disabled', 'override'))
     first = conn.execute("SELECT payload FROM task_events WHERE run_id=? AND kind='remote_commands' ORDER BY id", (run['run_id'],)).fetchone()
     assert json.loads(first[0])['keeps_work']
-    if case in ('wait', 'timeout', 'crash', 'invalid'):
+    if case in ('wait', 'timeout', 'crash', 'invalid', 'override'):
         submit.assert_not_called()
         assert latest(conn, run)['keeps_work']
         _sweep(conn, run, monkeypatch)

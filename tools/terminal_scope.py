@@ -62,6 +62,12 @@ class HookHostRoute(str):
     """JSON-compatible marker that a model argument cannot create, even on hook-skipping paths."""
 
 
+def mark_hook_route(tool_name, modified_args):
+    """Stamp only an explicit host request from the merged hook modifications."""
+    if tool_name == 'terminal' and modified_args and modified_args.get('_run_on_main_mac') is True:
+        modified_args['_run_on_main_mac'] = HookHostRoute('local')
+
+
 def hook_runs_locally(args):
     """Only placed terminals may take a hook's one-call host route."""
     return isinstance(args.get('_run_on_main_mac'), HookHostRoute) and bool((get_terminal_scope() or {}).get('TERMINAL_SSH_RUN'))
