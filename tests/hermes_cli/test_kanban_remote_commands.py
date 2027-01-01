@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
@@ -35,6 +36,52 @@ def latest(conn, run):
     return json.loads(kb._latest_event(conn, run['task_id'], 'remote_commands', run['run_id'])[0])
 
 
+def test_managed_tool_uses_submitter_placement(board, tmp_path, monkeypatch):
+    from tests.gateway.test_managed_turn_contract import assignment
+    conn, db, (run, _) = board
+    frame, _ = assignment(tmp_path, monkeypatch)
+    task = kb.get_task(conn, run['task_id'])
+    assert task
+    context = dict(run, db=db, board='owned', profile='review', workspace=str(tmp_path), workspaces_root=str(tmp_path),
+                   claim_lock=task.claim_lock, branch=None, tenant=None, goal_mode=False,
+                   max_runtime_seconds=None, skills=[], context='test')
+    frame.update(ignore_user_config=False, api_key='fixture')
+    frame['policy'].update(source='kanban', platform='cli', ignore_user_config=False, config_json='{}',
+                           kanban_json=json.dumps(context))
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, 'run', lambda *a, **kw: subprocess.CompletedProcess(a, 0, '{"cwd":"/work","env":{}}'))
+        remote.prepare_run(run, db)
+    # Bind before runtime imports, just as in a fresh exec. DirectSDK hands standard
+    # function calls to Hermes; intercept only at terminal backend acquisition.
+    child = subprocess.run([sys.executable, '-c', '''
+import json, sys
+from agent.managed_worker import bind_worker_policy
+frame = json.load(sys.stdin)
+bind_worker_policy(frame)
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from pytest import MonkeyPatch
+from tests.gateway.test_managed_worker_route_key import _execute
+from tests.agent.test_sequential_tool_timeout import _make_agent, _tool_call
+from tools.terminal_scope import terminal_env
+seen = []
+def acquire(plan, task_id):
+    seen.append((plan.env_type, plan.cwd, terminal_env('TERMINAL_SSH_TOKEN_NAME')))
+    raise RuntimeError('stop before connecting')
+agent = _make_agent(Path(frame['home']))
+def turn():
+    call = _tool_call('one')
+    call.function.name = 'terminal'
+    call.function.arguments = json.dumps({'command': 'hostname'})
+    with patch('tools.terminal_tool._acquire_env', acquire):
+        agent._execute_tool_calls_sequential(SimpleNamespace(tool_calls=[call]), [], 'sid')
+_execute(frame, MonkeyPatch(), turn=turn)
+assert seen == [('ssh', '/work', 'TEST_REMOTE_TOKEN')], seen
+'''], input=json.dumps(frame), text=True, capture_output=True, timeout=60, check=False)
+    assert child.returncode == 0, child.stderr
+
+
 @pytest.mark.parametrize('cfg', [{}, {'enabled': False}, {'enabled': True, 'profiles': ['other']}])
 def test_local_default(board, monkeypatch, cfg):
     conn, db, (run, _) = board
@@ -67,12 +114,24 @@ def test_reservation_retry_and_binding(board, monkeypatch):
         future.result()
     remote.prepare_run(one, db)
     assert len(calls) == 1
-    assert latest(conn, one) == dict(machine='mac', host='h', user='u', cwd='/work', env={'LABEL': 'a b'})
+    assert latest(conn, one) == dict(machine='mac', host='h', user='u', cwd='/work', env={'LABEL': 'a b'},
+                                     github_token_env='TEST_REMOTE_TOKEN')
     policy = {'terminal_json': '{}'}
     remote.bind_remote(conn, two, policy)
     assert policy['terminal_json'] == '{}'
     remote.bind_remote(conn, one, policy)
     assert json.loads(policy['terminal_json'])['TERMINAL_SSH_SYNC_FILES'] == 'false'
+
+
+def test_old_placement_records_local_fallback(board):
+    conn, _, (run, _) = board
+    with kb.write_txn(conn):
+        kb._append_event(conn, run['task_id'], 'remote_commands', dict(machine='mac', host='h', user='u', cwd='/w', env={}),
+                         run_id=run['run_id'])
+    policy = {'terminal_json': '{}'}
+    remote.bind_remote(conn, run, policy)
+    assert policy['terminal_json'] == '{}'
+    assert latest(conn, run) == {'machine': None, 'reason': 'local: bind failed (missing github_token_env)'}
 
 
 @pytest.mark.parametrize('code,output', [(3, ''), (1, ''), (0, '{'), (0, '{}'), (0, '{"cwd":"/w","env":{"GH_TOKEN":"dummy"}}'), (None, '')])

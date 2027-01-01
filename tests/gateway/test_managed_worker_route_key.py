@@ -28,7 +28,7 @@ def _minimax_frame(tmp_path, monkeypatch, api_key=None):
     return {**frame, 'policy': policy, 'api_key': api_key}
 
 
-def _execute(frame, monkeypatch, base=object, built=None, result=None, sent=None):
+def _execute(frame, monkeypatch, base=object, built=None, result=None, sent=None, turn=None):
     from agent import managed_worker as worker
     built = {} if built is None else built
 
@@ -38,7 +38,10 @@ def _execute(frame, monkeypatch, base=object, built=None, result=None, sent=None
             if base is not object:
                 super().__init__(**kwargs)
             self.session_prompt_tokens = self.session_completion_tokens = 0
+            self.session_id = kwargs['session_id']
         def run_conversation(self, text, **kwargs):
+            if turn:
+                turn()
             return dict(result or {'final_response': 'ok', 'completed': True})
 
     class Store:
