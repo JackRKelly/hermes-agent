@@ -1,5 +1,8 @@
 """Opt-in SSH placement shared by the submitter and its fresh managed worker."""
 import json
+import logging
+from collections import Counter
+from functools import lru_cache
 import math
 import os
 import re
@@ -75,26 +78,96 @@ def _free(machines, used):
     return max(available, key=room, default=None), len(available)
 
 
+@lru_cache(maxsize=1)
+def _invalid_total():
+    logging.getLogger(__name__).warning('Ignoring kanban.remote_commands.max_total: expected a positive integer')
+
+
 class _Places:
-    """Board-local estimate only. The submitter still reserves under the write lock."""
+    """One tick's estimate. Only the submitter makes a binding reservation."""
 
     def __init__(self, conn, cfg):
         self.conn, self.cfg = conn, cfg
-        self.used = {}
-        self.history = {}
+        self.limit = cfg.get('max_total')
+        if 'max_total' in cfg and (type(self.limit) is not int or self.limit < 1):
+            _invalid_total()
+            self.limit = None
+        self.used, self.placed, self.remote = Counter(), Counter(), Counter()
+        self.history, self.paused, self.success = {}, {}, {}
+        self.total = self.main = 0
+        self.path = conn.execute('PRAGMA database_list').fetchone()[2]
+        self._read(conn)
+
+    def _recent(self, conn):
+        for stamp, payload in conn.execute("""SELECT created_at,payload FROM task_events
+                WHERE kind='remote_commands' AND created_at>? ORDER BY created_at,id""", (int(time.time())-600,)):
+            data = json.loads(payload)
+            for name in data.get('unavailable', []):
+                if self.success.get(name, 0) <= stamp:
+                    self.paused[name] = max(self.paused.get(name, 0), stamp+600)
+            name = data.get('machine')
+            if name and data.get('cwd'):
+                self.success[name] = max(self.success.get(name, 0), stamp)
+                if self.paused.get(name, 0) <= stamp+600:
+                    self.paused.pop(name, None)
+
+    def _read(self, conn):
+        # A caller can pass a named board connection without passing its slug.
+        if conn is not self.conn and conn.execute('PRAGMA database_list').fetchone()[2] == self.path:
+            return 0
+        self._recent(conn)
+        before = self.total
         pending = []
-        for task, profile, event, machine in conn.execute("""SELECT r.task_id,r.profile,e.id,json_extract(e.payload,'$.machine')
-                FROM task_runs r LEFT JOIN task_events e ON e.id=(SELECT max(id) FROM task_events
-                WHERE task_id=r.task_id AND run_id=r.id AND kind='remote_commands') WHERE r.status='running'"""):
-            if profile not in cfg['profiles']:
-                continue
-            if not event:
-                pending.append((task, profile))
-            elif machine:
-                self.used[machine] = self.used.get(machine, 0) + 1
-        # Assign unknown starts after known placements, in the same order as _reserve.
-        for task, profile in pending:
-            self.started(task, profile)
+        for task, profile, payload, marked in conn.execute("""SELECT t.id,t.assignee,e.payload,
+                EXISTS(SELECT 1 FROM task_events WHERE run_id=t.current_run_id AND kind='remote_only')
+                FROM tasks t LEFT JOIN task_events e ON e.id=(SELECT max(id) FROM task_events
+                WHERE run_id=t.current_run_id AND kind='remote_commands') WHERE t.status='running'"""):
+            self.total += 1
+            data = json.loads(payload) if payload else {}
+            name = data.get('machine')
+            if name:
+                self.used[name] += 1
+            elif not payload:
+                pending.append((task, profile, marked))
+            # A reservation can fall back until a receipt arrives, unless marked.
+            if marked or (name and data.get('cwd')):
+                if name:
+                    self.placed[name] += 1
+                if conn is self.conn and profile in self.cfg['profiles']:
+                    self.remote[profile] += 1
+            else:
+                self.main += 1
+        for task, profile, marked in pending:
+            self.started(task, profile, marked, conn)
+        return self.total - before
+
+    def line(self, cap):
+        parts = [f'main Mac {self.main}/{cap or "-"}']
+        for m in self.cfg['machines']:
+            name = m['name']
+            until = self.paused.get(name)
+            pause = time.strftime(' paused until %H:%M:%S %Z', time.localtime(until)) if until else ''
+            parts.append(f"{name} {self.placed[name]}/{m['max_running'] if m.get('enabled', True) else 0}{pause}")
+        return ', '.join([*parts, f'total {self.total}/{self.limit or cap or "-"}'])
+
+    def waiting(self, task, profile, dry_run):
+        if profile not in self.cfg['profiles']:
+            return False
+        last, run = self._last(task, profile)
+        if not last.get('keeps_work'):
+            return False
+        machines = _machines(self.cfg, last)
+        if not machines or not machines[0].get('enabled', True) or _free(machines, self.used)[0]:
+            return False
+        # Scope the clock to the attempt retaining work, not the lifetime of the card.
+        wait = self.conn.execute("SELECT created_at FROM task_events WHERE run_id=? AND kind='remote_wait'", (run,)).fetchone()
+        if wait:
+            return time.time() - wait[0] < 1800
+        if not dry_run:
+            with kb.write_txn(self.conn):
+                kb._append_event(self.conn, task, 'remote_wait',
+                                 {'reason': f"waiting for a place on {last['machine']}"}, run_id=run)
+        return True
 
     def _last(self, task, profile):
         key = task, profile
@@ -111,25 +184,30 @@ class _Places:
             # One failed try per card/profile until normal placement succeeds, not one per tick.
             if run and (not last.get('machine') or last.get('reason')):
                 return False
-            machine, _ = _free(_machines(self.cfg, last), self.used)
+            machine, _ = self._choice(last, True)
             return machine is not None
         except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError):
             return False
 
-    def started(self, task, profile):
+    def _choice(self, last, marked):
+        return _free([m for m in _machines(self.cfg, last) if not marked or m['name'] not in self.paused], self.used)
+
+    def started(self, task, profile, marked=False, conn=None):
         """Charge a pending start now so later rows cannot reuse its place this tick."""
         if profile in self.cfg['profiles']:
             try:
-                last, _ = self._last(task, profile)
-                machine, _ = _free(_machines(self.cfg, last), self.used)
+                last, _ = _previous(conn, task, profile) if conn else self._last(task, profile)
+                machine, _ = self._choice(last, marked)
             except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError):
                 machine, _ = _free(self.cfg['machines'], self.used)
             if machine:
                 name = machine['name']
-                self.used[name] = self.used.get(name, 0) + 1
+                self.used[name] += 1
+                if marked:
+                    self.placed[name] += 1
 
 
-def remote_places(conn):
+def remote_places(conn, board=None):
     """Estimate once per pressured board, counting unplaced runs and failing closed on config errors."""
     try:
         cfg = _config()
@@ -145,7 +223,10 @@ def remote_places(conn):
             fields.extend([m['name'], m['host'], m['user']])
         if not all(isinstance(s, str) and s.strip() for s in fields):
             return None
-        return _Places(conn, cfg)
+        from hermes_cli import kanban_db_dispatch as dispatch
+        places = _Places(conn, cfg)
+        dispatch.count_running_tasks_other_boards(board, count=places._read)
+        return places
     except (Exception, SystemExit):  # health: allow BLE001 -- unreadable config cannot lift the hold
         return None
 
@@ -202,6 +283,12 @@ def _try_machines(conn, cfg, task, run, previous, deadline):
         limit = now + (deadline - now) / count if count > 1 and not flags else deadline
         result = _prepare(cfg, machine, task, run, limit, flags)
         if isinstance(result, dict):
+            if result.get('keeps_work') and result.get('reason'):
+                failures[machine['name']] = result['reason']
+                if '--no-place' in flags:
+                    result['reason'] = f"waiting for a place on {machine['name']}"
+            if failures:
+                result['unavailable'] = list(failures)
             return result, True
         failures[machine['name']] = result
         if count <= 1 or time.monotonic() >= deadline:
@@ -211,7 +298,7 @@ def _try_machines(conn, cfg, task, run, previous, deadline):
     if len(cfg['machines']) > 1:
         width = max(5, (240 + len('; ')) // len(failures) - len('; '))
         reason = '; '.join(f'{name[:width // 2]}: {why}'[:width] for name, why in failures.items())
-    return {'machine': None, 'reason': reason[:240]}, True
+    return {'machine': None, 'reason': reason[:240], 'unavailable': list(failures)}, True
 
 
 def prepare_run(params, db):
@@ -257,7 +344,8 @@ def _run_history(conn, task, run):
 def _place(params, db):
     task, run = params['task_id'], params['run_id']
     with connect_closing(Path(db)) as conn:
-        marked = bool(kb._latest_event(conn, task, 'remote_only', run))
+        marker = kb._latest_event(conn, task, 'remote_only', run)
+        marked = bool(marker)
         previous, last_run = _run_history(conn, task, run)
         if last_run == run:
             if marked and 'cwd' not in previous:
@@ -268,6 +356,8 @@ def _place(params, db):
             if optional:
                 conn.execute('PRAGMA busy_timeout=50')
             cfg = _config()
+            if marker and (paused := json.loads(marker[0] or '{}').get('paused')):
+                cfg = dict(cfg, machines=[m for m in cfg['machines'] if m['name'] not in paused])
             deadline = time.monotonic() + float(cfg.get('prepare_timeout_seconds', 90))
             placement, optional_start = _try_machines(conn, cfg, task, run, previous, deadline)
             if not placement:

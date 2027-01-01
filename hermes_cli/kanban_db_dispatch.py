@@ -1989,7 +1989,7 @@ def count_running_tasks(conn: sqlite3.Connection) -> int:
         return 0
 
 
-def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
+def count_running_tasks_other_boards(board: Optional[str] = None, *, count=count_running_tasks) -> int:
     """Total ``running`` tasks across every board EXCEPT ``board``.
 
     Caps bound the HOST, but each board's tick only sees its own DB; without
@@ -2017,7 +2017,7 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
                 continue
             other = _kbc.connect(board=slug)
             try:
-                total += count_running_tasks(other)
+                total += count(other)
             finally:
                 with contextlib.suppress(Exception):
                     other.close()
@@ -2145,7 +2145,7 @@ def _dispatch_lane_task(
     disk: Optional[_kbdg.DiskSnapshot] = None,
     soft_hold_ok: bool = False,
     claims_stopped: Optional[Callable[[], bool]] = None,
-    remote_only: bool = False,
+    remote_only: bool = False, places=None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -2174,14 +2174,11 @@ def _dispatch_lane_task(
                     _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
         return False
     if _kbcaps.lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, per_profile_running, disk,
-                         soft_hold_ok):
+                         soft_hold_ok, places):
         return False
 
     def _count_spawn(name: str) -> None:
-        # Later rows in this tick respect the per-profile cap; subsequent
-        # ticks re-query from the DB.
-        if per_profile_cap is not None and name:
-            per_profile_running[name] = per_profile_running.get(name, 0) + 1
+        _kbcaps.count_spawn(task_id, name, per_profile_cap, per_profile_running, places, remote_only)
 
     if dry_run:
         result.spawned.append((task_id, assignee, ""))
@@ -2193,7 +2190,7 @@ def _dispatch_lane_task(
         return False
     stage = 'remote_only mark'
     try:
-        _kbcaps.mark_remote_only(conn, claimed, remote_only)
+        _kbcaps.mark_remote_only(conn, claimed, remote_only, places)
         stage = 'workspace'
         resolved_branch_name = None
         if claimed.workspace_kind == "worktree":
@@ -2316,15 +2313,11 @@ def _any_spawnable_review(
     review_rows: list[sqlite3.Row],
     *,
     per_profile_cap: Optional[_kcaps.ProfileCapPolicy] = None,
-    per_profile_running: Optional[dict[str, int]] = None,
+    per_profile_running: Optional[dict[str, int]] = None, places=None,
 ) -> bool:
     """Mirror review dispatch gates before reserving ready-lane capacity.
 
-    Unavailable profile metadata retains the historic fail-open behavior. A
-    review row that :func:`_dispatch_lane_task` would refuse this tick — its
-    assignee already at the per-profile cap, or respawn-guarded — cannot
-    consume the reservation, so it must not withhold capacity from an
-    otherwise ready task (one such row would pin ``ready_budget`` to 0).
+    A review that cannot start must not pin the ready budget to zero.
     """
     if not review_rows:
         return False
@@ -2338,7 +2331,8 @@ def _any_spawnable_review(
             continue
         limit = per_profile_cap.limit(assignee) if per_profile_cap is not None else None
         if limit is not None and running.get(assignee, 0) >= limit:
-            continue
+            if not (places and places.limit and places.eligible(row)):
+                continue
         if _kbpb.paused(conn, assignee, task_id=row["id"]) or _kbcaps.provider_reserved(conn, row["id"], assignee):
             continue
         if check_respawn_guard(conn, row["id"], lane="review") is None:
@@ -2402,37 +2396,35 @@ def _dispatch_once_locked(
     )
     if _kbdg.hold_all_lanes(conn, result, disk, dry_run=dry_run):
         return result
-    # Per-profile cap (#21582): no single profile's local model / API quota /
-    # browser pool is melted by a fan-out. Deferred tasks go to
-    # skipped_per_profile_capped, not skipped_unassigned. Counted BEFORE the
-    # fast lane so its spawns count against the profile in the row loop below,
-    # and before the review reservation, which must see the rows that loop refuses.
+    from hermes_cli.kanban_remote_commands import remote_places
+    places = remote_places(conn, board)
     per_profile_cap, per_profile_running = _kbcaps.per_profile_state(
         conn, _kcaps.ProfileCapPolicy.build(max_in_progress_per_profile, max_in_progress_by_profile))
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running, disk=disk,
-        claims_stopped=claims_stopped,
+        claims_stopped=claims_stopped, places=places,
     )
-    fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs, max_spawn, max_in_progress)
+    host, total = _kbcaps.placement_caps(places, max_in_progress, per_profile_running)
+    fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs, max_spawn, host)
     may_spawn, spawn_budget = _kbcaps.tick_spawn_budget(
-        conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
+        conn, result, max_spawn=max_spawn, max_in_progress=total, board=board,
     )
     spawn_budget = _kbcaps.budget_after_fast_lane(result, spawn_budget, fast, dry_run=dry_run)
-    # The fast lane already spawned or recorded the rows it tried.
     rows = _dispatch_rows(conn, include_review=review_dispatch_enabled())
     rows = _kbcaps.rows_after_fast_lane(rows, fast)
     if not may_spawn:
         result.held_cap = sum(1 for r in rows if r["status"] == "ready")
-        return result
-
-    budget = _kbcaps.RowBudget(conn, board, rows, fast, spawn_budget, cpu_tick, per_profile_cap, per_profile_running)
+        return _kbcaps.log_places(result, places, max_in_progress)
+    budget = _kbcaps.RowBudget(conn, board, rows, fast, spawn_budget, cpu_tick, per_profile_cap, per_profile_running,
+                               places, max_in_progress)
     default_assignee = _resolve_default_assignee(default_assignee)
     for row in rows:
-        if budget.held(row, result):
+        if budget.held(row, result, dry_run=dry_run):
             continue
         lane_kwargs['remote_only'] = budget.remote_only
+        lane_kwargs['per_profile_cap'] = None if places and places.limit and budget.remote_only else per_profile_cap
         if row["status"] == "review":
             if not row["assignee"]:
                 # Review rows never take ``default_assignee``: an unassigned card waits.
@@ -2442,8 +2434,6 @@ def _dispatch_once_locked(
             continue
         row_assignee = row["assignee"]
         if not row_assignee:
-            # Honour kanban.default_assignee so an unassigned task doesn't
-            # park in 'ready' forever.
             if not default_assignee or not _apply_default_assignee(
                 conn, row["id"], default_assignee, dry_run=dry_run,
             ):
@@ -2453,7 +2443,7 @@ def _dispatch_once_locked(
             result.auto_assigned_default.append(row["id"])
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             budget.started(row, row_assignee)
-    return result
+    return _kbcaps.log_places(result, places, max_in_progress)
 
 
 @overload

@@ -54,6 +54,7 @@ def test_next_machine(board, fleet, monkeypatch, code):
     assert 0 < calls[1][1] <= 90 - now[0]
     assert latest(conn, one)['cwd'] == '/work'
     assert latest(conn, one)['machine'] == 'pc'
+    assert latest(conn, one)['unavailable'] == ['mac']
     assert not kb._latest_event(conn, one['task_id'], 'worker_stopped', one['run_id'])
 
 
@@ -99,7 +100,7 @@ def test_retained_after_retry(board, fleet, monkeypatch):
     returning_calls = _fake(monkeypatch, lambda *_: (5, 'offline'))
     assert not remote._place(retry, db)
     assert len(calls) == 2 and [(n, returning) for n, _, returning in returning_calls] == [('pc', True)]
-    assert latest(conn, retry) == {'machine': 'pc', 'keeps_work': True, 'reason': 'prepare failed'}
+    assert latest(conn, retry) == {'machine': 'pc', 'keeps_work': True, 'reason': 'prepare failed', 'unavailable': ['pc']}
 
 
 def test_concurrent_retry_releases_first_slot(board, fleet, monkeypatch):
