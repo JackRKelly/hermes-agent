@@ -306,7 +306,7 @@ def test_a_two_card_end_needs_every_card_done(db):
     park(db, "hold", "[hold:captain] Lifts when t_aaaaaaaa, t_bbbbbbbb are done.")
     assert "ready" not in hold_of(db)
     db.execute("UPDATE tasks SET status='done' WHERE id='t_bbbbbbbb'")
-    assert hold_of(db)["ready"] == "\u201cBase work\u201d and \u201cOther work\u201d is done"
+    assert hold_of(db)["ready"] == "\u201cBase work\u201d and \u201cOther work\u201d are done"
 
 
 @pytest.mark.parametrize(
