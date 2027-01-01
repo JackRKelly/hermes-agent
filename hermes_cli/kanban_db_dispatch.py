@@ -1756,15 +1756,9 @@ def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
     return bool(to) and "from" in data and data["from"] != to
 
 
-def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
-    """``hermes_cli.profiles.profile_exists``, or ``None`` when it cannot be
-    imported (local import avoids a cycle; callers fall back to trusting the
-    assignee).
-
-    When ``kanban.dispatch_profiles`` is set (#110995) the returned predicate
-    additionally requires the assignee to be listed, fail-closed — so a card
-    assigned to ``default`` is only claimable by homes that opted into it.
-    Foreign assignees land in the existing ``skipped_nonspawnable`` bucket.
+def _profile_exists_fn(*, lane_exception: Optional[Callable[[], bool]] = None) -> Optional[Callable[[str], bool]]:
+    """If profiles cannot be imported, return ``None`` so callers trust the assignee.
+    Only a miss on a nonempty list needs the extra lane provenance queries.
     """
     try:
         from hermes_cli.profiles import normalize_profile_name, profile_exists
@@ -1779,7 +1773,9 @@ def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
             canon = normalize_profile_name(name)
         except ValueError:
             return False
-        return canon in allowlist and bool(profile_exists(name))
+        if canon not in allowlist and not (allowlist and lane_exception and lane_exception()):
+            return False
+        return bool(profile_exists(name))
 
     return _gated
 
@@ -1787,15 +1783,13 @@ def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
 def _dispatch_profile_allowlist(normalize_profile_name) -> Optional[frozenset]:
     """Per-home claim allowlist ``kanban.dispatch_profiles`` (#110995).
 
-    On a shared board (one ``kanban.db`` mounted across several Hermes homes),
-    every home's ``profile_exists`` returns True for ``default`` — the root
-    profile every home has — so a card assigned to ``default`` is claimable by
-    every home's dispatcher. A home opts out of foreign claims by declaring
-    which assignees it may claim::
+    Every home has ``default``. To avoid foreign claims on a shared board, list assignees::
 
         kanban:
           dispatch_profiles: ["sage", "researcher"]   # or "sage,researcher"
 
+    With at least one valid name, enabled fast lanes may also claim reserved replies,
+    their full run after handoff and approved sends for existing local profiles.
     Returns ``None`` only when the key is absent from the user config (upstream
     behavior: any existing profile is claimable). A present value is
     fail-closed: an empty list, ``null`` or a bare ``dispatch_profiles:`` claims
@@ -1823,11 +1817,16 @@ def _dispatch_profile_allowlist(normalize_profile_name) -> Optional[frozenset]:
             "claims no cards; omit the key to allow any existing profile"
         )
         return frozenset()
-    names = [str(n) for n in raw] if isinstance(raw, (list, tuple)) else str(raw).split(",")
+    from hermes_cli.profiles import validate_profile_name
+    names = raw.split(",") if isinstance(raw, str) else raw
+    if not isinstance(names, (list, tuple)):
+        return frozenset()
     allowed = set()
     for n in names:
         try:
-            allowed.add(normalize_profile_name(n))
+            name = normalize_profile_name(n)
+            validate_profile_name(name)
+            allowed.add(name)
         except ValueError:
             continue
     return frozenset(allowed)
@@ -2144,6 +2143,7 @@ def _dispatch_lane_task(
     per_profile_running: dict[str, int],
     disk: Optional[_kbdg.DiskSnapshot] = None,
     soft_hold_ok: bool = False,
+    fast_lane: Optional[_kbcaps.FastLaneSettings] = None,
     claims_stopped: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
@@ -2159,8 +2159,8 @@ def _dispatch_lane_task(
     # Only the reserved lane can request a bounded first draft claim.
     reply = lane == 'reply'
     from hermes_cli import kanban_reply_lane
-    # Control-plane assignees without a profile would loop ready -> crash -> ready.
-    profile_exists = _profile_exists_fn()
+    profile_exists = _profile_exists_fn(lane_exception=lambda: kanban_reply_lane.claim_exception(
+        conn, task_id, assignee, lane, fast_lane))
     if profile_exists is not None and not profile_exists(assignee):
         result.skipped_nonspawnable.append(task_id)
         # Per-task diagnostic so ``show``/``tail`` name the missing profile instead of leaving
@@ -2415,7 +2415,7 @@ def _dispatch_once_locked(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running, disk=disk,
-        claims_stopped=claims_stopped,
+        claims_stopped=claims_stopped, fast_lane=fast_lane,
     )
     fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs, max_spawn, max_in_progress)
     may_spawn, spawn_budget = _kbcaps.tick_spawn_budget(

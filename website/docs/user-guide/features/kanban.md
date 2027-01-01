@@ -391,10 +391,11 @@ gate checks `profile_exists(assignee)` against the *claiming* home, and without
 further configuration every home's dispatcher considers a card assigned to
 `default` claimable, so the wrong home can claim and run it. Either give each
 home unique profile names and never assign cards to `default` on a shared board,
-or set `kanban.dispatch_profiles` per home to declare exactly which assignees
-that home may claim — anything else lands in the dispatcher's
-`skipped_nonspawnable` bucket instead of spawning, and no longer counts as
-spawnable work for the gateway's wake-up probe.
+or set `kanban.dispatch_profiles` per home to limit which assignees it may claim.
+If the list contains at least one valid name, the matching lanes enabled under
+`kanban.fast_lane` may also start reserved reply drafts, their full run after
+`reply_handoff`, and approved sends for existing local profiles. Support or
+urgent status alone never grants this exception.
 
 ### Idempotent create (for automation / webhooks)
 
@@ -1026,7 +1027,7 @@ All commands are also available as a slash command in the interactive CLI and in
 | `kanban.cpu_guard` | off | Read every gateway tick. Example: `{hold_below_idle_pct: 15, ease_below_idle_pct: 20, window_minutes: 5, min_running: 8}`. An absent or invalid block disables the guard; an invalid block logs one warning until corrected or removed. |
 | `kanban.max_in_progress_by_profile` | `{}` | Per-lane overrides of `max_in_progress_per_profile`, as `{profile: N}` — e.g. a builder lane at 7 while every other profile stays at a per-profile cap of 4. |
 | `kanban.fast_lane` | `created_by: []` (off), `max_running: 2` | Opt-in lane for short, latency-bound cards such as email reply drafts. Ready cards whose `created_by` is in `fast_lane.created_by` spawn first each tick and ignore `max_in_progress`, `max_spawn` and `max_in_progress_per_profile`, while fewer than `fast_lane.max_running` cards from those creators are running on the board. Chosen by who created the card, never by priority, so a high-priority build cannot use it. Only cards created outside the worker fleet qualify (from a cron script, a monitor or your own shell): a card created inside a dispatched worker, through the CLI, the kanban tools or the Python API, never takes the lane or counts toward `max_running`, whatever `--created-by` it claims. Still enforced: memory pressure (critical spawns nothing, elevated allows one new worker per tick in total), profile existence, the provider breaker and the respawn guard. Fast-lane runs count as running, so the normal lanes see that capacity as used. They appear in `hermes kanban dispatch` output (`fast_lane_spawned` in `--json`), the `fast_lane_spawned` count of the health snapshot, and the gateway's tick log line. Review-lane cards never use it. |
-| `kanban.dispatch_profiles` | unset (any existing profile) | Per-home claim allowlist for boards shared across Hermes homes. When the key is present, this home's dispatcher only claims cards whose assignee is listed — fail-closed: an empty list, `null` or a bare `dispatch_profiles:` claims nothing, and a config read that fails logs a warning and claims nothing; other assignees land in `skipped_nonspawnable`. Only omitting the key means "any existing profile". `hermes kanban diagnostics` prints the resolved value for this home (`any`, the listed names, or `none (fail-closed: …)`). See [Shared boards across homes](#shared-boards-across-homes). |
+| `kanban.dispatch_profiles` | unset (any existing profile) | Per-home claim allowlist for boards shared across Hermes homes. Unlisted assignees land in `skipped_nonspawnable` except for the [reply and approved-send exceptions](#shared-boards-across-homes). An empty list, `null`, a list with no valid names or an unreadable config stops all claims, including those exceptions. `hermes kanban diagnostics` prints the resolved value for this home (`any`, the listed names, or `none (fail-closed: …)`). |
 | `kanban.auto_promote_children` | `true` | After `decompose_triage_task()` produces children with no parent-blocker dependencies, they're automatically promoted to `ready` so the dispatcher can pick them up. Set to `false` to require manual review — children stay in `todo` until you promote them. |
 | `kanban.default_workdir` | unset | Board-level default working directory applied to new tasks when neither `--workspace` nor the task itself overrides it. Per-task `workspace:` still wins. |
 
