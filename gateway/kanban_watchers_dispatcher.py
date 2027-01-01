@@ -14,10 +14,12 @@ import threading
 import time
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from gateway.kanban_watchers_common import _board_slugs, _positive_int_setting, logger
 from hermes_cli.kanban_caps import CapsReloader, KanbanCaps, parse_caps, write_live_caps
+from hermes_cli.kanban_cpu_guard import CpuGuard, CpuTick
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db_dispatch_caps import FastLaneSettings
@@ -186,6 +188,9 @@ class _KanbanDispatcher:
         self.disabled_corrupt_boards: dict[str, tuple[tuple[str, int | None, int | None], float]] = {}
         # Live caps: the baseline is the boot config, so an unchanged file never logs or re-applies.
         self.caps_reloader = CapsReloader(settings.configured_caps, boot_kanban_cfg or {})
+        self.cpu_guard = CpuGuard()
+        self.cpu_config = (boot_kanban_cfg or {}).get("cpu_guard")
+        self.cpu_tick: CpuTick | None = None
         # The config.yaml this dispatcher reads, recorded so `hermes kanban caps set` can refuse
         # to edit a different profile's file (a write the dispatcher would never see).
         self.config_path = config_path
@@ -219,6 +224,7 @@ class _KanbanDispatcher:
         Returns True when the caps changed. Only future spawns see the new values: running workers
         are never reclaimed, so lowering a cap just holds new spawns until the count drops below it.
         """
+        self.cpu_config = (kanban_cfg or {}).get("cpu_guard")
         caps = self.caps_reloader.poll(kanban_cfg)
         if caps is None:
             return False
@@ -292,7 +298,7 @@ class _KanbanDispatcher:
                 kwargs["claims_stopped"] = self.stopping
             with _kb.pin_first_board_resolution():
                 conn = _kbc().connect(board=slug)
-                return _kbd().dispatch_once(conn, board=slug, **kwargs)
+                return _kbd().dispatch_once(conn, board=slug, cpu_tick=self.cpu_tick, **kwargs)
         except Exception as exc:
             if self.is_corrupt_board_db_error(exc):
                 self.disabled_corrupt_boards[slug] = (fingerprint, time.monotonic())
@@ -315,10 +321,14 @@ class _KanbanDispatcher:
     def tick_once(self) -> list[tuple[str, Optional[object]]]:
         """Run one dispatch_once per board. Returns (slug, result) pairs."""
         results: list[tuple[str, Optional[object]]] = []
+        now = monotonic()
+        self.cpu_tick = self.cpu_guard.begin(self.cpu_config, now, logger)
         for slug in self._board_slugs():
             if self.stopping():
                 break
             results.append((slug, self.tick_once_for_board(slug)))
+        self.cpu_guard.finish(self.cpu_tick, now, logger)
+        self.cpu_tick = None
         return results
 
     def ready_nonempty(self) -> bool:
