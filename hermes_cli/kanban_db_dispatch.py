@@ -2177,10 +2177,7 @@ def _dispatch_lane_task(
                          soft_hold_ok, places):
         return False
 
-    def _count_spawn(name: str) -> None:
-        # Later rows in this tick respect the per-profile cap and the placement estimate;
-        # subsequent ticks re-query from the DB.
-        _kbcaps.count_spawn(task_id, name, per_profile_cap, per_profile_running, places, remote_only)
+    _count_spawn = _kbcaps.spawn_counter(task_id, per_profile_cap, per_profile_running, places, remote_only)
 
     if dry_run:
         result.spawned.append((task_id, assignee, ""))
@@ -2323,8 +2320,7 @@ def _any_spawnable_review(
     review row that :func:`_dispatch_lane_task` would refuse this tick — its
     assignee already at the per-profile cap (unless a free remote place lets it
     start remote-only), or respawn-guarded — cannot consume the reservation, so
-    it must not withhold capacity from an otherwise ready task (one such row
-    would pin ``ready_budget`` to 0).
+    it must not pin ``ready_budget`` to 0 for an otherwise ready task.
     """
     if not review_rows:
         return False
@@ -2337,9 +2333,9 @@ def _any_spawnable_review(
         if profile_exists is not None and not profile_exists(assignee):
             continue
         limit = per_profile_cap.limit(assignee) if per_profile_cap is not None else None
-        if limit is not None and running.get(assignee, 0) >= limit:
-            if not (places and places.limit and places.eligible(row)):
-                continue
+        if limit is not None and running.get(assignee, 0) >= limit and not (
+                places and places.limit and places.eligible(row)):
+            continue
         if _kbpb.paused(conn, assignee, task_id=row["id"]) or _kbcaps.provider_reserved(conn, row["id"], assignee):
             continue
         if check_respawn_guard(conn, row["id"], lane="review") is None:
@@ -2403,8 +2399,7 @@ def _dispatch_once_locked(
     )
     if _kbdg.hold_all_lanes(conn, result, disk, dry_run=dry_run):
         return result
-    from hermes_cli.kanban_remote_commands import remote_places
-    places = remote_places(conn, board)
+    places = _kbcaps.remote_places(conn, board)
     # Per-profile cap (#21582): no single profile's local model / API quota /
     # browser pool is melted by a fan-out. Deferred tasks go to
     # skipped_per_profile_capped, not skipped_unassigned. Counted BEFORE the
@@ -2430,8 +2425,8 @@ def _dispatch_once_locked(
     if not may_spawn:
         result.held_cap = sum(1 for r in rows if r["status"] == "ready")
         return _kbcaps.log_places(result, places, max_in_progress)
-    budget = _kbcaps.RowBudget(conn, board, rows, fast, spawn_budget, cpu_tick, per_profile_cap, per_profile_running,
-                               places, max_in_progress)
+    budget = _kbcaps.RowBudget(conn, board, rows, fast, spawn_budget, cpu_tick, per_profile_cap,
+                               per_profile_running, places, max_in_progress)
     default_assignee = _resolve_default_assignee(default_assignee)
     for row in rows:
         if budget.held(row, result, dry_run=dry_run):

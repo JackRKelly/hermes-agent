@@ -387,12 +387,24 @@ def log_places(result: DispatchResult, places: Optional[_Places], cap: Optional[
     return result
 
 
-def count_spawn(task, name, policy, counts, places: Optional[_Places], remote_only):
-    """Include simulated and fast-lane admissions in later rows' placement estimates."""
-    if places:
-        places.charge(task, name, remote_only)
-    if policy is not None and name:
-        counts[name] = counts.get(name, 0) + 1
+def remote_places(conn: sqlite3.Connection, board: str | None) -> Optional[_Places]:
+    """Read this tick's placement estimate (None when remote commands are off)."""
+    from hermes_cli.kanban_remote_commands import remote_places as read
+
+    return read(conn, board)
+
+
+def spawn_counter(task, policy, counts, places: Optional[_Places], remote_only):
+    """Return a ``count(name)`` that adds a start to later rows' cap and placement estimates.
+
+    Later rows in the tick must see simulated and fast-lane admissions; later ticks re-query the DB.
+    """
+    def count(name: str) -> None:
+        if places:
+            places.charge(task, name, remote_only)
+        if policy is not None and name:
+            counts[name] = counts.get(name, 0) + 1
+    return count
 
 
 def placement_caps(places, cap, counts):
