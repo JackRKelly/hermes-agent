@@ -122,7 +122,7 @@ def held_for_profile(conn: sqlite3.Connection, task_id: str, assignee: str, resu
     if limit is not None and current >= limit:
         result.skipped_per_profile_capped.append((task_id, assignee, current))
         return True
-    if kbpb.paused(conn, assignee, note=not dry_run):  # no per-tick event: the breaker row says why
+    if kbpb.paused(conn, assignee, note=not dry_run, task_id=task_id):  # no per-tick event: the breaker row says why
         result.respawn_guarded.append((task_id, "provider_paused"))
         return True
     if soft_hold_ok:
