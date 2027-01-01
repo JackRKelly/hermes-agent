@@ -94,10 +94,12 @@ class _Places:
         return self.history[key]
 
     def eligible(self, row):
+        """Check estimated room, including pending runs that have no placement yet."""
         if row['assignee'] not in self.cfg['profiles']:
             return False
         try:
             last, run = self._last(row['id'], row['assignee'])
+            # One failed try per card/profile until normal placement succeeds, not one per tick.
             if run and (not last.get('machine') or last.get('reason')):
                 return False
             return _free(_machines(self.cfg, last), self.used) is not None
@@ -105,6 +107,7 @@ class _Places:
             return False
 
     def started(self, task, profile):
+        """Charge a pending start now so later rows cannot reuse its place this tick."""
         if profile in self.cfg['profiles']:
             try:
                 last, _ = self._last(task, profile)
@@ -117,7 +120,7 @@ class _Places:
 
 
 def remote_places(conn):
-    """Read once per pressured board, failing closed even on config backend shutdown."""
+    """Estimate once per pressured board, counting unplaced runs and failing closed on config errors."""
     try:
         cfg = _config()
         if cfg.get('enabled') is not True or not isinstance(cfg['profiles'], list) or not isinstance(cfg['machines'], list):

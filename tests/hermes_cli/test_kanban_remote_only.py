@@ -8,6 +8,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch, kanban_remote_commands as remote
 from hermes_cli.kanban_cpu_guard import CpuGuard, CpuTick
+from hermes_cli.kanban_db_run_cap import _attempts
 from tests.hermes_cli.test_kanban_cpu_guard import POLICY
 from tests.hermes_cli.test_kanban_urgent_lane import _card, _running, _tick
 
@@ -44,6 +45,39 @@ def test_allowance(board, lane, idle, caplog):
     with caplog.at_level(logging.INFO):
         CpuGuard().finish(cpu, 100, logging.getLogger(__name__))
     assert caplog.messages[-1].endswith(f'running=8 held={int(idle == 10)} remote=1')
+
+
+def test_remote_admission(board, spawn_fn, spawns, monkeypatch):
+    conn, _ = board
+    task = _card(conn, 'remote', 'builder')
+    _tick(conn, spawn_fn, cpu_tick=CpuTick(POLICY, 10))
+    assert spawns == [task]
+    card = kb.get_task(conn, task)
+    run = card.current_run_id
+    assert kb._latest_event(conn, task, 'remote_only', run)
+    helper = Mock(return_value=subprocess.CompletedProcess([], 0, '{"cwd":"/remote/work","env":{}}', ''))
+    monkeypatch.setattr(subprocess, 'run', helper)
+    db = conn.execute('PRAGMA database_list').fetchone()[2]
+    params = dict(task_id=task, run_id=run, claim_lock=card.claim_lock)
+    assert remote.prepare_run(params, db) is True
+    receipt = json.loads(kb._latest_event(conn, task, 'remote_commands', run)[0])
+    assert (receipt['machine'], receipt['cwd']) == ('mac', '/remote/work')
+    assert remote.prepare_run(params, db) is True
+    helper.assert_called_once()
+    assert not kb._latest_event(conn, task, 'worker_stopped', run)
+
+
+@pytest.mark.parametrize('stop_all', [True, False])
+def test_wind_down(board, spawn_fn, spawns, monkeypatch, stop_all):
+    conn, _ = board
+    task = _card(conn, 'remote', 'builder')
+    with monkeypatch.context() as patch:
+        if not stop_all:
+            patch.setattr(dispatch, '_dispatch_profile_allowlist', lambda normalize: frozenset({'support'}))
+        _tick(conn, spawn_fn, cpu_tick=CpuTick(POLICY, 10), claims_stopped=lambda: stop_all)
+    assert not spawns and not kb._latest_event(conn, task, 'claimed')
+    _tick(conn, spawn_fn, cpu_tick=CpuTick(POLICY, 10))
+    assert spawns == [task]
 
 
 def test_watch(board, spawn_fn, spawns):
@@ -126,7 +160,7 @@ def test_retained(board, spawn_fn, spawns):
 @pytest.mark.parametrize('failure', ['refused', 'timeout', 'exception', 'full', 'disabled'])
 def test_free_retry(board, monkeypatch, lane, failure, spawn_fn, spawns):
     conn, cfg = board
-    task = _card(conn, 'remote', 'builder' if lane == 'ready' else 'dev')
+    task = _card(conn, 'remote', 'builder' if lane == 'ready' else 'dev', priority=17)
     build = kb.claim_task(conn, task)
     kb.add_comment(conn, task, author='dev', body='Opened https://github.com/example/repo/pull/44')
     conn.execute('UPDATE task_comments SET created_at=created_at-60 WHERE task_id=?', (task,))
@@ -136,6 +170,8 @@ def test_free_retry(board, monkeypatch, lane, failure, spawn_fn, spawns):
     if lane == 'ready':
         review = kb.claim_review_task(conn, task)
         assert kb.request_changes(conn, task, reason='fix tests', expected_run_id=review.current_run_id) == (True, 'builder')
+    attempts = list(_attempts(conn, task, 0))
+    priority = kb.get_task(conn, task).priority
     claim = (kb.claim_task if lane == 'ready' else kb.claim_review_task)(conn, task)
     run = claim.current_run_id
     with kb.write_txn(conn):
@@ -161,6 +197,8 @@ def test_free_retry(board, monkeypatch, lane, failure, spawn_fn, spawns):
     dispatch.detect_crashed_workers(conn)
     card = kb.get_task(conn, task)
     assert card.status == lane and card.consecutive_failures == 0
+    assert card.priority == priority and card.current_run_id is None and card.claim_lock is None
+    assert list(_attempts(conn, task, 0)) == attempts
     assert kb._latest_event(conn, task, 'reclaimed', run)
     cfg['enabled'] = True
     cfg['machines'][0]['max_running'] = 1
@@ -179,3 +217,4 @@ def test_mark_required(board, spawn_fn, spawns):
     _tick(conn, spawn_fn, cpu_tick=CpuTick(POLICY, 10))
     assert not spawns and kb.get_task(conn, task).status == 'ready'
     assert kb._latest_event(conn, task, 'claimed')
+    assert 'remote_only mark: no mark' in kb.get_task(conn, task).last_failure_error
