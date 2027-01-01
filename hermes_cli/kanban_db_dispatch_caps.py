@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from hermes_cli.kanban_caps import ProfileCapPolicy
     from hermes_cli.kanban_support_lane import SupportSettings
     from hermes_cli.kanban_db_dispatch import DispatchResult, HeldByLimit
+    from hermes_cli.kanban_remote_commands import _Places
 
 # Used when ``kanban.fast_lane.max_running`` is absent or not a positive integer.
 DEFAULT_FAST_LANE_MAX_RUNNING = 2
@@ -370,18 +371,26 @@ def ready_reservation(conn, review_rows, spawn_budget, per_profile_cap, per_prof
     return spawn_budget
 
 
-def log_places(result, places, cap):
-    if places and (result.held_cap or result.spawned or result.skipped_per_profile_capped):
-        _log.info('kanban dispatch: %s', places.line(cap))
+_LOGGED: dict[str, str] = {}
+
+
+def log_places(result: DispatchResult, places: Optional[_Places], cap: Optional[int]) -> DispatchResult:
+    """Log the per-machine counts when a card waited or started elsewhere and they changed.
+
+    Unchanged lines are skipped: a card that waits for half an hour would otherwise log every tick.
+    """
+    if places and places.noted:
+        line = places.line(cap)
+        if _LOGGED.get(places.path) != line:
+            _LOGGED[places.path] = line
+            _log.info('kanban dispatch: %s', line)
     return result
 
 
-def count_spawn(task, name, policy, counts, places, remote_only):
+def count_spawn(task, name, policy, counts, places: Optional[_Places], remote_only):
     """Include simulated and fast-lane admissions in later rows' placement estimates."""
     if places:
-        places.started(task, name, remote_only)
-        places.total += 1
-        places.main += int(not remote_only)
+        places.charge(task, name, remote_only)
     if policy is not None and name:
         counts[name] = counts.get(name, 0) + 1
 
@@ -403,7 +412,8 @@ class RowBudget:
     def __init__(
         self, conn: sqlite3.Connection, board: str | None, rows: list[sqlite3.Row],
         fast: FastLaneOutcome, budget: int | None, cpu: CpuTick | None,
-        per_profile_cap: ProfileCapPolicy | None, per_profile_running: dict[str, int], places, cap,
+        per_profile_cap: ProfileCapPolicy | None, per_profile_running: dict[str, int],
+        places: Optional[_Places], cap: Optional[int],
     ) -> None:
         from hermes_cli import kanban_db_dispatch as kbd
 
@@ -456,11 +466,13 @@ class RowBudget:
         self.remote_only = False
         if not self.places:
             return False
+        # Keep the review slot in the main Mac's places too; urgent rows may use it, as elsewhere.
         reserve = self.reserve and row['status'] == 'ready' and row['id'] not in self.fast.urgent
         full = self.cap is not None and self.places.main + reserve >= self.cap
         who = row['assignee']
         limit = self.policy.limit(who) if self.policy and who else None
         capped = limit is not None and self.running.get(who, 0) >= limit
+        # A CPU hold (#172) may also send a routine start to another machine, with or without max_total.
         conditional = self.cpu is not None and row['id'] not in self.exempt
         if conditional or (self.places.limit and (full or capped)):
             self.remote_only = self.places.eligible(row)

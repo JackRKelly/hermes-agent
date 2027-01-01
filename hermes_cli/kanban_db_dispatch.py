@@ -2178,6 +2178,8 @@ def _dispatch_lane_task(
         return False
 
     def _count_spawn(name: str) -> None:
+        # Later rows in this tick respect the per-profile cap and the placement estimate;
+        # subsequent ticks re-query from the DB.
         _kbcaps.count_spawn(task_id, name, per_profile_cap, per_profile_running, places, remote_only)
 
     if dry_run:
@@ -2317,7 +2319,12 @@ def _any_spawnable_review(
 ) -> bool:
     """Mirror review dispatch gates before reserving ready-lane capacity.
 
-    A review that cannot start must not pin the ready budget to zero.
+    Unavailable profile metadata retains the historic fail-open behavior. A
+    review row that :func:`_dispatch_lane_task` would refuse this tick — its
+    assignee already at the per-profile cap (unless a free remote place lets it
+    start remote-only), or respawn-guarded — cannot consume the reservation, so
+    it must not withhold capacity from an otherwise ready task (one such row
+    would pin ``ready_budget`` to 0).
     """
     if not review_rows:
         return False
@@ -2398,6 +2405,11 @@ def _dispatch_once_locked(
         return result
     from hermes_cli.kanban_remote_commands import remote_places
     places = remote_places(conn, board)
+    # Per-profile cap (#21582): no single profile's local model / API quota /
+    # browser pool is melted by a fan-out. Deferred tasks go to
+    # skipped_per_profile_capped, not skipped_unassigned. Counted BEFORE the
+    # fast lane so its spawns count against the profile in the row loop below,
+    # and before the review reservation, which must see the rows that loop refuses.
     per_profile_cap, per_profile_running = _kbcaps.per_profile_state(
         conn, _kcaps.ProfileCapPolicy.build(max_in_progress_per_profile, max_in_progress_by_profile))
     lane_kwargs: dict[str, Any] = dict(
@@ -2412,6 +2424,7 @@ def _dispatch_once_locked(
         conn, result, max_spawn=max_spawn, max_in_progress=total, board=board,
     )
     spawn_budget = _kbcaps.budget_after_fast_lane(result, spawn_budget, fast, dry_run=dry_run)
+    # The fast lane already spawned or recorded the rows it tried.
     rows = _dispatch_rows(conn, include_review=review_dispatch_enabled())
     rows = _kbcaps.rows_after_fast_lane(rows, fast)
     if not may_spawn:
@@ -2434,6 +2447,8 @@ def _dispatch_once_locked(
             continue
         row_assignee = row["assignee"]
         if not row_assignee:
+            # Honour kanban.default_assignee so an unassigned task doesn't
+            # park in 'ready' forever.
             if not default_assignee or not _apply_default_assignee(
                 conn, row["id"], default_assignee, dry_run=dry_run,
             ):

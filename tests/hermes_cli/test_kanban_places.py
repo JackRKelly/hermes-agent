@@ -197,3 +197,48 @@ def test_unstartable_local_review(fleet, spawn_fn, spawns):
     _card(conn, 'review', 'reviewer', status='review')
     _tick(conn, spawn_fn, max_in_progress=1)
     assert spawns == [build]
+
+
+def test_query_count_is_flat(fleet):
+    """The per-tick read cost must not grow with the number of ready cards."""
+    conn, _ = fleet
+
+    def queries(n):
+        ids = [_card(conn, f'flat{n}-{i}', 'builder') for i in range(n)]
+        for task in ids:
+            # One failed try on an earlier run, as after a busy machine.
+            with kb.write_txn(conn):
+                run = kb.get_task(conn, task).current_run_id
+                kb._append_event(conn, task, 'remote_commands', dict(machine='mac', keeps_work=True, reason='x'), run_id=run)
+        seen = []
+        conn.set_trace_callback(seen.append)
+        places = remote.remote_places(conn)
+        for task in ids:
+            places.waiting(task, 'builder', True)
+            places.eligible(dict(assignee='builder', id=task))
+        conn.set_trace_callback(None)
+        return len(seen)
+
+    assert queries(30) <= queries(3) + 1
+
+
+def test_taken_place_is_not_a_pause(fleet, spawn_fn, monkeypatch):
+    conn, cfg = fleet
+    task = _returning(conn)
+    _tick(conn, spawn_fn)
+    cfg['machines'][0]['max_running'] = 0
+    assert not _prepare(conn, task, monkeypatch, 4)
+    event = json.loads(kb._latest_event(conn, task, 'remote_commands')[0])
+    assert 'unavailable' not in event and not remote.remote_places(conn).paused
+
+
+def test_log_only_on_change(fleet, spawn_fn, caplog):
+    conn, _ = fleet
+    task = _returning(conn)
+    busy, = _running(conn, 1, 'builder')
+    _event(conn, busy, machine='mac', cwd='/work')
+    with caplog.at_level('INFO', logger='hermes_cli.kanban_db_dispatch_caps'):
+        for _ in range(5):
+            _tick(conn, spawn_fn)
+    assert kb.get_task(conn, task).status == 'ready'
+    assert len([r for r in caplog.records if r.getMessage().startswith('kanban dispatch: main Mac')]) == 1

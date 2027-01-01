@@ -94,6 +94,9 @@ class _Places:
             self.limit = None
         self.used, self.placed, self.remote = Counter(), Counter(), Counter()
         self.history, self.paused, self.success = {}, {}, {}
+        self.waits, self.covered, self.loaded = {}, set(), False
+        # Set when a card waits or starts elsewhere: the only ticks worth a log line.
+        self.noted = False
         self.total = self.main = 0
         self.path = conn.execute('PRAGMA database_list').fetchone()[2]
         self._read(conn)
@@ -160,20 +163,56 @@ class _Places:
         if not machines or not machines[0].get('enabled', True) or _free(machines, self.used)[0]:
             return False
         # Scope the clock to the attempt retaining work, not the lifetime of the card.
-        wait = self.conn.execute("SELECT created_at FROM task_events WHERE run_id=? AND kind='remote_wait'", (run,)).fetchone()
-        if wait:
-            return time.time() - wait[0] < 1800
+        self._load()
+        wait = self.waits.get(run)
+        if wait is not None:
+            return time.time() - wait < 1800
         if not dry_run:
             with kb.write_txn(self.conn):
                 kb._append_event(self.conn, task, 'remote_wait',
                                  {'reason': f"waiting for a place on {last['machine']}"}, run_id=run)
+            self.waits[run] = time.time()
+        self.noted = True
         return True
+
+    def _load(self):
+        """Read every candidate card's latest placement and wait start in two queries.
+
+        One query per card would make the tick's cost grow with the queue (it runs under the
+        dispatch lock); a fixed pair keeps it flat. Cards not covered fall back to `_previous`.
+        """
+        if self.loaded:
+            return
+        self.loaded = True
+        marks = ','.join('?' * len(self.cfg['profiles']))
+        ids = f"""(SELECT id FROM tasks WHERE status IN ('ready','review') AND assignee IN ({marks}))"""
+        profiles = list(self.cfg['profiles'])
+        raw = {}
+        for task, profile, payload, run in self.conn.execute(f"""SELECT e.task_id, r.profile, e.payload, e.run_id
+                FROM task_events e JOIN task_runs r ON r.id=e.run_id
+                WHERE e.kind='remote_commands' AND e.task_id IN {ids} ORDER BY e.id""", profiles):
+            raw[task, profile] = payload, run
+        self.covered = {r[0] for r in self.conn.execute(f'SELECT id FROM tasks WHERE id IN {ids}', profiles)}
+        for (task, profile), (payload, run) in raw.items():
+            self.history[task, profile] = json.loads(payload), run
+        for run, stamp in self.conn.execute(f"""SELECT run_id, min(created_at) FROM task_events
+                WHERE kind='remote_wait' AND task_id IN {ids} GROUP BY run_id""", profiles):
+            self.waits[run] = stamp
 
     def _last(self, task, profile):
         key = task, profile
+        self._load()
         if key not in self.history:
-            self.history[key] = _previous(self.conn, task, profile)
+            # A covered card with no event has never been placed; only others need a query.
+            self.history[key] = ({}, None) if task in self.covered else _previous(self.conn, task, profile)
         return self.history[key]
+
+    def charge(self, task, profile, remote_only):
+        """Count a start made this tick so later rows cannot reuse its place."""
+        self.started(task, profile, remote_only)
+        self.total += 1
+        self.main += int(not remote_only)
+        self.noted = self.noted or remote_only
 
     def eligible(self, row):
         """Check estimated room, including pending runs that have no placement yet."""
@@ -287,8 +326,11 @@ def _try_machines(conn, cfg, task, run, previous, deadline):
                 failures[machine['name']] = result['reason']
                 if '--no-place' in flags:
                     result['reason'] = f"waiting for a place on {machine['name']}"
-            if failures:
-                result['unavailable'] = list(failures)
+            # A place taken between the check and the start is a wait, not a broken machine:
+            # pausing it would block every fresh remote_only start there for 10 minutes.
+            down = [n for n in failures if '--no-place' not in flags or n != machine['name']]
+            if down:
+                result['unavailable'] = down
             return result, True
         failures[machine['name']] = result
         if count <= 1 or time.monotonic() >= deadline:
