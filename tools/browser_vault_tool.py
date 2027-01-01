@@ -393,7 +393,7 @@ def _saved_login(handle: str) -> tuple[Any, Any]:
 
 
 @plugin_errors_as_refusal
-def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) -> str:
+def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None, *, saved_login_only: bool = False) -> str:
     """Second factor: fill the one-time code the CURRENT page asks for. If the saved login (``handle``) has an
     authenticator seed, the code is minted server-side and nobody is asked; otherwise the user is prompted on
     their surface for the code their phone/email/app shows. The code goes into the page over the supervisor
@@ -404,6 +404,9 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
 
     effective_task_id = task_id or "default"
     backend, meta = _saved_login(handle)
+    # Non-interactive callers must not fall through to an unbound page or a user prompt.
+    if saved_login_only and (meta is None or meta.kind != "login"):
+        return json.dumps({"success": False, "error_type": "login_required"})
     if meta is not None:
         bound = _bound_page_origin(effective_task_id, meta, "otp")
         if isinstance(bound, dict):
@@ -451,7 +454,7 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
         if written is not None:
             return written
     prompt = get_code_prompt_callback()
-    if prompt is None or not can_prompt_here():
+    if saved_login_only or prompt is None or not can_prompt_here():
         return json.dumps({"success": False, "error_type": "prompt_unavailable",
                            "error": (f"{site} asks for a one-time code and this session cannot ask the user (headless/cron/API). "
                                      "Save an authenticator key for this login so codes can be generated automatically.")})
@@ -463,7 +466,7 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
 
 
 @plugin_errors_as_refusal
-def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
+def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, saved_login_only: bool = False) -> str:
     """Fill the current page's password field from a vault handle.
 
     Password-only: the identifier is agent-visible metadata (see
@@ -476,6 +479,8 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
     effective_task_id = task_id or "default"
     backend = backend_for_handle(handle)
     if backend is not None and backend.needs_unlock and not backend.is_unlocked():
+        if saved_login_only:
+            return json.dumps({"success": False, "error_type": "unlock_required"})
         unlocked = json.loads(browser_vault_unlock(backend.name))
         if not unlocked.get("success"):
             return json.dumps(unlocked)
@@ -496,6 +501,9 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
                 ),
             }
         )
+    # Check the same metadata used for dispatch, not a second lookup that could race an edit.
+    if saved_login_only and meta.kind != "login":
+        return json.dumps({"success": False, "error_type": "login_required"})
     # Origin binding pre-check (the authoritative re-check runs inside the fill script), before the user is
     # asked to confirm a card, before the backend's fill_context is entered and before any value is resolved.
     page_origin = _bound_page_origin(effective_task_id, meta, meta.kind)
