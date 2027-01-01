@@ -420,5 +420,7 @@ def show_status(args):
     # for the later Nous Tool Gateway section.
     ctx = SimpleNamespace(deep=getattr(args, 'deep', False), config={}, nous_logged_in=False,
                           nous_inference_present=False, nous_account_info=None)
+    from hermes_cli.kanban_pause import print_sign
+    print_sign()  # a paused board is the first thing to know
     for render in _SECTIONS if getattr(args, 'full', False) or ctx.deep else (_render_summary,):
         render(ctx)

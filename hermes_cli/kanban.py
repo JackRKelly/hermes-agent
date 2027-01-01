@@ -22,6 +22,7 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_due as kb_due
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_db_notify as kbn
+from hermes_cli import kanban_pause
 from hermes_cli import kanban_swarm as ks
 from hermes_cli import kanban_workflow
 from hermes_cli.kanban_output import (
@@ -439,6 +440,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         )
     if _json_out(args, [_task_to_dict(t) for t in tasks]):
         return 0
+    kanban_pause.print_sign()
     # Passive discoverability: only multi-board users see which board this is.
     try:
         all_boards = kb.list_boards(include_archived=False)
@@ -1016,6 +1018,11 @@ def _cmd_urgent(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_pause(args: argparse.Namespace) -> int:
+    """``hermes kanban pause|resume|start``: the board-wide admission switch (:mod:`kanban_pause`)."""
+    return kanban_pause.command(args)
+
+
 def _commented(conn, reason: Optional[str], author, prefix: str, op):
     """Wrap a per-task ``op`` so a ``reason`` is first recorded as a ``PREFIX: reason`` comment."""
     def run(tid):
@@ -1185,6 +1192,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         stats = kb.board_stats(conn)
     if _json_out(args, stats):
         return 0
+    kanban_pause.print_sign()
     print("By status:")
     for k in kanban_workflow.DEFAULT_WORKFLOW.keys():
         print(f"  {k:8s}  {stats['by_status'].get(k, 0)}")
@@ -1412,6 +1420,7 @@ _HANDLERS = {
     "notify-list": _cmd_notify_list, "notify-unsubscribe": _cmd_notify_unsubscribe,
     "context": _cmd_context, "specify": _cmd_specify, "decompose": _cmd_decompose,
     "gc": _cmd_gc, "caps": cmd_caps,
+    "pause": _cmd_pause, "resume": _cmd_pause, "start": _cmd_pause,
 }
 
 
@@ -1432,6 +1441,7 @@ Common subcommands:
   `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work; `unblock <id>` to revive
   `assign <id> <profile>`  Reassign
   `boards list`         Show all boards
+  `pause` / `resume`    Hold the whole board / lift it; `start <id>` lets one card run meanwhile
   `assignees`           Known profiles + counts
   `context <id>`        Full worker-context dump
   `runs <id>`           Attempt history

@@ -20,7 +20,7 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_health as kbh
 from hermes_cli import kanban_db_provider_breaker as kbpb
 
-TOP = {"schema", "generated_at", "providers", "dispatch", "idle", "failure_rate"}
+TOP = {"schema", "generated_at", "providers", "dispatch", "idle", "failure_rate", "paused"}
 PROVIDER = {"provider", "state", "reason", "message", "reset_at", "opened_at", "trip_id", "failures_window",
             "profiles", "next_probe_at"}
 DISPATCH = {"ready_spawnable", "bad_ticks", "last_spawn_at", "held_back", "fast_lane_spawned"}

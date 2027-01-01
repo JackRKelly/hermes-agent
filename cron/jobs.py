@@ -3306,12 +3306,16 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
         scan.needs_save = True
         jobs = [j for j in jobs if scan.find(j.get("id")) is not None]
 
+    from hermes_cli.kanban_pause import held_jobs
+    paused_by_board = held_jobs()  # untouched by the scan, so resume finds each one's late rule intact
     due = []
     for job in jobs:
         # Per-job containment: one malformed record must never abort the whole scan. Normalization
         # above repairs known shapes; this catches FUTURE variants so healthy siblings still
         # run/persist.
         try:
+            if job.get("id") in paused_by_board:
+                continue
             if is_terminal_job(job) and not _is_recoverable_error_job(job):
                 continue
             if not job.get("enabled", True):

@@ -31,6 +31,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from hermes_cli.kanban_override_policy import drop_stale_override, require_override, require_task_override, validate_model_override as _validate_model_override  # top-level: one OverrideRefused identity
+from hermes_cli import kanban_pause as _pause
 from toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
@@ -2174,6 +2175,8 @@ def claim_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        if not _pause.allowed(conn, task_id):  # board paused: leave the card untouched
+            return None
         # Single enforcement point: never ready -> running with an undone
         # parent, whichever writer set 'ready'. Demote to 'todo';
         # recompute_ready re-promotes when the parents finish.
@@ -2204,6 +2207,8 @@ def claim_review_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        if not _pause.allowed(conn, task_id):  # board paused: leave the card untouched
+            return None
         if not _parents_satisfied(conn, task_id):
             demoted = conn.execute(
                 "UPDATE tasks SET status = 'todo' "

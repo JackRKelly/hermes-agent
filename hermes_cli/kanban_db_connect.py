@@ -807,6 +807,8 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
                 conn.executescript(_kb.SCHEMA_SQL)
                 from hermes_cli.kanban_db_provider_breaker import BREAKER_SCHEMA_SQL
                 conn.executescript(BREAKER_SCHEMA_SQL)
+                from hermes_cli.kanban_pause import SCHEMA as PAUSE_SCHEMA
+                conn.executescript(PAUSE_SCHEMA)
                 _migrate_add_optional_columns(conn)
                 _INITIALIZED_PATHS.add(resolved)
 

@@ -689,6 +689,8 @@ def cmd_caps(args: argparse.Namespace) -> int:
         if getattr(args, "json", False):
             print(json.dumps(snap, indent=2))
         else:
+            from hermes_cli.kanban_pause import print_sign
+            print_sign()
             _print_snapshot(snap)
         return 0
     edits = {"total": args.total, "per_profile": args.per_profile,

@@ -114,6 +114,8 @@ def failure_rate_section(conn: sqlite3.Connection, now: int) -> list[dict]:
 
 def _ready_spawnable(conn: sqlite3.Connection) -> int:
     from hermes_cli import kanban_db_dispatch as kbd
+    if kbd._kbpause.read(conn):  # paused on purpose: no stuck-dispatcher count
+        return 0
     rows = conn.execute("SELECT DISTINCT assignee FROM tasks WHERE status = 'ready' AND claim_lock IS NULL "
                         "AND assignee IS NOT NULL AND assignee != ''").fetchall()
     profile_exists = kbd._profile_exists_fn()
@@ -153,13 +155,18 @@ def dispatch_section(conn: sqlite3.Connection, result: Any, previous: Optional[d
 
 def build(conn: sqlite3.Connection, *, dispatch: dict, now: Optional[int] = None) -> dict:
     from hermes_cli import kanban_db_idle as kbi
+    from hermes_cli.kanban_pause import summary
     now = int(time.time()) if now is None else int(now)
+    paused = summary(conn)
+    if paused:  # the last tick may predate the pause: a held board is not a stuck one
+        dispatch = {**dispatch, "bad_ticks": 0}
     return {
         "schema": SCHEMA, "generated_at": now,
         "providers": providers_section(conn, now),
         "dispatch": dispatch,
         "idle": kbi.recent_idle(conn, since=now - FAILURE_WINDOW_SECONDS),
         "failure_rate": failure_rate_section(conn, now),
+        "paused": paused,  # None when the board runs
     }
 
 
