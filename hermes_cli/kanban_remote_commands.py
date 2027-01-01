@@ -80,7 +80,10 @@ def prepare_run(params, db):
     """False prevents admission until the helper confirms where retained work lives."""
     try:
         return _place(params, db)
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        # Only a busy board is transient; a schema or I/O error must stay a counted crash.
+        if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
         # Unknown ownership isn't permission to start locally. Record a free reclaim.
         with connect_closing(Path(db)) as conn:
             return _stop(conn, params, 'cannot read remote work location')

@@ -201,17 +201,67 @@ def test_retained_work_survives_review(board, monkeypatch, review_enabled):
     assert calls[-1] == ('builder', True)
 
 
+def _operational_error(message, code):
+    import sqlite3
+    exc = sqlite3.OperationalError(message)
+    exc.sqlite_errorcode = code
+    return exc
+
+
 def test_locked_board_before_placement(board, monkeypatch):
     import sqlite3
     from unittest.mock import Mock
     conn, db, (run, _) = board
-    connect = Mock(side_effect=[sqlite3.OperationalError('database is locked'), remote.connect_closing(board='owned')])
+    locked = _operational_error('database is locked', sqlite3.SQLITE_BUSY)
+    connect = Mock(side_effect=[locked, remote.connect_closing(board='owned')])
     monkeypatch.setattr(remote, 'connect_closing', connect)
     monkeypatch.setattr(remote, '_config', dict)
     claim = kb.get_task(conn, run['task_id'])
     assert claim
     assert not remote.prepare_run(dict(run, claim_lock=claim.claim_lock), db)
     _sweep(conn, run, monkeypatch)
+
+
+def test_non_lock_board_error_is_not_a_free_requeue(board, monkeypatch):
+    import sqlite3
+    conn, db, (run, _) = board
+    broken = _operational_error('no such column: r.profile', sqlite3.SQLITE_ERROR)
+    monkeypatch.setattr(remote, '_place', lambda *a: (_ for _ in ()).throw(broken))
+    with pytest.raises(sqlite3.OperationalError):
+        remote.prepare_run(run, db)
+    assert not conn.execute("SELECT 1 FROM task_events WHERE kind='worker_stopped'").fetchone()
+
+
+@pytest.mark.parametrize('exit_code', [0, 3, 4])
+def test_returning_after_review_in_between(board, monkeypatch, exit_code):
+    conn, db, _ = board
+    task = kb.create_task(conn, title='build', assignee='builder', body='test')
+    kb.recompute_ready(conn)
+    cfg = remote._config()
+    cfg['profiles'] = ['builder', 'review']
+    monkeypatch.setattr(remote, '_config', lambda: cfg)
+    results = []
+
+    def helper(argv, **kwargs):
+        if '--returning' in argv:
+            return subprocess.CompletedProcess(argv, exit_code, '{"cwd":"/work","env":{}}' if exit_code == 0 else '', 'x')
+        if os.environ['HERMES_PROFILE'] == 'review':
+            return subprocess.CompletedProcess(argv, 3, '', 'local review')
+        return subprocess.CompletedProcess(argv, 0, '{"cwd":"/work","env":{},"keeps_work":true}')
+
+    def start(claim):
+        assert claim
+        monkeypatch.setenv('HERMES_PROFILE', claim.assignee)
+        return remote.prepare_run(dict(task_id=task, run_id=claim.current_run_id, claim_lock=claim.claim_lock), db)
+
+    monkeypatch.setattr(subprocess, 'run', helper)
+    assert start(kb.claim_task(conn, task))
+    assert kb.request_review(conn, task, reviewer='review', summary='built')
+    assert start(kb.claim_review_task(conn, task))
+    assert kb.request_changes(conn, task, reason='revise') == (True, 'builder')
+    results.append(start(kb.claim_task(conn, task)))
+    # 0 places it back on the machine, 3 runs on the main Mac, 4 ends the attempt without starting.
+    assert results == [exit_code != 4]
 
 
 @pytest.mark.parametrize('case', ['placed', 'full', 'disabled', 'off', 'override', 'restore', 'wait', 'timeout', 'crash', 'invalid'])

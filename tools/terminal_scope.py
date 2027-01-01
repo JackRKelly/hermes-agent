@@ -62,6 +62,12 @@ class HookHostRoute(str):
     """JSON-compatible marker that a model argument cannot create, even on hook-skipping paths."""
 
 
+def strip_model_route(tool_name, args):
+    """Only a hook may choose the host: drop the key from the model's own arguments."""
+    if tool_name == 'terminal' and isinstance(args, dict):
+        args.pop('_run_on_main_mac', None)
+
+
 def mark_hook_route(tool_name, modified_args):
     """Stamp only an explicit host request from the merged hook modifications."""
     if tool_name == 'terminal' and modified_args and modified_args.get('_run_on_main_mac') is True:

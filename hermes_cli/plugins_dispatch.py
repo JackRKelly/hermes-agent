@@ -16,6 +16,7 @@ import re
 import threading
 import time
 import types
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Union
 
@@ -763,3 +764,35 @@ class PluginDispatchMixin:
                 # Runs once per tool call like a hook, so a mis-declared callback floods identically.
                 self._report_hook_failure(kind, cb, kwargs, exc, surface="Middleware")
         return results
+
+
+def _resolve_block_from_details(
+    details: Any, tool_name: str, *, turn_id: str = "", tool_call_id: str = "",
+    session_id: str = "",
+) -> Optional[str]:
+    """The ONE place for the fail-closed approval logic: ``block`` blocks with its message; an
+    ``approve`` whose gate errors, denies, or times out is blocked; anything else proceeds."""
+    if details.action == "block":
+        return details.message
+    if details.action != "approve":
+        return None
+    try:
+        from tools.approval import request_tool_approval
+        from tools.approval_context import reset_current_observability_context, set_current_observability_context
+        approval_tokens = None
+        with suppress(Exception):
+            approval_tokens = set_current_observability_context(
+                turn_id=turn_id, tool_call_id=tool_call_id, session_id=session_id)
+        try:
+            result = request_tool_approval(tool_name, details.message or "", rule_key=details.rule_key or tool_name)
+        finally:
+            if approval_tokens is not None:
+                with suppress(Exception):
+                    reset_current_observability_context(approval_tokens)
+    except Exception:
+        # Fail-closed: if the gate itself errors, block rather than silently execute an action a
+        # plugin flagged for approval.
+        return f"BLOCKED: plugin approval gate failed for {tool_name}"
+    if not result.get("approved"):
+        return str(result.get("message") or f"BLOCKED: plugin approval required for {tool_name}")
+    return None
