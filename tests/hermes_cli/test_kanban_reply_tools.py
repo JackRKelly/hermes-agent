@@ -58,6 +58,49 @@ def test_helper_rewrites_are_idempotent(tmp_path, monkeypatch):
             tools._command(tmp_path, f'python3 {tmp_path}/scripts/{draft} {suffix}', source)
 
 
+@pytest.mark.parametrize('leading', [None, 'email:work:abc:123', 'email:work:abc:12f'])
+def test_email_draft_preserves_source_on_replay(tmp_path, monkeypatch, leading):
+    from hermes_cli import kanban_reply_tools as tools
+    monkeypatch.setattr(tools, 'get_default_hermes_root', lambda **kw: tmp_path)
+    source = 'email:work:abc:123'
+    script = tmp_path / 'scripts' / 'reply_email.py'
+    prefix = ['--source', leading] if leading else []
+    command = shlex.join(['python3', str(script), *prefix, 'draft', '--body-file', 'body.txt'])
+    rebuilt = tools._command(tmp_path, command, source)
+    draft = ['draft', '--body-file', str(tmp_path / 'body.txt')]
+    assert shlex.split(rebuilt)[2:] == (prefix + draft if leading else draft + ['--source', source])
+    assert tools._command(tmp_path, rebuilt, source) == rebuilt
+
+    guard = tools.draft_guard(tmp_path, source)
+    call = SimpleNamespace(name='terminal', arguments={'command': command, 'workdir': '..'})
+    for _ in range(2):
+        assert guard(call)
+        assert json.loads(call.arguments) == {'command': rebuilt, 'workdir': str(tmp_path.resolve())}
+
+
+def test_email_redraft_refuses_other_sources_and_forms(tmp_path, monkeypatch):
+    from hermes_cli import kanban_reply_tools as tools
+    monkeypatch.setattr(tools, 'get_default_hermes_root', lambda **kw: tmp_path)
+    source = 'email:work:abc:123'
+    prefix = '--source email:work:abc:12f'
+    draft = 'draft --body-file body.txt'
+    helper = f'python3 {tmp_path}/scripts/reply_email.py'
+    for bad in ('email:other:abc:12f', 'email:work:def:12f', 'msg:work:abc:12f',
+                'email:work:abc', 'email:work:abc:12f:0', 'email:work:abc:',
+                'email:work:abc:12F', 'email:work:abc:12g', 'email:work:abc:12f\n'):
+        with pytest.raises(ValueError):
+            tools._command(tmp_path, f'{helper} --source {shlex.quote(bad)} {draft}', source)
+    for args in (f'--source={source} {draft}', f'--sour {source} {draft}', f'{prefix} {prefix} {draft}',
+                 f'{prefix} {draft} --source {source}', f'{prefix} {draft} --thread',
+                 f'{prefix} draft --body-file ../body.txt', f'{prefix} show --body-file body.txt'):
+        with pytest.raises(ValueError):
+            tools._command(tmp_path, f'{helper} {args}', source)
+    with pytest.raises(ValueError):
+        tools._command(tmp_path, f'{helper} {prefix} {draft}', 'msg:slack:T:D:1')
+    with pytest.raises(ValueError):
+        tools._command(tmp_path, f'python3 {tmp_path}/scripts/email_monitor.py {prefix} show --account work --message 123', source)
+
+
 def test_helper_commands_rebuilt_and_confined(tmp_path, monkeypatch):
     from hermes_cli import kanban_reply_tools as tools
     monkeypatch.setattr(tools, 'get_default_hermes_root', lambda **kw: tmp_path)

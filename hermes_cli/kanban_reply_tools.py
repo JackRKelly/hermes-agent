@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from pathlib import Path
 
@@ -48,6 +49,18 @@ def _flags(args, table, scratch):
     return out
 
 
+def _redraft_args(workspace, args, source):
+    if len(args) != 4 or args[1:3] != ['draft', '--body-file']:
+        raise ValueError('expected draft and scratch body')
+    # The customer may write again during this run; account and thread still bind the card.
+    card = source.split(':')
+    target = args[0].split(':')
+    if (len(card) != 4 or card[0] != 'email' or len(target) != 4 or target[:3] != card[:3]
+            or not re.fullmatch('[0-9a-f]+', target[3])):
+        raise ValueError('expected a message in the card email thread')
+    return [args[0], 'draft', '--body-file', _scratch(workspace, args[3])]
+
+
 def _command(workspace, command, source):
     # Never execute the original shell text. Select a trusted interpreter/script
     # and quote each argument afresh, including names and arbitrary reply text.
@@ -68,6 +81,8 @@ def _command(workspace, command, source):
         args[3] = _scratch(workspace, args[3])
     elif script.name == 'action_item.py' and verb in _EMIT_FLAGS:
         args = _flags(args, _EMIT_FLAGS[verb], lambda value: _scratch(workspace, value))
+    elif (script.name, verb) == ('reply_email.py', '--source'):
+        args = _redraft_args(workspace, args, source)
     elif (script.name, verb) == ('reply_email.py', 'draft'):
         # A retry may replay the exact suffix we added to the tool history.
         if args[2:] == ['--source', source]:
