@@ -289,18 +289,8 @@ def reap_worker_zombies() -> list[int]:
 
 
 def _pid_alive(pid: Optional[int]) -> bool:
-    """Return True if ``pid`` is still running on this host.
-
-    Uses ``gateway.status._pid_exists`` (OpenProcess on Windows, ``os.kill(pid, 0)``
-    on POSIX). **DO NOT** call ``os.kill(pid, 0)`` directly on Windows — there
-    ``sig=0`` is ``CTRL_C_EVENT`` broadcast to the console group, potentially
-    killing unrelated processes.
-
-    Zombies (exited, not yet reaped) still pass the existence check, so a
-    worker would look "alive" forever between exit and reap. Linux: peek at
-    ``/proc/<pid>/status`` and treat ``State: Z`` as dead; macOS: ask ``ps``
-    for the BSD ``stat`` field and treat ``Z`` as dead.
-    """
+    """Reject missing and zombie workers. Use the gateway probe because
+    ``os.kill(pid, 0)`` can broadcast CTRL_C_EVENT on Windows."""
     if not pid or pid <= 0:
         return False
     from gateway.status import _pid_exists
@@ -319,23 +309,32 @@ def _pid_alive(pid: Optional[int]) -> bool:
             # proc entry gone → already reaped; treat as dead.
             pass
     elif sys.platform == "darwin":
-        try:
-            proc = subprocess.run(
-                ["ps", "-o", "stat=", "-p", str(int(pid))],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True, encoding='utf-8', errors='replace',
-                timeout=1,
-                check=False,
-            )
-            if proc.returncode != 0:
-                return False
-            if "Z" in (proc.stdout or "").strip():
-                return False
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            # If the secondary probe fails, keep the kill(0) answer.
-            pass
+        return _darwin_pid_alive(int(pid))
     return True
+
+
+def _darwin_pid_alive(pid: int) -> bool:
+    # The submitter watch runs every second. Keep the second probe (the gateway
+    # can fall back to existence alone) but don't fork ps on every tick.
+    try:
+        from psutil import STATUS_ZOMBIE, Error, NoSuchProcess, Process
+    except ImportError:
+        pass
+    else:
+        try:
+            return Process(pid).status() != STATUS_ZOMBIE
+        except NoSuchProcess:
+            return False
+        except (Error, OSError, AttributeError):
+            pass
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding='utf-8', errors='replace', timeout=1, check=False,
+        )
+        return proc.returncode == 0 and "Z" not in (proc.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        return True  # Keep the positive existence answer if neither status probe works.
 
 
 # ``worker_started_at`` value for a spawn whose fingerprint could not be captured. Distinct from the
