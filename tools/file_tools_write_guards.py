@@ -570,6 +570,13 @@ def _stale_overwrite_blocker(filepath: str, resolved: str | None, task_id: str) 
     """
     if file_state.guard_disabled():
         return None
+    from tools.terminal_scope import get_terminal_scope
+    # A remote run's host baselines cannot vouch for a same-named backend file.
+    if (get_terminal_scope() or {}).get('TERMINAL_SSH_TOKEN_NAME'):
+        state = _target_regular_file_state(filepath, task_id)
+        if state == 'unavailable':
+            return f'Cannot verify whether {filepath} exists on the backend.'
+        return None if state == 'absent' else f'{filepath} exists on the backend; use a targeted patch.'
     stale = file_state.check_stale(task_id, resolved) if resolved else None
     if stale:
         return stale

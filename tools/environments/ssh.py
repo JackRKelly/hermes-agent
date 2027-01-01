@@ -2,6 +2,7 @@
 
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import shlex
@@ -60,6 +61,13 @@ class SSHEnvironment(BaseEnvironment):
                  timeout: int = 60, port: int = 22, key_path: str = "",
                  probe_only: bool = False, sync_files: bool = True, persistent: bool = True):
         super().__init__(cwd=cwd, timeout=timeout, persist_env=persistent)
+        from tools.terminal_scope import get_terminal_scope
+        scope = get_terminal_scope() or {}
+        self._token_name = scope.get('TERMINAL_SSH_TOKEN_NAME')
+        self._exports = json.loads(scope.get('TERMINAL_SSH_EXPORTS', '{}'))
+        if self._token_name:
+            # Exclude even the login snapshot, including outside multiplex mode.
+            self._snapshot_passthrough_names.update(('GH_TOKEN', 'LC_HERMES_GH_TOKEN'))
         self.host, self.user, self.port, self.key_path = host, user, port, key_path
         self.control_dir = Path(tempfile.gettempdir()) / "hermes-ssh"
         self.control_dir.mkdir(parents=True, exist_ok=True)
@@ -283,8 +291,19 @@ class SSHEnvironment(BaseEnvironment):
         client's env carries the values, so secrets never enter the remote ``bash -c`` argv. The
         remote sshd must ``AcceptEnv`` them (#14091). Profile-scoped names missing from the active
         scope are unset remotely so a shared host cannot serve another profile's value."""
-        values, unset_names = resolve_passthrough_env(hermes_env_loader=_load_hermes_env_vars)
-        cmd = self._build_ssh_command(send_env=values) + bash_argv(shlex.quote(prepend_unset(cmd_string, unset_names)), login)
+        forward = [self._token_name] if self._token_name else []
+        values, unset_names = resolve_passthrough_env(explicit_forward=forward, hermes_env_loader=_load_hermes_env_vars)
+        if self._token_name:
+            token = values.pop(self._token_name, None)
+            values = {'LC_HERMES_GH_TOKEN': token} if token else {}
+            unset_names = set() if token else {'GH_TOKEN'}
+        if self._exports:
+            cmd_string = 'export ' + shlex.join(f'{k}={v}' for k, v in self._exports.items()) + '\n' + cmd_string
+        cmd = self._build_ssh_command(send_env=values)
+        if self._token_name:
+            # Stock macOS accepts LC_* only. Remove it before even login scripts can emit locale warnings.
+            cmd.append('export GH_TOKEN="$LC_HERMES_GH_TOKEN"; unset LC_HERMES_GH_TOKEN;')
+        cmd += bash_argv(shlex.quote(prepend_unset(cmd_string, unset_names)), login)
         client_env = client_env_with(values)
         return _popen_bash(cmd, stdin_data, env=client_env) if client_env is not None else _popen_bash(cmd, stdin_data)
 

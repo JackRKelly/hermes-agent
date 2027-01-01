@@ -390,6 +390,9 @@ def _read_mtime_drifted(filepath: str, task_id: str) -> bool:
         read_mtime = task_data.get("read_timestamps", {}).get(resolved) if task_data else None
     if read_mtime is None:
         return False
+    from tools.terminal_scope import get_terminal_scope
+    if (get_terminal_scope() or {}).get('TERMINAL_SSH_TOKEN_NAME'):
+        return False
     try:
         return os.path.getmtime(resolved) != read_mtime
     except OSError:
