@@ -19,6 +19,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_health as kbh
 from hermes_cli import kanban_db_provider_breaker as kbpb
+from datetime import UTC
 
 CLAUDE = "claude-sub"
 
@@ -367,3 +368,181 @@ def test_operator_action_between_read_and_note_survives_paused(board, monkeypatc
     assert not kbpb.paused(conn, "p2", now=now, note=True)  # the fresh row no longer holds
     rec = _breaker(conn)
     assert rec["state"] == expected and "p2" not in rec["profiles"]
+
+
+# ---------------------------------------------------------------- the breaker follows the card's provider
+
+CODEX = "openai-codex"
+_CLEAR_OVERRIDE_TRIGGER = """
+CREATE TRIGGER pool_clears_override AFTER UPDATE OF status ON tasks
+WHEN OLD.status = 'running' AND NEW.status = 'ready'
+BEGIN UPDATE tasks SET model_override = NULL, provider_override = NULL WHERE id = NEW.id; END;
+"""
+
+
+def _codex_card(conn, title, assignee="p1"):
+    """A card of a Claude profile leased to Codex, as the builder pool does it."""
+    tid = kb.create_task(conn, title=title, assignee=assignee)
+    conn.execute("UPDATE tasks SET model_override = 'm', provider_override = ? WHERE id = ?", (CODEX, tid))
+    conn.commit()
+    return tid
+
+
+def _exit_payload(conn, tid):
+    row = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = 'rate_limited' "
+                       "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+    return kb._json_dict(row["payload"])
+
+
+def test_quota_exits_of_codex_cards_open_the_codex_breaker_only(board):
+    conn, _ = board
+    cards = [_codex_card(conn, f"c{i}") for i in range(3)]
+    for i, tid in enumerate(cards):
+        _run_and_exit(conn, tid, kb.KANBAN_RATE_LIMIT_EXIT_CODE, host_pid=87000 + i)
+    kbd.detect_crashed_workers(conn)
+
+    assert _breaker(conn, CODEX)["state"] == "open"
+    assert _breaker(conn, CLAUDE) is None
+    assert {_exit_payload(conn, t)["provider"] for t in cards} == {CODEX}  # the run says who refused it
+    claude_card = kb.create_task(conn, title="claude", assignee="p1")
+    other_codex = _codex_card(conn, "other codex")
+    assert not kbpb.paused(conn, "p1", task_id=claude_card)
+    assert kbpb.paused(conn, "p1", task_id=other_codex)
+    assert kbpb.take_probe(conn, "p1", claude_card)
+    assert not kbpb.take_probe(conn, "p1", other_codex)
+
+
+def test_dispatch_once_pauses_codex_not_claude_when_the_pool_clears_the_override(board):
+    conn, _ = board
+    conn.executescript(_CLEAR_OVERRIDE_TRIGGER)
+    cards = [_codex_card(conn, f"c{i}") for i in range(3)]
+    for i, tid in enumerate(cards):
+        _run_and_exit(conn, tid, kb.KANBAN_RATE_LIMIT_EXIT_CODE, host_pid=88000 + i)
+    claude_card = kb.create_task(conn, title="claude", assignee="p1")
+    other_codex = _codex_card(conn, "other codex")
+
+    res = kbd.dispatch_once(conn, spawn_fn=_Spawner())
+
+    assert kb.get_task(conn, cards[0]).provider_override is None  # the trigger did clear it
+    assert _breaker(conn, CODEX)["state"] == "open" and _breaker(conn, CLAUDE) is None
+    assert (other_codex, "provider_paused") in res.respawn_guarded
+    assert claude_card in [s[0] for s in res.spawned]
+
+
+def test_login_failures_of_codex_cards_act_on_codex_cards_only(board):
+    conn, _ = board
+    conn.executescript(_CLEAR_OVERRIDE_TRIGGER)
+    lone_codex, lone_claude = _codex_card(conn, "lone codex"), kb.create_task(conn, title="lone claude", assignee="p1")
+    for i, tid in enumerate((lone_codex, lone_claude)):
+        _run_and_exit(conn, tid, kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE, host_pid=89000 + i)
+        kbd.detect_crashed_workers(conn)
+    assert {kb.get_task(conn, t).status for t in (lone_codex, lone_claude)} == {"blocked"}  # lone 78s park
+
+    # release_auth_parks: the Codex trip frees the Codex card, not the Claude one.
+    for _ in range(2):
+        kbpb.record_exit(conn, "p1", "terminal_provider", text="no usable login", provider=CODEX)
+    assert _breaker(conn, CODEX)["reason"] == "auth"
+    assert kb.get_task(conn, lone_codex).status == "ready"
+    assert kb.get_task(conn, lone_claude).status == "blocked"
+    assert _breaker(conn, CLAUDE)["state"] == "closed"
+
+
+def test_rebook_tripped_spares_earlier_codex_exits_in_the_same_sweep(board):
+    conn, _ = board
+    conn.executescript(_CLEAR_OVERRIDE_TRIGGER)
+    cards = [_codex_card(conn, f"c{i}") for i in range(3)]
+    claude = kb.create_task(conn, title="claude", assignee="p1")
+    for i, tid in enumerate([*cards, claude]):
+        _run_and_exit(conn, tid, kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE, host_pid=89100 + i)
+    assert _breaker(conn, CODEX) is None
+
+    # Only the tripping exit can requeue immediately. Earlier exits have already lost their overrides.
+    assert kbd.detect_crashed_workers(conn) == [claude]
+    breaker = _breaker(conn, CODEX)
+    assert breaker and breaker["reason"] == "auth" and breaker["state"] == "open"
+    blocked = kb.get_task(conn, claude)
+    assert blocked and blocked.status == "blocked"
+    for tid in cards:
+        card = kb.get_task(conn, tid)
+        assert card and card.provider_override is None
+        assert card.status == "ready" and card.consecutive_failures == 0
+
+
+def test_old_login_failures_without_provider_use_the_profile_for_release_and_rebooking(board):
+    conn, _ = board
+    parked = kb.create_task(conn, title="parked", assignee="p1")
+    _run_and_exit(conn, parked, kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE, host_pid=89200)
+    kbd.detect_crashed_workers(conn)
+    before = kb.get_task(conn, parked)
+    assert before and before.status == "blocked"
+    conn.execute("UPDATE task_events SET payload = json_remove(payload, '$.provider') "
+                 "WHERE task_id = ? AND kind = 'crashed'", (parked,))
+    conn.commit()
+
+    # Recreate the same old payload shape for a crash still awaiting accounting.
+    pending = kb.create_task(conn, title="pending", assignee="p1")
+    _run_and_exit(conn, pending, kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE, host_pid=89201)
+    sweep = kbd._reclaim_dead_workers(conn, board=None)
+    assert sweep.crashed == [pending]
+    sweep.crash_details[0][3].event_payload.pop("provider")
+    kbpb.record_exit(conn, "p1", "terminal_provider", text="no usable login")
+    after = kb.get_task(conn, parked)
+    assert after and after.status == "ready" and after.consecutive_failures == 0
+    assert kbpb.rebook_tripped(conn, sweep).rate_limited == [pending]
+
+
+def test_card_without_override_is_booked_against_its_profile_provider(board):
+    conn, _ = board
+    cards = [kb.create_task(conn, title=f"c{i}", assignee="p1") for i in range(3)]
+    for i, tid in enumerate(cards):
+        _run_and_exit(conn, tid, kb.KANBAN_RATE_LIMIT_EXIT_CODE, host_pid=90000 + i)
+    kbd.detect_crashed_workers(conn)
+
+    assert _breaker(conn)["state"] == "open" and _breaker(conn, CODEX) is None
+    assert _exit_payload(conn, cards[0])["provider"] == CLAUDE
+    assert kbpb.paused(conn, "p2") and kbpb.paused(conn, "p2", task_id=kb.create_task(conn, title="n", assignee="p2"))
+
+
+def _epoch(*args, zone):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return int(datetime(*args, tzinfo=ZoneInfo(zone)).timestamp())
+
+
+CLOCK_TEXT = "You've hit your 5-hour limit · resets 1:10pm (America/Chicago)"
+
+
+def test_parse_reset_at_clock_time_is_the_next_one_in_the_named_zone():
+    assert kbpb.parse_reset_at(CLOCK_TEXT, _epoch(2026, 12, 18, 12, 0, zone="America/Chicago")) \
+        == _epoch(2026, 12, 18, 13, 10, zone="America/Chicago")
+    # Already past today: tomorrow's.
+    assert kbpb.parse_reset_at(CLOCK_TEXT, _epoch(2026, 12, 18, 14, 0, zone="America/Chicago")) \
+        == _epoch(2026, 12, 19, 13, 10, zone="America/Chicago")
+
+
+def test_parse_reset_at_clock_time_with_unknown_zone_uses_the_fallback_zone():
+    from datetime import timezone
+    now = _epoch(2026, 12, 18, 9, 0, zone="UTC")
+    text = "You've hit your 5-hour limit · resets 1:10pm (Mars/Olympus)"
+    assert kbpb.parse_reset_at(text, now, tz=UTC) == _epoch(2026, 12, 18, 13, 10, zone="UTC")
+    assert time.localtime(kbpb.parse_reset_at(text, now))[3:5] == (13, 10)  # no tz: the host's zone
+
+
+@pytest.mark.parametrize("text,seconds", [
+    ("The ChatGPT or Codex Subscription is rate-limiting requests: its usage limit resets in ~106h", 106 * 3600),
+    ("Limit resets at 15:59 (in 105h 36m).", 105 * 3600 + 36 * 60),
+    ("weekly limit, resets in 4hr 5min", 4 * 3600 + 5 * 60),
+])
+def test_parse_reset_at_duration(text, seconds):
+    now = 1_794_600_000
+    assert kbpb.parse_reset_at(text, now) == now + seconds
+
+
+def test_parse_reset_at_dated_text_and_earlier_formats_keep_their_order():
+    now = int(time.mktime((2026, 11, 13, 10, 0, 0, 0, 0, -1)))
+    assert time.localtime(kbpb.parse_reset_at("weekly limit, resets Nov 17, 5pm", now))[:4] == (2026, 11, 17, 17)
+    # An explicit epoch / Retry-After still wins over a duration in the same text.
+    assert kbpb.parse_reset_at("resets in ~2h reset_at=1794700000", now) == 1794700000
+    assert kbpb.parse_reset_at("Retry-After: 120, resets in ~2h", now) == now + 120
+    assert kbpb.parse_reset_at("resets in a while", now) is None
+    assert kbpb.parse_reset_at("tests ran (in 5m 2s) then the login failed", now) is None

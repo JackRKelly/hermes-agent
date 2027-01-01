@@ -23,7 +23,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import wraps
 from typing import Any, Awaitable, Callable, Optional
 
@@ -33,12 +33,6 @@ logger = logging.getLogger("gateway.run")
 # never contains it, so a throttle alone is never held.
 _WALL_RE = re.compile(r"you['’]ve hit your [^.\n]{1,60}? limit", re.IGNORECASE)
 _WALL_REASONS = frozenset({"rate_limit", "upstream_rate_limit"})
-# "resets 3:10pm (America/Chicago)": a clock time with an optional IANA zone, which
-# ``parse_reset_at`` (dates, epochs, Retry-After) does not read.
-_CLOCK_RE = re.compile(
-    r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([A-Za-z_]+(?:/[A-Za-z_+\-0-9]+)*)\))?",
-    re.IGNORECASE,
-)
 
 RETRY_INTERVAL_SECONDS = 300
 # The pool may rotate to another login before the parsed reset; the reset itself gets a margin so
@@ -63,41 +57,17 @@ def is_usage_wall(result: Any) -> bool:
     return bool(_WALL_RE.search(f"{result.get('error') or ''}\n{result.get('final_response') or ''}"))
 
 
-def _clock_epoch(text: str, now: float, tz: Any) -> Optional[float]:
-    """Next occurrence of a "resets 3:10pm (Zone)" clock time, in the zone the provider named."""
-    m = _CLOCK_RE.search(text)
-    if not m:
-        return None
-    zone = tz
-    if m.group(4):
-        try:
-            from zoneinfo import ZoneInfo
-            zone = ZoneInfo(m.group(4))
-        except (KeyError, ValueError):  # unknown zone name (ZoneInfoNotFoundError is a KeyError): use the session's
-            zone = tz
-    hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
-    if hour > 23 or int(m.group(2) or 0) > 59:
-        return None
-    local_now = datetime.fromtimestamp(now, zone)
-    target = local_now.replace(hour=hour, minute=int(m.group(2) or 0), second=0, microsecond=0)
-    if target <= local_now:
-        target += timedelta(days=1)
-    return target.timestamp()
-
-
 def reset_epoch(result: dict, now: float, tz: Any = None) -> Optional[float]:
-    """Epoch the wall lifts: the loop's own stamp, else ``parse_reset_at`` on the provider text,
-    else a bare clock time; ``None`` when the text names none."""
+    """Epoch the wall lifts: the loop's own stamp, else ``parse_reset_at`` on the provider text
+    (dates, epochs, durations and clock times); ``None`` when the text names none."""
     stamped = result.get("failure_resets_at")
     if isinstance(stamped, (int, float)) and stamped > now:
         return float(stamped)
     from hermes_cli.kanban_db_provider_breaker import parse_reset_at
 
     text = f"{result.get('error') or ''}\n{result.get('final_response') or ''}"
-    parsed = parse_reset_at(text, int(now))
-    if parsed is not None and parsed > now:
-        return float(parsed)
-    return _clock_epoch(text, now, tz)
+    parsed = parse_reset_at(text, int(now), tz=tz)  # also reads a bare clock time, in the session's zone
+    return float(parsed) if parsed is not None and parsed > now else None
 
 
 def _chat_name(provider: Any) -> str:

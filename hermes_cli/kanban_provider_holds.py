@@ -141,16 +141,7 @@ def _hold_on_provider(conn: sqlite3.Connection, holds: dict[str, dict[str, Any]]
                       assignee: str) -> Optional[dict[str, Any]]:
     """The active hold on the card's effective provider, exemptions not applied (see ``hold_for_card``)."""
     from hermes_cli import kanban_db_provider_breaker as kbpb
-    row = conn.execute(
-        "SELECT model_override, provider_override FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    override = ""
-    if row is not None and row["model_override"]:
-        # The dispatcher's backstop clears an override the policy refuses before the worker starts, so
-        # such an override never decides the provider that actually runs: judge the card without it.
-        from hermes_cli import kanban_override_policy as kbop
-        if kbop.check_override(assignee, row["model_override"], row["provider_override"]) is None:
-            override = (row["provider_override"] or "").strip()
-    return holds.get(override or kbpb.provider_for_profile(assignee))
+    return holds.get(kbpb.effective_provider(conn, task_id, assignee))
 
 
 def is_reserved(conn: sqlite3.Connection, task_id: str, assignee: str) -> bool:

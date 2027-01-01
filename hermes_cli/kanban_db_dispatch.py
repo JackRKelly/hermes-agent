@@ -2336,7 +2336,7 @@ def _any_spawnable_review(
         limit = per_profile_cap.limit(assignee) if per_profile_cap is not None else None
         if limit is not None and running.get(assignee, 0) >= limit:
             continue
-        if _kbpb.paused(conn, assignee) or _kbcaps.provider_reserved(conn, row["id"], assignee):
+        if _kbpb.paused(conn, assignee, task_id=row["id"]) or _kbcaps.provider_reserved(conn, row["id"], assignee):
             continue
         if check_respawn_guard(conn, row["id"], lane="review") is None:
             return True

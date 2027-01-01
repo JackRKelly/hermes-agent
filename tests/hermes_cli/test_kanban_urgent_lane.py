@@ -281,7 +281,7 @@ def test_respawn_guard_still_holds_an_urgent_card(kanban_home, spawns, spawn_fn,
 
 
 def test_provider_breaker_still_holds_an_urgent_card(kanban_home, spawns, spawn_fn, monkeypatch):
-    monkeypatch.setattr(kbpb, "paused", lambda c, profile, now=None, *, note=False: profile == "engineering")
+    monkeypatch.setattr(kbpb, "paused", lambda c, profile, now=None, *, note=False, task_id=None: profile == "engineering")
     with kbc.connect() as conn:
         _fill(conn, 3, 3)
         marked = _card(conn, "marked")

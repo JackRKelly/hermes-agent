@@ -3,9 +3,9 @@
 A quota wall (exit 75) or a lost login (exit 78) is a property of the PROVIDER, not of one card:
 every profile whose ``model.provider`` resolves to it hits the same wall. The per-card
 ``rate_limit_cooldown`` only spaces one card's retries, so N cards still respawned into a dead
-provider every five minutes. This breaker is keyed by the assignee profile's resolved
-``model.provider`` (the profile name when that is unresolvable) and persisted in ``kanban.db``
-(``provider_breakers``) so it survives a gateway restart.
+provider every five minutes. This breaker is keyed by the provider the CARD runs on (:func:`effective_provider`: its
+``provider_override``, else the assignee profile's ``model.provider``, else the profile name) and
+persisted in ``kanban.db`` (``provider_breakers``) so it survives a gateway restart.
 
 States: ``closed`` (normal), ``open`` (nothing of that provider spawns: held back as
 ``provider_paused``), ``half_open`` (exactly one ready card may spawn as a probe every
@@ -143,6 +143,25 @@ def provider_for_profile(profile: str) -> str:
     return resolved
 
 
+def effective_provider(conn: sqlite3.Connection, task_id: Optional[str], assignee: str) -> str:
+    """The provider a card really runs on: its ``provider_override`` when the override policy accepts
+    it, else the assignee profile's provider (:func:`provider_for_profile`).
+
+    The dispatcher's backstop clears an override the policy refuses before the worker starts, so such
+    an override never decides the provider that runs: judge the card without it. Used for both the
+    operator holds and this breaker, so a Codex card is never booked or gated as Claude.
+    """
+    row = conn.execute("SELECT model_override, provider_override FROM tasks WHERE id = ?", (task_id,)).fetchone() \
+        if task_id else None
+    if row is not None and row["model_override"]:
+        from hermes_cli import kanban_override_policy as kbop
+        if kbop.check_override(assignee, row["model_override"], row["provider_override"]) is None:
+            override = (row["provider_override"] or "").strip()
+            if override:
+                return override
+    return provider_for_profile(assignee)
+
+
 def _stat_part(label: str, path: Optional[Path]) -> str:
     try:
         st = path.stat() if path is not None else None
@@ -244,9 +263,52 @@ def _date_epoch(match: re.Match, now: int) -> Optional[int]:
     return epoch
 
 
-def parse_reset_at(text: Optional[str], now: Optional[int] = None) -> Optional[int]:
-    """Epoch the provider says its wall lifts, from ``Retry-After``, a reset epoch/ISO stamp, or
-    "resets Nov 17[, 5pm]" (host local time). ``None`` when the text names none."""
+# "resets 3:10pm (America/Chicago)": a clock time with an optional IANA zone.
+_CLOCK_RE = re.compile(
+    r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([A-Za-z_]+(?:/[A-Za-z_+\-0-9]+)*)\))?",
+    re.IGNORECASE,
+)
+# "resets in ~106h" and "resets at 15:59 (in 105h 36m)" are rewritten to the "resets in 106h" grammar
+# that ``reset_delay_from_message`` reads; done here so the credential pool's cooldowns stay as they are.
+_DURATION_TILDE_RE = re.compile(r"(resets?\s+in\s+)~\s*", re.IGNORECASE)
+_DURATION_PAREN_RE = re.compile(r"\bresets?\s+at\s+\d{1,2}:\d{2}\s*\(\s*in\s+(?=\d)", re.IGNORECASE)
+
+
+def clock_epoch(text: str, now: float, tz: Any = None) -> Optional[float]:
+    """Next occurrence of a "resets 3:10pm (Zone)" clock time, in the zone the provider named. An
+    absent or unknown zone falls back to ``tz`` (``None``: the host's local zone)."""
+    from datetime import datetime, timedelta
+    m = _CLOCK_RE.search(text)
+    if not m:
+        return None
+    zone = tz
+    if m.group(4):
+        try:
+            from zoneinfo import ZoneInfo
+            zone = ZoneInfo(m.group(4))
+        except (KeyError, ValueError):  # unknown zone name (ZoneInfoNotFoundError is a KeyError)
+            zone = tz
+    hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
+    if hour > 23 or int(m.group(2) or 0) > 59:
+        return None
+    local_now = datetime.fromtimestamp(now, zone)
+    target = local_now.replace(hour=hour, minute=int(m.group(2) or 0), second=0, microsecond=0)
+    if target <= local_now:
+        target += timedelta(days=1)
+    return target.timestamp()
+
+
+def _duration_epoch(text: str, now: int) -> Optional[int]:
+    from agent.retry_utils import reset_delay_from_message
+    seconds = reset_delay_from_message(_DURATION_PAREN_RE.sub("resets in ", _DURATION_TILDE_RE.sub(r"\1", text)))
+    return now + int(seconds) if seconds else None
+
+
+def parse_reset_at(text: Optional[str], now: Optional[int] = None, *, tz: Any = None) -> Optional[int]:
+    """Epoch the provider says its wall lifts, from ``Retry-After``, a reset epoch/ISO stamp,
+    "resets Nov 17[, 5pm]" (host local time), a duration ("resets in ~106h", "(in 105h 36m)") or a
+    clock time ("resets 1:10pm (America/Chicago)"; ``tz`` for a zone-less one). ``None`` when the
+    text names none."""
     if not text:
         return None
     now = int(time.time()) if now is None else int(now)
@@ -258,7 +320,10 @@ def parse_reset_at(text: Optional[str], now: Optional[int] = None) -> Optional[i
         return _iso_epoch(m.group(1), m.group(2), m.group(3), m.group(4), m.group(5))
     if m := _RESET_DATE_RE.search(text):
         return _date_epoch(m, now)
-    return None
+    if (duration := _duration_epoch(text, now)) is not None:
+        return duration
+    clock = clock_epoch(text, now, tz)
+    return int(clock) if clock is not None else None
 
 
 def redact_message(text: Optional[str]) -> str:
@@ -330,11 +395,12 @@ def _close(rec: dict, now: int) -> None:
 
 
 def record_exit(conn: sqlite3.Connection, profile: str, kind: str, *, text: str = "",
-                reset_hint: Optional[int] = None, now: Optional[int] = None) -> str:
-    """Book one exit 75 (``rate_limited``) / 78 (``terminal_provider``) of ``profile``'s provider
-    and return the breaker state after it."""
+                reset_hint: Optional[int] = None, now: Optional[int] = None,
+                provider: Optional[str] = None) -> str:
+    """Book one exit 75 (``rate_limited``) / 78 (``terminal_provider``) against ``provider`` (the
+    one the card ran on; ``profile``'s own when omitted) and return the breaker state after it."""
     now = int(time.time()) if now is None else int(now)
-    provider = provider_for_profile(profile)
+    provider = provider or provider_for_profile(profile)
     cfg = settings()
     with _write(conn):
         rec = _load(conn, provider) or {"provider": provider, "state": "closed", "failures": [], "profiles": []}
@@ -373,14 +439,18 @@ def release_auth_parks(conn: sqlite3.Connection, provider: str, *, since: int, t
     """Cards a lone exit 78 parked inside the window, before the breaker knew the cause was
     provider-wide: back to ``ready`` with that failure uncounted."""
     rows = conn.execute(
-        "SELECT t.id, t.assignee, t.consecutive_failures, e.payload FROM tasks t JOIN task_events e "
+        "SELECT t.id, t.assignee, t.consecutive_failures, e.payload, "
+        "(SELECT x.payload FROM task_events x WHERE x.task_id = t.id AND x.kind = 'crashed' "
+        " ORDER BY x.id DESC LIMIT 1) AS exit_payload FROM tasks t JOIN task_events e "
         "ON e.id = (SELECT MAX(id) FROM task_events WHERE task_id = t.id) "
         "WHERE t.status = 'blocked' AND e.kind = 'gave_up' AND e.created_at >= ?", (since,)).fetchall()
     from hermes_cli import kanban_db as kb
     released = []
     for row in rows:
         payload = kb._json_dict(row["payload"])
-        if not payload.get("terminal_provider") or provider_for_profile(row["assignee"] or "") != provider:
+        # The provider the card ran on was recorded in its exit event; older rows fall back to the profile's.
+        recorded = kb._json_dict(row["exit_payload"]).get("provider") or provider_for_profile(row["assignee"] or "")
+        if not payload.get("terminal_provider") or recorded != provider:
             continue
         conn.execute("UPDATE tasks SET status = 'ready', consecutive_failures = ? WHERE id = ? AND status = 'blocked'",
                      (max(int(row["consecutive_failures"] or 0) - 1, 0), row["id"]))
@@ -420,14 +490,16 @@ def observe_dead_worker(conn: sqlite3.Connection, row, dead, *, board: Optional[
         text, hint = _run_failure_text(conn, row["id"], kb._row_get(row, "current_run_id"), board)
         if dead.terminal_provider and not text:
             text = str(dead.event_payload.get("worker_output") or "")
-        state = record_exit(conn, row["assignee"], kind, text=text, reset_hint=hint)
+        # Resolved now: the pool's trigger clears the override when the card goes back to ready.
+        provider = effective_provider(conn, row["id"], row["assignee"])
+        dead.event_payload["provider"] = provider  # lands in the event and the run's metadata
+        state = record_exit(conn, row["assignee"], kind, text=text, reset_hint=hint, provider=provider)
     except sqlite3.Error:
         log.warning("kanban provider breaker: could not book exit of %s", row["id"], exc_info=True)
         return dead
     if not dead.terminal_provider or state == "closed":
         return dead
-    provider = provider_for_profile(row["assignee"])
-    payload = {**dead.event_payload, "provider_wide": True, "provider": provider}
+    payload = {**dead.event_payload, "provider_wide": True}
     return replace(
         dead, kind="rate_limited", event_kind="rate_limited", event_payload=payload,
         error_text=(f"pid {payload.get('pid')} exited on a provider-wide login failure (exit {dead.code}) while "
@@ -444,7 +516,9 @@ def rebook_tripped(conn: sqlite3.Connection, sweep):
     for detail in sweep.crash_details:
         tid, dead = detail[0], detail[3]
         row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (tid,)).fetchone() if dead.terminal_provider else None
-        if row is not None and row["assignee"] and _active(conn, row["assignee"]) is not None:
+        provider = dead.event_payload.get("provider") or (
+            provider_for_profile(row["assignee"]) if row is not None and row["assignee"] else "")
+        if provider and _active(conn, provider) is not None:
             sweep.crashed.remove(tid)
             sweep.rate_limited.append(tid)
             continue
@@ -494,23 +568,26 @@ def _settle_probe(conn: sqlite3.Connection, rec: dict, now: int, cfg: BreakerSet
         _close(rec, now)
 
 
-def _active(conn: sqlite3.Connection, profile: str) -> Optional[dict]:
-    rec = _load(conn, provider_for_profile(profile))
+def _active(conn: sqlite3.Connection, provider: str) -> Optional[dict]:
+    rec = _load(conn, provider)
     return rec if rec is not None and rec["state"] != "closed" else None
 
 
-def paused(conn: sqlite3.Connection, profile: str, now: Optional[int] = None, *, note: bool = False) -> bool:
-    """True when ``profile``'s provider may not spawn now (open, or half-open with its probe
-    taken or not yet due). ``note`` records a held-back profile on the breaker so the health
-    snapshot lists every profile it pauses; otherwise read-only."""
-    rec = _active(conn, profile)
+def paused(conn: sqlite3.Connection, profile: str, now: Optional[int] = None, *, note: bool = False,
+           task_id: Optional[str] = None) -> bool:
+    """True when the provider ``task_id`` runs on (``profile``'s own without a card) may not spawn
+    now (open, or half-open with its probe taken or not yet due). ``note`` records a held-back
+    profile on the breaker so the health snapshot lists every profile it pauses; otherwise
+    read-only."""
+    provider = effective_provider(conn, task_id, profile)
+    rec = _active(conn, provider)
     if rec is None:
         return False
     now = int(time.time()) if now is None else int(now)
     held = _holds(rec, now)
     if held and note and profile not in rec["profiles"]:
         with _write(conn):
-            rec = _active(conn, profile)  # fresh row: a concurrent --reset/--probe wins
+            rec = _active(conn, provider)  # fresh row: a concurrent --reset/--probe wins
             if rec is None or not _holds(rec, now):
                 return False
             if profile not in rec["profiles"]:
@@ -528,10 +605,11 @@ def take_probe(conn: sqlite3.Connection, profile: str, task_id: str, now: Option
     """Claim the half-open probe slot for ``task_id``; True when it may spawn (closed: always). A dry
     run claims nothing (:func:`paused` already answered for it)."""
     now = int(time.time()) if now is None else int(now)
-    if dry_run or _active(conn, profile) is None:
+    provider = effective_provider(conn, task_id, profile)
+    if dry_run or _active(conn, provider) is None:
         return True  # closed: no write transaction on the hot path
     with _write(conn):
-        rec = _active(conn, profile)
+        rec = _active(conn, provider)
         if rec is None:
             return True
         if rec["state"] != "half_open" or rec.get("probe_task_id") or now < int(rec.get("next_probe_at") or 0):

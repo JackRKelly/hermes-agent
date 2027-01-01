@@ -181,8 +181,8 @@ def test_respawn_guarded_draft_is_not_spawned_and_recorded_once(kanban_home, spa
 
 def test_provider_paused_draft_is_not_spawned(kanban_home, spawns, spawn_fn, monkeypatch):
     real_paused = kbpb.paused
-    monkeypatch.setattr(kbpb, "paused", lambda c, profile, now=None, *, note=False:
-                        profile == "drafter" or real_paused(c, profile, now, note=note))
+    monkeypatch.setattr(kbpb, "paused", lambda c, profile, now=None, *, note=False, task_id=None:
+                        profile == "drafter" or real_paused(c, profile, now, note=note, task_id=task_id))
     with kbc.connect() as conn:
         _running_builds(conn, 3)
         draft = _draft(conn)
