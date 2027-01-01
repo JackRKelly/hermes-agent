@@ -388,6 +388,9 @@ def execute(frame, channel):
                 from agent.interrupt_compat import request_hard_interrupt
                 request_hard_interrupt(agent)
             channel.send('ready', pid=os.getpid())
+            if policy.kanban_json:
+                from hermes_cli.kanban_remote_commands import watch_placement
+                watch_placement(policy, controls)
             history = store.get_messages_as_conversation(scope['session_id'])
             from gateway.session_kanban import run_worker_turns
             if 'attachments_v1' in frame:

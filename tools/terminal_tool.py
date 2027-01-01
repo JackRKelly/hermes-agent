@@ -1393,6 +1393,9 @@ def _run_foreground(
                          max_retries, _safe_command_preview(command), type(e).__name__, e, eff, env_type)
             return _error_json(_redact_terminal_error_text(f"Command execution failed: {type(e).__name__}: {e}"))
 
+    # SSH transport failure after acquisition: never replay a possibly started command.
+    if getattr(env, 'placed_run', None) and result.get('returncode') == 255 and not result.get('cwd_observed'):
+        raise EnvironmentConnectionError('SSH connection lost; check for partial work before retrying.')
     if result.get("yielded_session_id"):  # handed to the background: no exit status yet
         return json.dumps({
             "output": result.get("output", ""), "exit_code": None, "error": None,
@@ -1518,7 +1521,8 @@ def terminal_tool(
             # From here on this IS a background=true call for the stripped command: every guard
             # below (lifecycle, workdir, self-repo, dangerous-command approval) sees what runs.
             command, background = auto_bg, True
-        env = _acquire_env(plan, task_id)
+        # A raw task-id cache hit would hand the host call its SSH environment.
+        env = _acquire_env(plan, None if _host_local else task_id)
         # _lookup_active_env stamps whichever of the two keys holds the env.
         with _call_in_flight(plan.effective_task_id, task_id):
             env_type, cwd, effective_task_id = plan.env_type, plan.cwd, plan.effective_task_id
@@ -1530,6 +1534,9 @@ def terminal_tool(
 
             session_key = get_current_session_key(default="") or (task_id or "")
 
+            if _host_local and not workdir:
+                # An explicit workdir reads, but never updates, the remote session cwd.
+                workdir = get_session_cwd(session_key) or plan.cwd
             # The supervised-gateway identity probe ends in a kernel process query
             # (psutil create_time) that has wedged for the better part of an hour on
             # macOS; ``env.execute`` is already behind ``run_bounded_sync`` but this
@@ -1733,7 +1740,9 @@ def _handle_terminal(args, **kw):
             )
     if heartbeat:
         notify_on_complete = True  # the heartbeat rides the completion delivery path
+    from tools.terminal_scope import hook_runs_locally
     return terminal_tool(
+        _host_local=hook_runs_locally(args),
         command=args.get("command"),
         background=args.get("background", False),
         timeout=args.get("timeout"),
