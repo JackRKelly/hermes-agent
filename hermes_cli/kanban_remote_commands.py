@@ -37,7 +37,9 @@ def _prepare(cfg, machine, task, run, deadline):
                 re.fullmatch('[A-Za-z_][A-Za-z_0-9]*', k) and k not in ('GH_TOKEN', 'LC_HERMES_GH_TOKEN', cfg['github_token_env'])
                 and isinstance(v, str) and '\0' not in v for k, v in env.items()):
             raise ValueError('invalid preparation')
-        return dict(machine=machine['name'], host=machine['host'], user=machine['user'], cwd=cwd, env=env)
+        # Worker config reads see only the frozen profile. Carry the root setting's name, never its value.
+        return dict(machine=machine['name'], host=machine['host'], user=machine['user'], cwd=cwd, env=env,
+                    github_token_env=cfg['github_token_env'])
     except subprocess.TimeoutExpired:
         return {'machine': None, 'reason': 'prepare timed out'}
     except Exception:  # health: allow BLE001 -- any helper failure keeps the card on this Mac; the event records it
@@ -72,12 +74,21 @@ def prepare_run(params, db):
 
 def bind_remote(conn, context, policy):
     """Only a finished placement for this attempt can override its terminal."""
-    with suppress(Exception, SystemExit):
-        row = kb._latest_event(conn, context['task_id'], 'remote_commands', context['run_id'])
-        remote = json.loads(row[0]) if row else {}
-        if remote.get('cwd'):
-            terminal = json.loads(policy['terminal_json'])
-            terminal.update(TERMINAL_ENV='ssh', TERMINAL_SSH_HOST=remote['host'], TERMINAL_SSH_USER=remote['user'],
-                            TERMINAL_CWD=remote['cwd'], TERMINAL_SSH_SYNC_FILES='false',
-                            TERMINAL_SSH_EXPORTS=json.dumps(remote['env']), TERMINAL_SSH_TOKEN_NAME=_config()['github_token_env'])
-            policy['terminal_json'] = json.dumps(terminal)
+    task, run = context['task_id'], context['run_id']
+    try:
+        row = kb._latest_event(conn, task, 'remote_commands', run)
+        if not row:
+            return
+        remote = json.loads(row[0])
+        if remote['machine'] is None:
+            return
+        terminal = json.loads(policy['terminal_json'])
+        terminal.update(TERMINAL_ENV='ssh', TERMINAL_SSH_HOST=remote['host'], TERMINAL_SSH_USER=remote['user'],
+                        TERMINAL_CWD=remote['cwd'], TERMINAL_SSH_SYNC_FILES='false',
+                        TERMINAL_SSH_EXPORTS=json.dumps(remote['env']), TERMINAL_SSH_TOKEN_NAME=remote['github_token_env'])
+        policy['terminal_json'] = json.dumps(terminal)
+    except Exception as exc:  # health: allow BLE001 -- only fall back if the board records it
+        # The latest placement also controls slot accounting and workspace copy-back.
+        reason = f'missing {exc.args[0]}' if isinstance(exc, KeyError) else type(exc).__name__
+        with kb.write_txn(conn):
+            kb._append_event(conn, task, 'remote_commands', {'machine': None, 'reason': f'local: bind failed ({reason})'}, run_id=run)
