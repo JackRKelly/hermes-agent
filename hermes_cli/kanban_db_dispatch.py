@@ -2144,8 +2144,8 @@ def _dispatch_lane_task(
     per_profile_running: dict[str, int],
     disk: Optional[_kbdg.DiskSnapshot] = None,
     soft_hold_ok: bool = False,
-    remote_only: bool = False,
     claims_stopped: Optional[Callable[[], bool]] = None,
+    remote_only: bool = False,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
