@@ -20,6 +20,7 @@ def _config():
 
 
 def _prepare(cfg, machine, task, run, deadline, flags):
+    """Return a final receipt, or a safe failure string if another machine may try."""
     try:
         result = subprocess.run([os.path.expanduser(cfg['prepare']), '--task', task, '--run', str(run),
                                  '--machine', json.dumps(machine), *flags], capture_output=True, text=True, check=False,
@@ -28,9 +29,13 @@ def _prepare(cfg, machine, task, run, deadline, flags):
         # The helper contract is non-secret; refuse even an accidental echo of the configured credential.
         secret = os.environ.get(cfg['github_token_env'])
         if secret and (secret in result.stdout or secret in (result.stderr or '')):
+            if result.returncode == 3 and not flags:
+                return {'machine': None, 'reason': 'prepare failed'}
             raise ValueError('unexpected credential')
         if result.returncode == 3:
             return {'machine': None, 'reason': ((result.stderr or '').strip() or 'local').splitlines()[0][:240]}
+        if result.returncode == 5 and not flags:
+            return ((result.stderr or '').strip() or 'unavailable').splitlines()[0][:240]
         if result.returncode or '--no-place' in flags:
             raise ValueError('prepare failed')
         data = json.loads(result.stdout)
@@ -46,7 +51,7 @@ def _prepare(cfg, machine, task, run, deadline, flags):
         reason = 'prepare timed out'
     except Exception:  # health: allow BLE001 -- never put raw helper output or exceptions on the board
         reason = 'prepare failed'
-    return {'machine': machine['name'], 'keeps_work': True, 'reason': reason} if flags else {'machine': None, 'reason': reason}
+    return {'machine': machine['name'], 'keeps_work': True, 'reason': reason} if flags else reason
 
 
 def _previous(conn, task, profile):
@@ -62,8 +67,12 @@ def _machines(cfg, previous):
 
 
 def _free(machines, used):
-    return next((m for m in machines if m.get('enabled', True) is True and m.get('host') and m.get('user')
-                 and used.get(m['name'], 0) < m['max_running']), None)
+    # max keeps config order on ties. Count candidates to share the remaining time.
+    def room(m):
+        return m['max_running'] - used.get(m['name'], 0)
+
+    available = [m for m in machines if m.get('enabled', True) is True and m.get('host') and m.get('user') and room(m) > 0]
+    return max(available, key=room, default=None), len(available)
 
 
 class _Places:
@@ -102,7 +111,8 @@ class _Places:
             # One failed try per card/profile until normal placement succeeds, not one per tick.
             if run and (not last.get('machine') or last.get('reason')):
                 return False
-            return _free(_machines(self.cfg, last), self.used) is not None
+            machine, _ = _free(_machines(self.cfg, last), self.used)
+            return machine is not None
         except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError):
             return False
 
@@ -111,9 +121,9 @@ class _Places:
         if profile in self.cfg['profiles']:
             try:
                 last, _ = self._last(task, profile)
-                machine = _free(_machines(self.cfg, last), self.used)
+                machine, _ = _free(_machines(self.cfg, last), self.used)
             except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError):
-                machine = _free(self.cfg['machines'], self.used)
+                machine, _ = _free(self.cfg['machines'], self.used)
             if machine:
                 name = machine['name']
                 self.used[name] = self.used.get(name, 0) + 1
@@ -140,20 +150,29 @@ def remote_places(conn):
         return None
 
 
-def _reserve(conn, cfg, task, run, previous):
+def _reserve(conn, cfg, task, run, previous, failures):
     enabled = cfg.get('enabled') is True and isinstance(cfg.get('profiles'), list) and os.environ.get('HERMES_PROFILE') in cfg['profiles']
     returning = previous.get('keeps_work') is True
     if not enabled and not returning:
-        return None, []
+        return None, [], 0
     with kb.write_txn(conn):
         # Recheck under the slot lock: concurrent submitters must not prepare twice.
-        if kb._latest_event(conn, task, 'remote_commands', run):
-            return None, None
+        row = kb._latest_event(conn, task, 'remote_commands', run)
+        if failures:
+            # Replace only our own unfinished reservation, never a newer run's history.
+            if not conn.execute('SELECT 1 FROM tasks WHERE id=? AND current_run_id=?', (task, run)).fetchone():
+                return None, None, 0
+            if not row or json.loads(row[0]) != {'machine': next(reversed(failures))}:
+                return None, None, 0
+        elif row:
+            return None, None, 0
         used = dict(conn.execute("""SELECT json_extract(e.payload,'$.machine'), count(*) FROM task_runs r
             JOIN task_events e ON e.id=(SELECT max(id) FROM task_events WHERE task_id=r.task_id
                 AND run_id=r.id AND kind='remote_commands') WHERE r.status='running' GROUP BY 1"""))
-        machines = _machines(cfg, previous)
-        free = _free(machines, used) if enabled else None
+        machines = [m for m in _machines(cfg, previous) if m['name'] not in failures]
+        free, count = _free(machines, used) if enabled else (None, 0)
+        if failures and not free:
+            return None, [], 0
         flags = []
         machine = free
         if returning:
@@ -164,7 +183,35 @@ def _reserve(conn, cfg, task, run, previous):
         if returning:
             reservation['keeps_work'] = True
         kb._append_event(conn, task, 'remote_commands', reservation, run_id=run)
-        return machine, flags
+        return machine, flags, count
+
+
+def _try_machines(conn, cfg, task, run, previous, deadline):
+    """Return the final receipt or, without one, whether an ordinary start may proceed."""
+    failures = {}
+    while True:
+        machine, flags, count = _reserve(conn, cfg, task, run, previous, failures)
+        if not machine:
+            if not failures or flags is None:
+                return None, flags is not None
+            break
+        now = time.monotonic()
+        if now >= deadline and not flags:
+            failures[machine['name']] = 'prepare timed out'
+            break
+        limit = now + (deadline - now) / count if count > 1 and not flags else deadline
+        result = _prepare(cfg, machine, task, run, limit, flags)
+        if isinstance(result, dict):
+            return result, True
+        failures[machine['name']] = result
+        if count <= 1 or time.monotonic() >= deadline:
+            break
+    # Preserve single-host reasons and leave space for later machines even after noisy stderr.
+    reason = next(iter(failures.values()))
+    if len(cfg['machines']) > 1:
+        width = max(5, (240 + len('; ')) // len(failures) - len('; '))
+        reason = '; '.join(f'{name[:width // 2]}: {why}'[:width] for name, why in failures.items())
+    return {'machine': None, 'reason': reason[:240]}, True
 
 
 def prepare_run(params, db):
@@ -222,12 +269,11 @@ def _place(params, db):
                 conn.execute('PRAGMA busy_timeout=50')
             cfg = _config()
             deadline = time.monotonic() + float(cfg.get('prepare_timeout_seconds', 90))
-            machine, flags = _reserve(conn, cfg, task, run, previous)
-            if not machine:
+            placement, optional_start = _try_machines(conn, cfg, task, run, previous, deadline)
+            if not placement:
                 if marked:
                     return _stop(conn, params, 'no remote place', marked=True, previous=previous)
-                return flags is not None
-            placement = _prepare(cfg, machine, task, run, deadline, flags)
+                return optional_start
             with kb.write_txn(conn):
                 # A slow helper must never overwrite the next attempt's work location.
                 if not conn.execute('SELECT 1 FROM tasks WHERE id=? AND current_run_id=?', (task, run)).fetchone():
