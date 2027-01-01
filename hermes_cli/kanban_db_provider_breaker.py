@@ -271,7 +271,7 @@ _CLOCK_RE = re.compile(
 # "resets in ~106h" and "resets at 15:59 (in 105h 36m)" are rewritten to the "resets in 106h" grammar
 # that ``reset_delay_from_message`` reads; done here so the credential pool's cooldowns stay as they are.
 _DURATION_TILDE_RE = re.compile(r"(resets?\s+in\s+)~\s*", re.IGNORECASE)
-_DURATION_PAREN_RE = re.compile(r"\(\s*in\s+(?=\d)", re.IGNORECASE)
+_DURATION_PAREN_RE = re.compile(r"\bresets?\s+at\s+\d{1,2}:\d{2}\s*\(\s*in\s+(?=\d)", re.IGNORECASE)
 
 
 def clock_epoch(text: str, now: float, tz: Any = None) -> Optional[float]:

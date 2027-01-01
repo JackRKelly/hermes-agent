@@ -19,6 +19,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_health as kbh
 from hermes_cli import kanban_db_provider_breaker as kbpb
+from datetime import UTC
 
 CLAUDE = "claude-sub"
 
@@ -443,14 +444,51 @@ def test_login_failures_of_codex_cards_act_on_codex_cards_only(board):
     assert _breaker(conn, CODEX)["reason"] == "auth"
     assert kb.get_task(conn, lone_codex).status == "ready"
     assert kb.get_task(conn, lone_claude).status == "blocked"
+    assert _breaker(conn, CLAUDE)["state"] == "closed"
 
-    # rebook_tripped: the override is gone by now, the recorded provider still finds the open breaker.
-    fresh = [_codex_card(conn, f"f{i}") for i in range(2)]
-    for i, tid in enumerate(fresh):
+
+def test_rebook_tripped_spares_earlier_codex_exits_in_the_same_sweep(board):
+    conn, _ = board
+    conn.executescript(_CLEAR_OVERRIDE_TRIGGER)
+    cards = [_codex_card(conn, f"c{i}") for i in range(3)]
+    claude = kb.create_task(conn, title="claude", assignee="p1")
+    for i, tid in enumerate([*cards, claude]):
         _run_and_exit(conn, tid, kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE, host_pid=89100 + i)
+    assert _breaker(conn, CODEX) is None
+
+    # Only the tripping exit can requeue immediately. Earlier exits have already lost their overrides.
+    assert kbd.detect_crashed_workers(conn) == [claude]
+    breaker = _breaker(conn, CODEX)
+    assert breaker and breaker["reason"] == "auth" and breaker["state"] == "open"
+    blocked = kb.get_task(conn, claude)
+    assert blocked and blocked.status == "blocked"
+    for tid in cards:
+        card = kb.get_task(conn, tid)
+        assert card and card.provider_override is None
+        assert card.status == "ready" and card.consecutive_failures == 0
+
+
+def test_old_login_failures_without_provider_use_the_profile_for_release_and_rebooking(board):
+    conn, _ = board
+    parked = kb.create_task(conn, title="parked", assignee="p1")
+    _run_and_exit(conn, parked, kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE, host_pid=89200)
     kbd.detect_crashed_workers(conn)
-    assert [kb.get_task(conn, t).status for t in fresh] == ["ready"] * 2
-    assert _breaker(conn, CLAUDE)["state"] == "closed"  # only the lone Claude 78 is booked there
+    before = kb.get_task(conn, parked)
+    assert before and before.status == "blocked"
+    conn.execute("UPDATE task_events SET payload = json_remove(payload, '$.provider') "
+                 "WHERE task_id = ? AND kind = 'crashed'", (parked,))
+    conn.commit()
+
+    # Recreate the same old payload shape for a crash still awaiting accounting.
+    pending = kb.create_task(conn, title="pending", assignee="p1")
+    _run_and_exit(conn, pending, kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE, host_pid=89201)
+    sweep = kbd._reclaim_dead_workers(conn, board=None)
+    assert sweep.crashed == [pending]
+    sweep.crash_details[0][3].event_payload.pop("provider")
+    kbpb.record_exit(conn, "p1", "terminal_provider", text="no usable login")
+    after = kb.get_task(conn, parked)
+    assert after and after.status == "ready" and after.consecutive_failures == 0
+    assert kbpb.rebook_tripped(conn, sweep).rate_limited == [pending]
 
 
 def test_card_without_override_is_booked_against_its_profile_provider(board):
@@ -486,7 +524,7 @@ def test_parse_reset_at_clock_time_with_unknown_zone_uses_the_fallback_zone():
     from datetime import timezone
     now = _epoch(2026, 12, 18, 9, 0, zone="UTC")
     text = "You've hit your 5-hour limit · resets 1:10pm (Mars/Olympus)"
-    assert kbpb.parse_reset_at(text, now, tz=timezone.utc) == _epoch(2026, 12, 18, 13, 10, zone="UTC")
+    assert kbpb.parse_reset_at(text, now, tz=UTC) == _epoch(2026, 12, 18, 13, 10, zone="UTC")
     assert time.localtime(kbpb.parse_reset_at(text, now))[3:5] == (13, 10)  # no tz: the host's zone
 
 
@@ -507,3 +545,4 @@ def test_parse_reset_at_dated_text_and_earlier_formats_keep_their_order():
     assert kbpb.parse_reset_at("resets in ~2h reset_at=1794700000", now) == 1794700000
     assert kbpb.parse_reset_at("Retry-After: 120, resets in ~2h", now) == now + 120
     assert kbpb.parse_reset_at("resets in a while", now) is None
+    assert kbpb.parse_reset_at("tests ran (in 5m 2s) then the login failed", now) is None
