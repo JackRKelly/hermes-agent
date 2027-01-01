@@ -39,6 +39,25 @@ def test_draft_round_refuses_non_draft(tmp_path, name, args):
     assert messages[-1]['role'] == 'tool' and messages[-1]['tool_call_id'] == 'call_a'
 
 
+def test_helper_rewrites_are_idempotent(tmp_path, monkeypatch):
+    from hermes_cli import kanban_reply_tools as tools
+    monkeypatch.setattr(tools, 'get_default_hermes_root', lambda **kw: tmp_path)
+    source = 'email:work:abc:123'
+    draft = 'reply_email.py draft --body-file body.txt'
+    for key, command in [
+        (source, 'email_monitor.py show --account work --message 123 --thread'),
+        (source, 'action_item.py emit-email --body-file body.txt --tool-args'),
+        ('msg:slack:T:D:1', 'message_monitor.py show --source-key slack:T:D --last-messages-file msgs.json'),
+        ('msg:slack:T:D:1', 'action_item.py emit-message --draft-file body.txt --tool-args'),
+        (source, draft),
+    ]:
+        rebuilt = tools._command(tmp_path, f'python3 {tmp_path}/scripts/{command}', key)
+        assert tools._command(tmp_path, rebuilt, key) == rebuilt
+    for suffix in ['--source email:work:abc:124', f'--source {source} --thread', f'--sour {source}']:
+        with pytest.raises(ValueError):
+            tools._command(tmp_path, f'python3 {tmp_path}/scripts/{draft} {suffix}', source)
+
+
 def test_helper_commands_rebuilt_and_confined(tmp_path, monkeypatch):
     from hermes_cli import kanban_reply_tools as tools
     monkeypatch.setattr(tools, 'get_default_hermes_root', lambda **kw: tmp_path)

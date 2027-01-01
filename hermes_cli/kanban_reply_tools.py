@@ -69,6 +69,9 @@ def _command(workspace, command, source):
     elif script.name == 'action_item.py' and verb in _EMIT_FLAGS:
         args = _flags(args, _EMIT_FLAGS[verb], lambda value: _scratch(workspace, value))
     elif (script.name, verb) == ('reply_email.py', 'draft'):
+        # A retry may replay the exact suffix we added to the tool history.
+        if args[2:] == ['--source', source]:
+            args = args[:2]
         if not source.startswith('email:') or len(args) != 2 or args[0] != '--body-file':
             raise ValueError('expected email card and scratch body')
         args = ['--body-file', _scratch(workspace, args[1]), '--source', source]

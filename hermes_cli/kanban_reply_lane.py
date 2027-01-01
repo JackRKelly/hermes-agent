@@ -93,6 +93,29 @@ class StaleReply(Exception):
     """Another dispatcher or an operator changed the candidate before the claim."""
 
 
+def is_draft_run(conn, task_id, run_id):
+    """Use the worker's original claim, even if a successor already owns the card."""
+    if run_id is None:
+        return False
+    event = kb._latest_event(conn, task_id, 'claimed', run_id)
+    return kb._json_dict(kb._row_get(event, 'payload')).get('reply_draft') is True
+
+
+def handoff(conn, task_id, run_id, reason):
+    """Release a restricted worker without charging a failure or signalling its process."""
+    with kb.write_txn(conn):
+        # A park, completion or earlier handoff wins over a late last-turn exit.
+        if not conn.execute(
+            "UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL, "
+            "worker_pid=NULL, worker_started_at=NULL, last_heartbeat_at=NULL "
+            "WHERE id=? AND status='running' AND current_run_id=?", (task_id, run_id),
+        ).rowcount:
+            return False
+        kb._end_run(conn, task_id, outcome='reply_handoff', status='released', summary=reason)
+        kb._append_event(conn, task_id, 'reply_handoff', {'reason': reason}, run_id=run_id)
+        return True
+
+
 def limit_draft(agent, workspace, source=''):
     """Shorten both loop and shared budget; never increase a smaller profile limit."""
     agent.max_iterations = min(agent.max_iterations, DRAFT_MAX_ITERATIONS)
