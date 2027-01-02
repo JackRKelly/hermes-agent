@@ -47,7 +47,13 @@ def _assistant_row_missing_visible_text(msg: dict) -> bool:
 def _record_kanban_budget_exhausted(
     kanban_task: str, api_call_count: int, max_iterations: int, logger: logging.Logger
 ) -> None:
-    """Hand off a short draft; ordinary workers charge the failure circuit."""
+    """Hand off a short draft; ordinary workers charge the failure circuit.
+
+    An ordinary worker goes through ``_record_task_failure``, not ``kanban_block``, so
+    running out of turns counts toward the consecutive-failure breaker (#29747 gap 2).
+    Safe to call from several exit paths: ``_end_run`` only closes a run whose
+    ``ended_at`` is still null (#87096).
+    """
     try:
         from hermes_cli import kanban_reply_lane as replies
         from hermes_cli import kanban_db_connect as _kbc
