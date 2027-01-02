@@ -389,15 +389,15 @@ class RowBudget:
         self.places = None
         self.remote_only = False
         self.routine = None
-        self.routine_ready = None
         self.exempt = set(fast.first)  # includes support, urgent and approved send leftovers
         if cpu is not None and rows and budget != 0:
             count = kbd.count_running_tasks(conn) + kbd.count_running_tasks_other_boards(board)
             self.routine = cpu.allowance(count)
             from hermes_cli.kanban_remote_commands import remote_places
             self.places = remote_places(conn)
-            # Keep the review reservation even when CPU alone shrinks an unbounded budget.
-            self.routine_ready = ready_reservation(conn, reviews, self.routine, per_profile_cap, per_profile_running)
+            # The CPU start is not reserved for a review: the board's own order (priority) picks, or a
+            # waiting review that starts elsewhere would leave the start to nobody. ``self.ready`` above
+            # still reserves the host total's slot for a review.
 
     def held(self, row: sqlite3.Row, result: DispatchResult) -> bool:
         """Respect the existing budget even for fast-lane spillover."""
@@ -408,8 +408,8 @@ class RowBudget:
             result.held_cap += int(ready)
             return True
         self.remote_only = bool(self.places and row['id'] not in self.exempt and self.places.eligible(row))
-        if self.cpu is not None and not self.remote_only and row["id"] not in self.exempt and (
-                self.routine == 0 or (ready and self.routine_ready == 0)):
+        if (self.cpu is not None and not self.remote_only and row["id"] not in self.exempt
+                and self.routine == 0):
             result.held_limit = "cpu"
             result.held_cap += 1
             self.cpu.held += 1
