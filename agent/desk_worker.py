@@ -328,8 +328,10 @@ def start_link(remote, desk, scoped, channel, frame, plan, policy, context):
     remote.send({'type': 'bootstrap', **remote_bootstrap(frame, plan, policy, secrets)})
     peer.start()
     threading.Thread(target=_ping, args=(peer, context, plan), name='desk-ping', daemon=True).start()
-    if not ready.wait(READY_TIMEOUT_S) or peer.lost.is_set():
-        raise RuntimeError('remote agent did not become ready')
+    deadline = time.monotonic() + READY_TIMEOUT_S
+    while not ready.wait(0.2):
+        if peer.lost.is_set() or time.monotonic() > deadline:
+            raise RuntimeError('remote agent did not become ready')
     return peer, box
 
 

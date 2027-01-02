@@ -231,10 +231,10 @@ def main():
     channel.send('hello', pid=os.getpid())
     bootstrap = read_frame(sys.stdin.buffer)
     frame = bootstrap['frame']
+    from agent.managed_worker import bind_worker_policy
+    bind_worker_policy(frame)  # before any runtime import, as the managed worker does
     _bind_env(bootstrap)
     _blocklist_token()
-    from agent.managed_worker import bind_worker_policy
-    bind_worker_policy(frame)
     peer = dp.Peer(sys.stdin.buffer, lambda f: channel.send(f.pop('type'), **f))
     store = RemoteStore(peer)
     remote = Remote(peer)
