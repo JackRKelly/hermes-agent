@@ -47,6 +47,14 @@ def _count_json_valid(conn):
     return calls
 
 
+def test_receipt_index_is_partial(db):
+    # A full index also covers the reads but parses unrelated state on every write.
+    with db._read_ctx() as conn:
+        row = conn.execute("SELECT partial FROM pragma_index_list('state_meta') "
+                           "WHERE name = 'idx_state_meta_local_receipt'").fetchone()
+        assert row is not None and row[0] == 1
+
+
 def test_moved_receipts_reads_no_receipt_value(db):
     _seed(db, [(f"o{i}", _receipt(f"o{i}", f"t{i}", f"route-{i}")) for i in range(40)]
           + [("bad", "not json"), ("arr", json.dumps(["x"]))],
