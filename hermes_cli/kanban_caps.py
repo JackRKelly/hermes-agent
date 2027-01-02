@@ -619,8 +619,12 @@ def caps_snapshot() -> dict[str, Any]:
     caps = KanbanCaps.from_dict(configured) if configured else None
     policy = ProfileCapPolicy.build(caps.per_profile, dict(caps.by_profile)) if caps else ProfileCapPolicy()
     lanes = lane_counts()
+    from hermes_cli.kanban_remote_commands import connect_closing, remote_places
+    with connect_closing() as conn:
+        places = remote_places(conn)
     return {
         **summary,
+        'places': places.line(summary['effective_total']) if places else '',
         **_urgent_lines(summary, policy),
         "running_total": sum(lane["running"] for lane in lanes.values()),
         "lanes": {name: {**lane, "cap": policy.limit(name)} for name, lane in sorted(lanes.items())},
@@ -669,7 +673,10 @@ def _print_snapshot(snap: dict[str, Any]) -> None:
         state = "in sync" if snap["in_sync"] else "differs from config.yaml: applies on the next dispatcher tick"
         print(f"  live        {KanbanCaps.from_dict(live).label()} (applied {applied}; {state})")
     total = snap["effective_total"]
-    print(f"  running     {snap['running_total']}/{total if total is not None else 'uncapped'} host-wide")
+    if snap.get('places'):
+        print(f"  running     {snap['places']}")
+    else:
+        print(f"  running     {snap['running_total']}/{total if total is not None else 'uncapped'} host-wide")
     if snap.get("support_lane"):
         print(f"  {snap['support_lane']}")
     if snap.get("urgent_lane"):
