@@ -41,10 +41,11 @@ CONNECTION_EXIT = 7
 _PROBE_FLOOR = 2
 
 
-def _connection_failure(machine, deadline, reason):
+def _connection_failure(cfg, machine, deadline, reason):
     # Fresh work only: pause just when the host also fails a separate probe within this attempt's share.
     remaining = deadline - time.monotonic()
-    target = dict(TERMINAL_SSH_USER=machine['user'], TERMINAL_SSH_HOST=machine['host'])
+    target = dict(TERMINAL_SSH_USER=machine['user'], TERMINAL_SSH_HOST=machine['host'],
+                  TERMINAL_SSH_EXCLUDE_TOKEN=cfg['github_token_env'])
     down = remaining >= _PROBE_FLOOR and not _reachable(target, timeout=min(5, remaining))
     return _Failure(reason, unavailable=down, retryable=True)
 
@@ -64,7 +65,7 @@ def _prepare(cfg, machine, task, run, deadline, flags):
             # Retained work stays pinned and keeps its pause on either exit.
             if result.returncode == 5 or flags:
                 return _Failure(reason, unavailable=True, retryable=True)
-            return _connection_failure(machine, deadline, reason)
+            return _connection_failure(cfg, machine, deadline, reason)
         if exposed:
             if result.returncode == 3 and not flags:
                 return {'machine': None, 'reason': 'prepare failed'}

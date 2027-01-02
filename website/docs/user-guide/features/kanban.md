@@ -1083,7 +1083,7 @@ With `kanban.remote_commands` enabled, Hermes first tries the usable machine wit
 - Exit `7` means a fresh placement's connection broke. Hermes checks `ssh true` once for up to five seconds within this attempt's remaining time. Only a failed check pauses remote-only starts there as exit `5` does. If the machine answers, or less than two seconds remain to check, it stays available and only this card's try fails. Try the next machine if time permits. For retained work exit `7` is treated as exit `5`.
 - A timeout during first placement pauses the machine only if a separate `ssh true` check fails (at most five seconds). Running out of time before asking a machine never pauses it.
 - Exit `6` means this machine cannot take this card. Try the next machine without pausing this one. The `remote_commands` event keeps the first stderr line under `skipped` even if the next machine succeeds. Other helper errors allow another try with a generic reason, without a pause.
-- Retained work (`keeps_work`) goes only to its original machine with `--returning`. Exit `3` confirms local work instead. Exit `4`, a timeout or a crash stops just this card for retry. Only exit `5` pauses the machine on return.
+- Retained work (`keeps_work`) goes only to its original machine with `--returning`. Exit `3` confirms local work instead. Exit `4`, a timeout or a crash stops just this card for retry. Only exits `5` and `7` pause the machine on return.
 
 Each `kanban.remote_commands.machines` entry can also limit individual profiles:
 
