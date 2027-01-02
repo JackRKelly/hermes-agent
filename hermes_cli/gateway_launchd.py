@@ -33,6 +33,30 @@ def get_launchd_label() -> str:
     return f"ai.hermes.gateway-{suffix}" if suffix else "ai.hermes.gateway"
 
 
+def system_owns_gateway(label: str | None = None, *, announce: bool = False) -> bool:
+    """Don't revive the login copy after an enable (Nov 26), even if its plist remains."""
+    current = _gw().get_launchd_label()
+    label = label or current
+    if label != current:
+        # Fleet updates also visit sibling labels; their homes differ from the caller's.
+        from hermes_cli.update_fleet_scope import home_in_update_scope
+        daemon = gateway_service_owner.LAUNCH_DAEMONS / f"{label}.plist"
+        if not daemon.is_file():
+            return False
+        pinned = gateway_service_owner.pinned_home(daemon)
+        return pinned is None or home_in_update_scope(pinned)
+    if not gateway_service_owner.system_launchd_owner(label, _gw().get_hermes_home()):
+        return False
+    if announce:
+        print(f"System service system/{label} owns the gateway; see docs/hermes-boot-daemon.md")
+    return True
+
+
+def launchd_installed() -> bool:
+    """A disabled or removed login plist doesn't uninstall the boot daemon."""
+    return _gw().get_launchd_plist_path().exists() or system_owns_gateway()
+
+
 def _probe_launchd_domain_for_label(label: str) -> str:
     """Launchd domain managing ``label`` (uncached): ``gui/<uid>`` (Aqua), then ``user/<uid>``
     (Background/SSH), else the ``launchctl managername`` heuristic. Sibling profiles may live in
@@ -149,6 +173,8 @@ def _launchctl_supervised_pid(label: str) -> int | None:
     the answer. Domain-agnostic on purpose: ``launchctl print`` domain probes fail on macOS-26 per-user
     domains, which is why the invoking profile verifies through this and not ``_launchd_print_service_pid``."""
     try:
+        if system_owns_gateway(label):
+            return _gw()._launchd_print_service_pid("system", label)[1]
         result = subprocess.run(["launchctl", "list", label], check=False, timeout=10, **_gw()._CAPTURE_TEXT)
     except (subprocess.TimeoutExpired, OSError):
         return None
@@ -568,6 +594,8 @@ def _bootout_drain_and_rebootstrap(domain, plist_path, label, old_pid, budget: f
 def refresh_launchd_plist_if_needed() -> bool:
     """Rewrite the installed plist when the generated one differs, then bootout/bootstrap so launchd
     re-reads it immediately."""
+    if system_owns_gateway(announce=True):
+        return False
     plist_path = _gw().get_launchd_plist_path()
     if not plist_path.exists() or _gw().launchd_plist_is_current():
         return False
@@ -625,6 +653,8 @@ def refresh_launchd_plist_if_needed() -> bool:
 
 
 def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_path: bool = False):
+    if system_owns_gateway(announce=True):
+        return
     plist_path = _gw().get_launchd_plist_path()
     label = _gw().get_launchd_label()
     # A plist pinning another home is another install's gateway, --force included; --force-unit-path repoints.
@@ -727,6 +757,8 @@ def launchd_uninstall():
 
 
 def launchd_start():
+    if system_owns_gateway(announce=True):
+        return
     gateway_service_owner.refuse_foreign_launchd_plist("start")
     plist_path = _gw().get_launchd_plist_path()
     label = _gw().get_launchd_label()
@@ -814,7 +846,23 @@ def _wait_for_launchd_service_pid(
     return poll_until(_fresh_pid, max(timeout, 0.5), 0.5)
 
 
+def _restart_system_gateway(label: str) -> None:
+    # Use the explicit domain: launchctl list can return the login copy's PID.
+    pid = _gw()._launchd_print_service_pid("system", label)[1]
+    if pid is None:
+        raise subprocess.CalledProcessError(1, ["launchctl", "print", f"system/{label}"], stderr="No system gateway PID")
+    if _gw()._request_gateway_self_restart(pid):
+        print("✓ Service restart requested")
+        return
+    if not (_gw()._graceful_restart_via_sigusr1(pid, _gw()._get_restart_exit_wait_budget())
+            and _gw()._wait_for_launchd_service_pid(label, pid, domain="system")):
+        raise subprocess.CalledProcessError(1, ["SIGUSR1", str(pid)], stderr="System gateway did not restart")
+    print("✓ System gateway restarted")
+
+
 def launchd_restart():
+    if system_owns_gateway(announce=True):
+        return _restart_system_gateway(_gw().get_launchd_label())
     gateway_service_owner.refuse_foreign_launchd_plist("restart")
     label = _gw().get_launchd_label()
     domain = _gw()._launchd_domain()
@@ -923,7 +971,7 @@ def wait_for_launchd_gateway_supervision(
     contract :func:`_wait_for_launchd_service_pid` enforces for sibling labels. With ``old_pid=None``
     (no pre-restart pid was observable) any supervised pid counts, as before.
     """
-    if _gw()._launchd_unsupported_marker_exists():
+    if _gw()._launchd_unsupported_marker_exists() and not system_owns_gateway():
         return True
 
     label = label or _gw().get_launchd_label()
@@ -935,6 +983,10 @@ def wait_for_launchd_gateway_supervision(
 
 
 def launchd_status(deep: bool = False):
+    if system_owns_gateway(announce=True):
+        pid = _gw()._launchctl_supervised_pid(_gw().get_launchd_label())
+        print(f"Gateway running (PID {pid})" if pid else "No running system gateway detected")
+        return
     plist_path = _gw().get_launchd_plist_path()
     label = _gw().get_launchd_label()
     try:

@@ -1510,8 +1510,10 @@ def _launchd_service_registered(label: str, *, timeout: int = 5) -> bool:
 
 
 def _locate_launchd_gateway_service(label: str) -> tuple[str | None, int | None]:
-    """``(domain, pid)`` for ``label``, probing ``gui/<uid>`` then ``user/<uid>``. Never uses the current
-    profile's cached ``_launchd_domain()`` — a fleet can mix domains. ``TimeoutExpired`` propagates."""
+    """Locate the owning job without using a cached login domain across profiles."""
+    if system_owns_gateway(label):
+        loaded, pid = _launchd_print_service_pid("system", label)
+        return ("system" if loaded else None, pid)
     uid = os.getuid()  # windows-footgun: ok — POSIX launchd (macOS) helper, never invoked on Windows
     for domain in (f"gui/{uid}", f"user/{uid}"):
         loaded, pid = _launchd_print_service_pid(domain, label)
@@ -1521,8 +1523,7 @@ def _locate_launchd_gateway_service(label: str) -> tuple[str | None, int | None]
 
 
 def _probe_launchd_service_running() -> bool:
-    """True when the plist exists AND launchd is running a process for the current label."""
-    return get_launchd_plist_path().exists() and _launchctl_label_supervising_process(get_launchd_label())
+    return launchd_installed() and _launchctl_label_supervising_process(get_launchd_label())
 
 
 def _s6_gateway_snapshot(gateway_pids: tuple[int, ...]) -> GatewayRuntimeSnapshot | None:
@@ -1584,7 +1585,7 @@ def get_gateway_runtime_snapshot(system: bool = False) -> GatewayRuntimeSnapshot
     if is_macos():
         return GatewayRuntimeSnapshot(
             manager="launchd",
-            service_installed=get_launchd_plist_path().exists(),
+            service_installed=launchd_installed(),
             service_running=_probe_launchd_service_running(),
             gateway_pids=gateway_pids,
             service_scope="launchd",
@@ -3919,7 +3920,7 @@ def systemd_status(deep: bool = False, system: bool = False, full: bool = False)
 
 
 from hermes_cli.gateway_launchd import (
-    get_launchd_label,
+    get_launchd_label, launchd_installed, system_owns_gateway,
     _probe_launchd_domain_for_label,
     _launchd_domain,
     _LAUNCHD_JOB_UNLOADED_EXIT_CODES,
@@ -4779,14 +4780,14 @@ def _is_service_running() -> bool:
     """Check if the gateway service is currently running."""
     if supports_systemd_services():
         return _systemd_unit_is_active(False) or _systemd_unit_is_active(True)
+    if is_macos() and system_owns_gateway():
+        return _probe_launchd_service_running()
     if is_macos() and get_launchd_plist_path().exists():
         try:
             return _launchd_service_registered(get_launchd_label(), timeout=10)
         except subprocess.TimeoutExpired:
             return False
-    # Windows "installed" doesn't mean "running"; like manual runs, a live gateway process decides.
     return len(find_gateway_pids()) > 0
-
 
 
 def _print_indented(text: str, emit=print) -> None:
@@ -4985,11 +4986,10 @@ def _block_until_terminated() -> None:
 
 
 def _installed_service_kind_for(windows) -> str | None:
-    """``"systemd"`` / ``"launchd"`` when the unit/plist exists, else ``"windows"`` iff ``windows()``
-    (a thunk so it runs last, like every caller's original ladder), else None."""
+    """Installed service kind, checking Windows last."""
     if _systemd_unit_installed():
         return "systemd"
-    if is_macos() and get_launchd_plist_path().exists():
+    if is_macos() and launchd_installed():
         return "launchd"
     return "windows" if windows() else None
 

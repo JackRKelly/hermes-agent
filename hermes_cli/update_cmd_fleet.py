@@ -845,13 +845,13 @@ def _restart_launchd_gateway_after_update(
     See #88848.
     """
     from hermes_cli.gateway import (
-        get_launchd_label, get_launchd_plist_path, launchd_restart, wait_for_launchd_gateway_supervision,
+        get_launchd_label, launchd_installed, launchd_restart, wait_for_launchd_gateway_supervision,
         _is_pid_ancestor_of_current_process, _launchctl_supervised_pid,
     )
     current_label = get_launchd_label()
     old_pid = None
     try:
-        if not get_launchd_plist_path().exists():
+        if not launchd_installed():
             return [], []  # not a launchd install — nothing to do or warn
         # Snapshot BEFORE the restart: "supervising some pid" was true before too, so only a pid that
         # actually changed distinguishes a restart from a no-op (the sibling loop's contract). Read-only
@@ -973,6 +973,10 @@ def _restart_macos_launchd_gateways(
             if graceful_ok and _wait_for_launchd_service_pid(label, old_pid=old_pid, timeout=10.0, domain=domain):
                 # KeepAlive already respawned it on new code — a kickstart would kill it.
                 restarted_services.append(label)
+                continue
+            if domain == "system":  # Never fall back to a privileged kickstart.
+                failed_or_stale_units.append(label)
+                print(f"  ⚠ System gateway {label} did not restart; see docs/hermes-boot-daemon.md")
                 continue
             try:
                 _launchd_kickstart(label, domain)
