@@ -100,7 +100,8 @@ def _invoke(space: str, label: str, expression: str, secret: bool):
                 # Killed before reaping, so the group id cannot have been recycled yet.
                 try:
                     os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
+                    # macOS can deny the signal when only a zombie remains to be reaped.
                     pass
                 child.kill()
                 child.wait()

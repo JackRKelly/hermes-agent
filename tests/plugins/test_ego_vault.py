@@ -248,6 +248,24 @@ class TestEgo:
         pid = int(events.read_text().splitlines()[-1])  # the forked grandchild, not the CLI
         wait_until(lambda: not _alive(pid), what="grandchild killed")
 
+    @pytest.mark.parametrize("group_error", [None, PermissionError])
+    def test_timeout_reaps_leader(self, ego, monkeypatch, group_error):
+        _, _, _, transport = ego
+        child = Mock(pid=123)
+        timeout = transport.subprocess.TimeoutExpired("ego-browser", 2)
+        child.communicate.side_effect = timeout
+        monkeypatch.setattr(transport.subprocess, "Popen", Mock(return_value=child))
+        killpg = Mock(side_effect=group_error)
+        monkeypatch.setattr(transport.os, "killpg", killpg)
+
+        # evaluate masks all errors, so check the original timeout at the transport boundary.
+        with pytest.raises(transport.subprocess.TimeoutExpired) as caught:
+            transport._invoke(_ARGS["space"], "p1", _PASSWORD, secret=True)
+        assert caught.value is timeout
+        killpg.assert_called_once_with(child.pid, transport.signal.SIGKILL)
+        child.kill.assert_called_once_with()
+        child.wait.assert_called_once_with()
+
     @pytest.mark.parametrize("mode", ["hang", "timeout", "error"])
     def test_failures(self, ego, mode, monkeypatch):
         call, events, _, transport = ego
