@@ -195,7 +195,7 @@ async def test_a_never_admitted_worker_gives_up_unadmitted(monkeypatch, silent_o
         await kanban_worker_client.run({"task_id": "t1"}, silent_owner_worker)
 
 
-def _submit_exit(monkeypatch, exc, capsys):
+def _submit_exit(monkeypatch, exc, capsys, conn):
     async def fail(*_args):
         raise exc
 
@@ -205,18 +205,21 @@ def _submit_exit(monkeypatch, exc, capsys):
     monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "lock")
     # The submitter checks for retained work even when placement is off.
     monkeypatch.setenv("HERMES_KANBAN_DB", str(kb.kanban_db_path()))
+    # The submitter reads the run's profile first, so the run has to exist.
+    with kb.write_txn(conn):
+        conn.execute("INSERT INTO task_runs (id, task_id, profile, status, started_at) VALUES (1, 't1', 'alpha', 'running', 0)")
     monkeypatch.setattr(kanban_worker_client, "run", fail)
     code = kanban_worker_client._submit()
     return code, capsys.readouterr().err
 
 
 def test_the_unadmitted_exit_code_is_returned_and_the_message_is_printed(monkeypatch, capsys, conn):
-    code, err = _submit_exit(monkeypatch, kanban_worker_client.OwnerNeverAdmittedError("Kanban owner silent for 180s"), capsys)
+    code, err = _submit_exit(monkeypatch, kanban_worker_client.OwnerNeverAdmittedError("Kanban owner silent for 180s"), capsys, conn)
     assert code == UNADMITTED and "Kanban owner silent for 180s" in err
 
 
 def test_every_other_failure_keeps_exit_one(monkeypatch, capsys, conn):
-    code, err = _submit_exit(monkeypatch, gateway_client.GatewayClientError("Kanban owner silent for 180s"), capsys)
+    code, err = _submit_exit(monkeypatch, gateway_client.GatewayClientError("Kanban owner silent for 180s"), capsys, conn)
     assert code == 1 and "Kanban owner silent for 180s" in err
 
 

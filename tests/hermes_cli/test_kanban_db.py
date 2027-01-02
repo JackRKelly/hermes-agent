@@ -562,7 +562,7 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
     ``infrastructure`` and the guard spaces the retries. A control spawn
     failure on the same card still counts."""
     from tools import process_registry
-
+    monkeypatch.setattr(process_registry, "_IS_LINUX", True)  # only Linux has a systemd scope to refuse
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway")
     monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
@@ -1593,7 +1593,6 @@ def test_resolve_hermes_argv_prefers_module_form_over_path_shim(monkeypatch):
     assert kbd._resolve_hermes_argv() == ["/opt/hermes/bin/hermes"]
 
 
-
 def test_resolve_hermes_argv_module_actually_runs():
     """The fallback module name must be importable + runnable.
 
@@ -1601,7 +1600,6 @@ def test_resolve_hermes_argv_module_actually_runs():
     sufficient — if `hermes_cli.main` ever loses `if __name__ == "__main__"`
     handling or its argparse setup, `python -m hermes_cli.main --version`
     would fail and so would every dispatcher spawn that hits the fallback.
-    Run it as a real subprocess to catch that regression.
     """
     import subprocess
     from hermes_cli import kanban_db_dispatch as kbd
@@ -1613,6 +1611,8 @@ def test_resolve_hermes_argv_module_actually_runs():
         with mock.patch.object(shutil, "which", return_value=None):
             argv = kbd._resolve_hermes_argv()
     offline = {**os.environ, "HTTPS_PROXY": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9", "NO_PROXY": "", "no_proxy": ""}
+    # As in the dispatcher, put the checkout on PYTHONPATH because ``-P`` excludes the working directory.
+    offline["PYTHONPATH"] = str(Path(kbd.__file__).resolve().parents[1])
     r = subprocess.run(argv + ["--version"], capture_output=True, text=True, timeout=30, check=False, env=offline)
     assert r.returncode == 0, (
         f"`{' '.join(argv)} --version` failed (rc={r.returncode}); "
