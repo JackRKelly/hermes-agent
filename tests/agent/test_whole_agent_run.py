@@ -61,6 +61,49 @@ def test_full_run(placed):
     assert fence_reason(placed['task']) is None
 
 
+def test_scratch_engineering(placed, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from hermes_cli import kanban_remote_commands as remote, kanban_whole_agent as whole
+    conn, work = placed['conn'], placed['work']
+    task = kb.create_task(conn, title='scratch', assignee='engineering')
+    card = kb.claim_task(conn, task)
+    context = dict(placed['context'], task_id=task, profile='engineering', run_id=card.current_run_id,
+                   claim_lock=card.claim_lock)
+    frame = placed['frame']
+    frame['policy']['kanban_json'] = json.dumps(context)
+    terminal = json.loads(frame['policy']['terminal_json'])
+    terminal.update(TERMINAL_ENV='local', TERMINAL_CWD=str(work))
+    frame['policy']['terminal_json'] = json.dumps(terminal)
+    monkeypatch.setenv('HERMES_PROFILE', 'engineering')
+    machine = dict(name='mac', host='h', user='u', max_running=2, whole_agents={'engineering': 1})
+    cfg = dict(enabled=True, commands_at_desk=['engineering'], machines=[machine], agent_ready='check')
+    monkeypatch.setattr(remote, '_config', lambda: cfg)
+    ready = {k: placed['plan'][k] for k in ('python', 'repo', 'home')}
+    monkeypatch.setattr(whole, '_ready', lambda *a: (ready, None))
+    assert remote.prepare_run(context, context['db'])
+    argv = asyncio.run(whole.worker_argv(SimpleNamespace(**frame['policy']), ['local']))
+    assert 'agent.desk_worker' in argv
+    script(placed, [{'calls': [('delegate_task', {})]},
+                    {'calls': [('terminal', {'command': 'touch blocked.txt'})]},
+                    {'calls': [('terminal', {'command': 'pwd > ran.txt'})]},
+                    {'calls': [('write_file', {'path': 'out.txt', 'content': 'written'})]},
+                    {'calls': [('kanban_comment', {'task_id': task, 'body': 'halfway'})]},
+                    {'calls': [('kanban_complete', {'summary': 'all done'})]}, {'say': 'finished'}])
+    rules = [{'tool': 'terminal', 'contains': 'touch blocked.txt', 'do': 'block'}]
+    desk = support.Desk(frame, json.loads(argv[-1]), hook_rules=rules)
+    desk.wait('result', timeout=180)
+    desk.finish()
+    assert desk.process.returncode == 0, desk.tail()
+    assert '[main-mac-only]' in json.dumps(placed['model'].requests), desk.tail()
+    assert not (work / 'blocked.txt').exists() and 'blocked by the test guard' in json.dumps(placed['model'].requests)
+    assert work.samefile((work / 'ran.txt').read_text().strip()), desk.tail()
+    assert (work / 'out.txt').read_text() == 'written'
+    assert 'desk ran write_file' in desk.tail() and 'desk ran terminal' in desk.tail()
+    assert 'commented' in board_kinds(dict(placed, task=task)) and kb.get_task(conn, task).status == 'done'
+    assert not list(placed['home'].rglob('*.db'))
+
+
 def test_guards_block_modify_and_main_mac_route(placed):
     """A refused command never runs; a modify is applied; a hook's main-Mac route runs at the desk."""
     terminal = json.loads(placed['frame']['policy']['terminal_json'])
@@ -111,7 +154,9 @@ def test_stop_ends_the_run(placed):
     assert support.pids_gone([remote])
 
 
-def test_desk_killed_ends_the_remote(placed):
+@pytest.mark.parametrize('at_desk', [False, True])
+def test_desk_killed_ends_the_remote(placed, at_desk):
+    placed['plan']['commands_at_desk'] = at_desk
     script(placed, [{'calls': [('terminal', {'command': 'sleep 120'})]}, {'say': 'never'}])
     desk = support.Desk(placed['frame'], placed['plan'])
     first_request(placed)
@@ -123,7 +168,9 @@ def test_desk_killed_ends_the_remote(placed):
     assert fence_reason(placed['task']) is not None  # nobody confirmed it: the card waits out the fence
 
 
-def test_frozen_link_ends_the_remote_after_its_limit(placed):
+@pytest.mark.parametrize('at_desk', [False, True])
+def test_frozen_link_ends_the_remote_after_its_limit(placed, at_desk):
+    placed['plan']['commands_at_desk'] = at_desk
     script(placed, [{'calls': [('terminal', {'command': 'sleep 120'})]}, {'say': 'never'}])
     desk = support.Desk(placed['frame'], placed['plan'], protocol={'SILENCE_LIMIT_S': 5, 'PING_S': 1})
     first_request(placed)

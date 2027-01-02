@@ -51,8 +51,9 @@ class RemoteStore:
 class Remote:
     """State shared by the patched seams of this process."""
 
-    def __init__(self, peer):
+    def __init__(self, peer, commands_at_desk=False):
         self.peer = peer
+        self.commands_at_desk = commands_at_desk
         self.agent = None
         # A concurrent identical call must not take another thread's host route.
         self.grant = threading.local()
@@ -61,8 +62,8 @@ class Remote:
     def guard(self, name, args, **context):
         """``(block_message, modified_args)`` from the desk's hooks; any failure blocks the tool."""
         self.grant.value = None
-        if not dp.tool_route(name):
-            return dp.refusal(name), None
+        if not dp.tool_route(name, self.commands_at_desk):
+            return dp.refusal(name, self.commands_at_desk), None
         try:
             reply = self.peer.call('guard', timeout=dp.GUARD_TIMEOUT_S, name=name, args=dp.jsonable(args),
                                    context=dp.jsonable(context))
@@ -108,6 +109,13 @@ def _install_seams(remote):
     from tools import kanban_tools
     from agent import inline_tool_executors
 
+    if remote.commands_at_desk:
+        from agent import conversation_loop, tool_executor
+        # Validation can reject unknown names before dispatch. Keep the same hand-back advice there.
+        conversation_loop._invalid_tool_name_error_content = lambda name, valid: dp.refusal(name, True)
+        # Only the desk has the owning profile's full catalog. Resolve and guard deferred calls there.
+        tool_executor._unwrap_tool_search_call = lambda agent, name, args, **kw: (name, args, None)
+
     def pre_tool_call(tool_name, args, **context):
         return remote.guard(tool_name, args, **context)
 
@@ -136,9 +144,9 @@ def _install_seams(remote):
 
     def handle_function_call(function_name, function_args, *args, **kwargs):
         name = model_tools._LEGACY_TOOL_ALIASES.get(function_name, function_name)
-        route = dp.tool_route(name)
+        route = dp.tool_route(name, remote.commands_at_desk)
         if route is None:
-            return json.dumps({'error': dp.refusal(name)})
+            return json.dumps({'error': dp.refusal(name, remote.commands_at_desk)})
         # Nested calls from the code kernel enter here, without the outer executor's hooks.
         if not kwargs.get('skip_pre_tool_call_hook'):
             function_args = request_middleware(name, function_args).payload
@@ -168,9 +176,10 @@ def _plain_kwargs(args, kwargs):
     return {**dict(zip(names, args)), **{k: v for k, v in kwargs.items() if k in keep}}
 
 
-def _keep_allowed_tools(agent, peer):
+def _keep_allowed_tools(agent, peer, commands_at_desk=False):
     """Offer only tools this machine or the desk can serve; everything else stays refused at dispatch."""
-    agent.tools = [t for t in (agent.tools or []) if dp.tool_route(t['function']['name']) == 'remote']
+    agent.tools = [] if commands_at_desk else [
+        t for t in (agent.tools or []) if dp.tool_route(t['function']['name']) == 'remote']
     agent.tools.extend(peer.call('schemas'))
     agent.valid_tool_names = {t['function']['name'] for t in agent.tools}
 
@@ -241,7 +250,7 @@ def _construct(frame, policy, store, peer, remote):
         stream_delta_callback=lambda text: event('delta')(text) if text else None,
         tool_start_callback=lambda call_id, name, args: event('tool.start')(call_id, name, args),
         tool_complete_callback=lambda call_id, name, args, result: event('tool.complete')(call_id, name, args, result))
-    _keep_allowed_tools(agent, peer)
+    _keep_allowed_tools(agent, peer, remote.commands_at_desk)
     remote.agent = agent
     return agent
 
@@ -298,9 +307,10 @@ def main():
     _bind_claude(bootstrap.pop('secrets').get('CLAUDE_CODE_OAUTH_TOKEN'))
     peer = dp.Peer(sys.stdin.buffer, lambda f: channel.send(f.pop('type'), **f))
     store = RemoteStore(peer)
-    remote = Remote(peer)
+    remote = Remote(peer, bootstrap.get('commands_at_desk') is True)
     _install_seams(remote)
-    _bind_command_env(peer)
+    if not remote.commands_at_desk:
+        _bind_command_env(peer)
     from gateway.session_policy import restore_policy, policy_scope
     policy = restore_policy(frame['policy'])
     peer._on_frame = lambda f: (f.get('type') == 'stop' and remote.agent is not None and _stop(remote.agent))

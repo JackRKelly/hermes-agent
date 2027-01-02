@@ -81,17 +81,20 @@ def whole_agent_plan(policy):
     """Decide, at the gateway's spawn, whether this placed card's agent runs there.
 
     Returns the desk descriptor (machine, host, user, cwd and the helper's python/repo/home) or
-    None for today's way (agent here, commands there). Never raises: anything unexpected is today's way.
+    None for today's way (agent here, commands there). A desk reservation must not fall back:
+    the submitter may have admitted it above the main machine's cap.
     """
+    context = json.loads(policy.kanban_json or 'null')
+    if not context:
+        return None
+    with connect_closing(Path(context['db'])) as conn:
+        row = kb._latest_event(conn, context['task_id'], 'remote_commands', context['run_id'])
+    receipt = json.loads(row[0]) if row else {}
+    if receipt.get('commands_at_desk') is True:
+        return dict(receipt, cwd=receipt['repo'])
     try:
-        context = json.loads(policy.kanban_json or 'null')
-        if not context:
-            return None
         from hermes_cli.kanban_remote_commands import _config
         cfg = _config()
-        with connect_closing(Path(context['db'])) as conn:
-            row = kb._latest_event(conn, context['task_id'], 'remote_commands', context['run_id'])
-        receipt = json.loads(row[0]) if row else {}
         machine = next((m for m in cfg.get('machines', []) if m.get('name') == receipt.get('machine')), None)
         profile = context['profile']
         if not machine or 'cwd' not in receipt or receipt.get('agent') or not _limit(machine, profile):

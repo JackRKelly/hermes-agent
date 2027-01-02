@@ -409,6 +409,10 @@ def spawn_counter(task, policy, counts, places: Optional[_Places], remote_only):
 
 def placement_caps(places, cap, counts):
     """Fast lanes need local AND total room; routine rows can use remote-only room."""
+    if places and not places.limit and cap is not None and places.desk:
+        # Without max_total, only completed desk placements leave the host count. Never give
+        # command-only profiles extra starts: the row budget checks desk eligibility separately.
+        return cap + places.desk_running, None
     if not places or not places.limit:
         return cap, cap
     for who, n in places.remote.items():
@@ -484,6 +488,14 @@ class RowBudget:
         reserve = self.reserve and row['status'] == 'ready' and row['id'] not in self.fast.urgent
         full = self.cap is not None and self.places.main + reserve >= self.cap
         who = row['assignee']
+        if not self.places.limit and self.places.desk and self.cap is not None:
+            full = self.places.total - self.places.desk_running + reserve >= self.cap
+            if full:
+                self.remote_only = who in self.places.desk and self.places.eligible(row)
+                if not self.remote_only:
+                    result.held_limit = 'host'
+                    result.held_cap += int(row['status'] == 'ready')
+                return not self.remote_only
         limit = self.policy.limit(who) if self.policy and who else None
         capped = limit is not None and self.running.get(who, 0) >= limit
         # A CPU hold (#172) may also send a routine start to another machine, with or without max_total.
