@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from hermes_cli.kanban_caps import ProfileCapPolicy
     from hermes_cli.kanban_support_lane import SupportSettings
     from hermes_cli.kanban_db_dispatch import DispatchResult, HeldByLimit
+    from hermes_cli.kanban_remote_commands import _Places
 
 # Used when ``kanban.fast_lane.max_running`` is absent or not a positive integer.
 DEFAULT_FAST_LANE_MAX_RUNNING = 2
@@ -359,15 +360,62 @@ def free_room(conn: sqlite3.Connection, *, max_spawn: Optional[int], max_in_prog
     return min(rooms) if rooms else None
 
 
-def ready_reservation(conn, review_rows, spawn_budget, per_profile_cap, per_profile_running) -> Optional[int]:
+def ready_reservation(conn, review_rows, spawn_budget, per_profile_cap, per_profile_running, places=None) -> Optional[int]:
     """The ready lane's share of ``spawn_budget``: one slot is held for a review row that can spawn."""
     from hermes_cli import kanban_db_dispatch as kbd
 
     if spawn_budget is not None and spawn_budget > 0 and kbd._any_spawnable_review(
-        conn, review_rows, per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        conn, review_rows, per_profile_cap=per_profile_cap, per_profile_running=per_profile_running, places=places,
     ):
         return max(spawn_budget - 1, 0)
     return spawn_budget
+
+
+_LOGGED: dict[str, str] = {}
+
+
+def log_places(result: DispatchResult, places: Optional[_Places], cap: Optional[int], *, held=False) -> DispatchResult:
+    """Log changed per-machine counts on holds and conditional starts.
+
+    Unchanged lines are skipped: a card that waits for half an hour would otherwise log every tick.
+    """
+    if places and (held or places.noted or result.held_cap or result.skipped_per_profile_capped):
+        line = places.line(cap)
+        if _LOGGED.get(places.path) != line:
+            _LOGGED[places.path] = line
+            _log.info('kanban dispatch: %s', line)
+    return result
+
+
+def remote_places(conn: sqlite3.Connection, board: str | None) -> Optional[_Places]:
+    """Read this tick's placement estimate (None when remote commands are off)."""
+    from hermes_cli.kanban_remote_commands import remote_places as read
+
+    return read(conn, board)
+
+
+def spawn_counter(task, policy, counts, places: Optional[_Places], remote_only):
+    """Return a ``count(name)`` that adds a start to later rows' cap and placement estimates.
+
+    Later rows in the tick must see simulated and fast-lane admissions; later ticks re-query the DB.
+    """
+    def count(name: str) -> None:
+        if places:
+            places.charge(task, name, remote_only)
+        if policy is not None and name:
+            counts[name] = counts.get(name, 0) + 1
+    return count
+
+
+def placement_caps(places, cap, counts):
+    """Fast lanes need local AND total room; routine rows can use remote-only room."""
+    if not places or not places.limit:
+        return cap, cap
+    for who, n in places.remote.items():
+        if who in counts:
+            counts[who] -= n
+    local = cap + places.total - places.main if cap is not None else places.limit
+    return min(local, places.limit), places.limit
 
 
 class RowBudget:
@@ -377,6 +425,7 @@ class RowBudget:
         self, conn: sqlite3.Connection, board: str | None, rows: list[sqlite3.Row],
         fast: FastLaneOutcome, budget: int | None, cpu: CpuTick | None,
         per_profile_cap: ProfileCapPolicy | None, per_profile_running: dict[str, int],
+        places: Optional[_Places], cap: Optional[int],
     ) -> None:
         from hermes_cli import kanban_db_dispatch as kbd
 
@@ -384,30 +433,41 @@ class RowBudget:
         self.fast = fast
         self.spawned = self.ready_spawned = 0
         reviews = [r for r in rows if r["status"] == "review"]
-        self.ready = ready_reservation(conn, reviews, budget, per_profile_cap, per_profile_running)
+        if places:
+            reviews = [r for r in reviews if not places.waiting(r['id'], r['assignee'], True)]
+            if places.limit and cap is not None and places.main >= cap:
+                reviews = [r for r in reviews if places.eligible(r)]
+        self.ready = ready_reservation(conn, reviews, budget, per_profile_cap, per_profile_running, places)
         self.cpu = cpu
-        self.places = None
+        self.places = places
+        self.policy, self.running = per_profile_cap, per_profile_running
+        self.cap = cap
+        self.reserve = self.ready != budget
         self.remote_only = False
         self.routine = None
         self.exempt = set(fast.first)  # includes support, urgent and approved send leftovers
         if cpu is not None and rows and budget != 0:
             count = kbd.count_running_tasks(conn) + kbd.count_running_tasks_other_boards(board)
             self.routine = cpu.allowance(count)
-            from hermes_cli.kanban_remote_commands import remote_places
-            self.places = remote_places(conn)
             # The CPU start is not reserved for a review: the board's own order (priority) picks, or a
             # waiting review that starts elsewhere would leave the start to nobody. ``self.ready`` above
             # still reserves the host total's slot for a review.
 
-    def held(self, row: sqlite3.Row, result: DispatchResult) -> bool:
+    def held(self, row: sqlite3.Row, result: DispatchResult, *, dry_run=False) -> bool:
         """Respect the existing budget even for fast-lane spillover."""
+        if self.places and self.places.waiting(row['id'], row['assignee'], dry_run):
+            result.held_cap += 1
+            return True
         ready = row["status"] == "ready"
         if ((self.total is not None and self.spawned >= self.total)
                 or (ready and self.ready is not None and self.ready_spawned >= self.ready
                     and row["id"] not in self.fast.urgent)):
             result.held_cap += int(ready)
+            if self.places:  # Legacy held_cap excludes reviews.
+                self.places.noted = True
             return True
-        self.remote_only = bool(self.places and row['id'] not in self.exempt and self.places.eligible(row))
+        if self._local_hold(row, result):
+            return True
         if (self.cpu is not None and not self.remote_only and row["id"] not in self.exempt
                 and self.routine == 0):
             result.held_limit = "cpu"
@@ -416,12 +476,33 @@ class RowBudget:
             return True
         return False
 
+    def _local_hold(self, row, result):
+        self.remote_only = False
+        if not self.places:
+            return False
+        # Keep the review slot in the main Mac's places too; urgent rows may use it, as elsewhere.
+        reserve = self.reserve and row['status'] == 'ready' and row['id'] not in self.fast.urgent
+        full = self.cap is not None and self.places.main + reserve >= self.cap
+        who = row['assignee']
+        limit = self.policy.limit(who) if self.policy and who else None
+        capped = limit is not None and self.running.get(who, 0) >= limit
+        # A CPU hold (#172) may also send a routine start to another machine, with or without max_total.
+        conditional = self.cpu is not None and row['id'] not in self.exempt
+        if conditional or (self.places.limit and (full or capped)):
+            self.remote_only = self.places.eligible(row)
+        if self.places.limit and full and not self.remote_only:
+            self.places.noted = True
+            result.held_limit = 'host'
+            result.held_cap += int(row['status'] == 'ready')
+            return True
+        return False
+
     def started(self, row: sqlite3.Row, assignee: str | None = None) -> None:
         """Refusals and failed claims never consume a start."""
         self.spawned += 1
         self.ready_spawned += int(row["status"] == "ready")
-        if self.places:
-            self.places.started(row['id'], assignee or row['assignee'])
+        if row['status'] == 'review':
+            self.reserve = False
         if self.cpu is not None and self.remote_only:
             self.cpu.remote += 1
         elif self.cpu is not None and row["id"] not in self.exempt:
@@ -429,12 +510,15 @@ class RowBudget:
             self.cpu.spent = True
 
 
-def mark_remote_only(conn, claimed, required: bool) -> None:
+def mark_remote_only(conn, claimed, required: bool, places) -> None:
     """Commit before spawn: failure follows the existing pre-spawn failure path."""
     if required:
         from hermes_cli import kanban_db as kb
         with kb.write_txn(conn):
-            kb._append_event(conn, claimed.id, 'remote_only', {'cause': 'cpu'}, run_id=claimed.current_run_id)
+            marker: dict[str, Any] = {'cause': 'capacity' if places.limit else 'cpu'}
+            if places.paused:
+                marker['paused'] = list(places.paused)
+            kb._append_event(conn, claimed.id, 'remote_only', marker, run_id=claimed.current_run_id)
 
 
 def tick_spawn_budget(
@@ -518,10 +602,13 @@ def tick_spawn_budget(
 
 
 def lane_held(conn, task_id, assignee, result, lane, dry_run, per_profile_cap, per_profile_running, disk,
-              soft_hold_ok=False):
+              soft_hold_ok=False, places=None):
     """Physical safety guards apply to every lane. Only bounded replies bypass soft throttles."""
     from hermes_cli import kanban_db_dispatch as kbd
     reply = lane == 'reply'
+    if places and per_profile_cap is None and places.waiting(task_id, assignee, dry_run):
+        result.held_cap += 1
+        return True
     if not reply and held_for_profile(conn, task_id, assignee, result, dry_run=dry_run,
                                 per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
                                 soft_hold_ok=soft_hold_ok):
