@@ -53,7 +53,7 @@ def test_backend_only_write_guard(monkeypatch, tmp_path, status, allowed):
     if allowed:
         path.write_text('local only')
     ops = MagicMock()
-    monkeypatch.setattr(terminal_scope, 'get_terminal_scope', lambda: {'TERMINAL_SSH_TOKEN_NAME': 'TEST_REMOTE_TOKEN'})
+    monkeypatch.setattr(terminal_scope, 'get_terminal_scope', lambda: {'TERMINAL_SSH_RUN': 'task:1'})
     ops._probe_regular_file.return_value = (0, status)
     ops.write_file.return_value.to_dict.return_value = {'success': True}
     monkeypatch.setattr(files, '_get_file_ops', lambda task: ops)

@@ -30,6 +30,17 @@ _SSH_MULTIPLEX = os.name != "nt"
 _load_hermes_env_vars = load_hermes_env_vars
 
 
+def excluded_token_names(scope):
+    """Keep the configured source and GitHub aliases out of opted-out SSH sessions."""
+    name = scope.get('TERMINAL_SSH_EXCLUDE_TOKEN')
+    return {name, 'GH_TOKEN', 'GITHUB_TOKEN', 'LC_HERMES_GH_TOKEN'} if name else set()
+
+
+def token_free_env(excluded):
+    """Scrub even probes: ssh_config can forward LC_* without our own SendEnv."""
+    return {k: v for k, v in os.environ.items() if k not in excluded} if excluded else None
+
+
 def _ensure_ssh_available() -> None:
     """Fail fast with a clear error when the SSH client is unavailable."""
     for tool in ("ssh", "scp"):
@@ -65,6 +76,10 @@ class SSHEnvironment(BaseEnvironment):
         scope = get_terminal_scope() or {}
         self._token_name = scope.get('TERMINAL_SSH_TOKEN_NAME')
         self._exports = json.loads(scope.get('TERMINAL_SSH_EXPORTS', '{}'))
+        self._excluded = excluded_token_names(scope)
+        self._snapshot_passthrough_names.update(self._excluded)
+        for name in self._excluded:
+            self._exports.pop(name, None)
         if self._token_name:
             # Exclude even the login snapshot, including outside multiplex mode.
             self._snapshot_passthrough_names.update(('GH_TOKEN', 'LC_HERMES_GH_TOKEN'))
@@ -145,7 +160,7 @@ class SSHEnvironment(BaseEnvironment):
 
     def _run_ssh(self, remote_cmd: str, timeout: float) -> subprocess.CompletedProcess:
         """Run one remote shell command over the multiplexed connection, capturing output."""
-        return run_capture(self._build_ssh_command() + [remote_cmd], timeout=timeout)
+        return run_capture(self._build_ssh_command() + [remote_cmd], timeout=timeout, env=token_free_env(self._excluded))
 
     def _run_ssh_checked(self, remote_cmd: str, timeout: float, reason: str, subject: str) -> None:
         result = self._run_ssh(remote_cmd, timeout=timeout)
@@ -300,14 +315,18 @@ class SSHEnvironment(BaseEnvironment):
         client's env carries the values, so secrets never enter the remote ``bash -c`` argv. The
         remote sshd must ``AcceptEnv`` them (#14091). Profile-scoped names missing from the active
         scope are unset remotely so a shared host cannot serve another profile's value."""
+        if self._exports:
+            cmd_string = 'export ' + shlex.join(f'{k}={v}' for k, v in self._exports.items()) + '\n' + cmd_string
+        if self._excluded:
+            # A placement must never fall through to ordinary skill/config passthrough.
+            cmd = self._build_ssh_command() + bash_argv(shlex.quote(prepend_unset(cmd_string, self._excluded)), login)
+            return _popen_bash(cmd, stdin_data, env=token_free_env(self._excluded))
         forward = [self._token_name] if self._token_name else []
         values, unset_names = resolve_passthrough_env(explicit_forward=forward, hermes_env_loader=_load_hermes_env_vars)
         if self._token_name:
             token = values.pop(self._token_name, None)
             values = {'LC_HERMES_GH_TOKEN': token} if token else {}
             unset_names = set() if token else {'GH_TOKEN'}
-        if self._exports:
-            cmd_string = 'export ' + shlex.join(f'{k}={v}' for k, v in self._exports.items()) + '\n' + cmd_string
         cmd = self._build_ssh_command(send_env=values)
         if self._token_name:
             # Stock macOS accepts LC_* only. Remove it before even login scripts can emit locale warnings.
@@ -325,7 +344,8 @@ class SSHEnvironment(BaseEnvironment):
                 continue
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 cmd = ["ssh", "-o", f"ControlPath={socket}", "-O", "exit", f"{self.user}@{self.host}"]
-                subprocess.run(cmd, capture_output=True, timeout=5, stdin=subprocess.DEVNULL, check=False)
+                subprocess.run(cmd, capture_output=True, timeout=5, stdin=subprocess.DEVNULL, check=False,
+                               env=token_free_env(self._excluded))
             with contextlib.suppress(OSError):
                 socket.unlink()
         if getattr(self, '_socket_dir', None):

@@ -1077,7 +1077,7 @@ Even without `max_total`, a returning card waits in its queue if the machine kee
 
 With `kanban.remote_commands` enabled, Hermes first tries the usable machine with the largest share of free places (`max_running` minus running reservations, divided by `max_running`), breaking ties in configuration order. An empty one-place machine therefore takes the next card ahead of a partly used eight-place one. A full or disabled machine, or one with `max_running: 0`, is never tried. All attempts share `prepare_timeout_seconds` (default 90 seconds). Each attempt gets an equal share of the remaining time among machines still available. The `prepare` helper must keep its output free of secrets:
 
-- Exit `0` supplies a remote `cwd` and `env`.
+- Exit `0` supplies a remote `cwd` and `env`. For commands that need no GitHub access, return `{"cwd":"/work","env":{},"github_token":false}`. Only the JSON boolean `false` opts out of SSH token forwarding. Missing or other values (including `0` and `"false"`) keep the configured token behavior. Once recorded, the opt-out applies to every later SSH placement of that card, including retries on another machine.
 - Exit `3` means the card must stay local. Stop trying and record the first line of stderr.
 - Exit `5` means the machine is unavailable. Like a timeout during first placement, it pauses remote-only starts there for ten minutes or until a successful placement. Try the next machine for fresh work.
 - Exit `6` means this machine cannot take this card. Try the next machine without pausing this one. The `remote_commands` event keeps the first stderr line under `skipped` even if the next machine succeeds. Other helper errors allow another try with a generic reason, without a pause.
