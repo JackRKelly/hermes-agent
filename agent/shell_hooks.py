@@ -44,6 +44,9 @@ BLOCK_EXIT_CODE = 2
 _BLOCKING_EVENTS = frozenset({"pre_tool_call"})
 _TOOL_EVENTS = frozenset({"pre_tool_call", "post_tool_call"})
 _STDERR_MESSAGE_LIMIT = 400
+# Set by the whole-agent desk (agent/desk_worker.py): the model loop runs on another machine, so a
+# guard hook that fails must stop the action even when its config says fail_closed: false.
+FORCE_FAIL_CLOSED = False
 _TRUTHY = {"1", "true", "yes", "on"}
 # kwargs promoted to top-level payload keys; everything else lands under ``extra``.
 _TOP_LEVEL_PAYLOAD_KEYS = {"tool_name", "args", "session_id", "parent_session_id"}
@@ -580,7 +583,7 @@ def _evaluate_result(
     production behaviour exactly.
     """
     blocking_event = spec.event in _BLOCKING_EVENTS
-    fail_closed = spec.fail_closed and blocking_event
+    fail_closed = (spec.fail_closed or FORCE_FAIL_CLOSED) and blocking_event
     if r["error"]:
         logger.warning("shell hook failed (event=%s command=%s): %s", spec.event, spec.command, r["error"])
     elif r["timed_out"]:
