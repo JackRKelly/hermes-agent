@@ -363,7 +363,8 @@ def _job(home, name, *, enabled=True, job_id=None):
         row['enabled'] = enabled
         if not enabled:
             row['state'] = 'paused'
-        jobs.save_jobs(stored)
+        # Otherwise the store's concurrent-create guard restores the old ID.
+        jobs.save_jobs(stored, removed_ids={job['id']} if row['id'] != job['id'] else None)
     return row['id']
 
 
@@ -421,20 +422,41 @@ def test_numeric_job_ids_in_yaml_hold_only_the_listed_jobs(db, home):
     assert _due(home) == {'intake', 'plain', 'reply', 'exp', 'zero', 'short'}
 
 
+@pytest.mark.parametrize(('entry', 'parsed'), [
+    ('{x: value}', "{'x': 'value'}"), ('[nested]', "['nested']"), ('true', 'True'), ('null', 'None'),
+    ('typo, typo', 'typo'),
+])
+def test_unmatched_entry_warns_once_without_affecting_other_jobs(db, home, entry, parsed):
+    _job(home, 'listed', job_id='aaaaaaaaaaaa')
+    _job(home, 'plain', job_id='bbbbbbbbbbbb')
+    (home / 'config.yaml').write_text(f'kanban:\n  pause:\n    intake_jobs: [aaaaaaaaaaaa, aaaaaaaaaaaa, {entry}]\n')
+    for command in ('pause --intake off', 'pause --status'):
+        lines = run_slash(command).splitlines()
+        assert [line for line in lines if 'matches no job' in line] == [f'Listed but matches no job: {parsed}']
+    assert _due(home) == {'plain'}
+    assert [j['name'] for j in state()['jobs_held']] == ['listed']
+
+
 def test_an_entry_that_matches_no_job_is_printed(db, home):
     _job(home, 'listed', job_id='aaaaaaaaaaaa')
     (home / 'config.yaml').write_text('kanban:\n  pause:\n    intake_jobs: [aaaaaaaaaaaa, typo000000, 12345e678901]\n')
     out = run_slash('pause --intake off')
-    assert 'Listed but matches no job: typo000000, inf' in out
-    assert 'Listed but matches no job: typo000000, inf' in run_slash('pause --status')
+    warning = 'Listed but matches no job: typo000000, inf (an unquoted ID read as a number: quote it)'
+    assert warning in out
+    assert warning in run_slash('pause --status')
     assert 'matches no job' not in run_slash('pause --status --json')
     assert 'matches no job' not in run_slash('resume')
 
 
-def test_a_number_entry_holds_every_job_that_reads_to_the_same_number(db, home):
+def test_a_number_entry_holds_every_job_that_reads_to_the_same_number(db, home, monkeypatch):
+    from unittest.mock import Mock
+    # A stray generated ID would also read to infinity and pollute the held set.
+    monkeypatch.setattr(jobs, 'uuid', Mock(uuid4=lambda: Mock(hex='46e187930152')))
     one = _job(home, 'one', job_id='12345e678901')
     two = _job(home, 'two', job_id='67890e111111')
     _job(home, 'other', job_id='574609305956')
+    with jobs.use_cron_store(home):
+        assert sorted(j['id'] for j in jobs.load_jobs()) == sorted([one, two, '574609305956'])
     (home / 'config.yaml').write_text(f'kanban:\n  pause:\n    intake_jobs: [{one}]\n')
     run_slash('pause --intake off')
     assert _due(home) == {'other'}  # fails safe: the second id reads to the same inf

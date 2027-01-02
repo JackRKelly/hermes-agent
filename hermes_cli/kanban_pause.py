@@ -229,7 +229,7 @@ class _JobIds:
             return job_id
 
     def __contains__(self, job_id):
-        if not isinstance(job_id, str):
+        if not self.entries or not isinstance(job_id, str):
             return False
         read = self._read(job_id)
         return any(self._matches(e, job_id, read) for e in self.entries)
@@ -271,7 +271,7 @@ def paused(board):
         return read(conn) is not None
 
 
-def held_jobs():
+def held_jobs() -> _JobIds:
     """Read before the due scan changes occurrences. A broken board must not disable cron."""
     from hermes_cli.config_backend import ConfigBackendUnavailable
     try:
@@ -284,7 +284,14 @@ def held_jobs():
                         return _job_sets(state)[1]
     except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- optional board gate fails open for cron
         _log.warning('Cannot read Kanban intake pause; running cron normally', exc_info=True)
-    return set()
+    return _JobIds()
+
+
+def _job_label(entry):
+    # The effective config no longer has the original spelling of numbers.
+    if type(entry) in (int, float):
+        return f'{entry} (an unquoted ID read as a number: quote it)'
+    return str(entry)
 
 
 def _jobs(state):
@@ -388,7 +395,7 @@ def command(args):
         else:
             print(_line(info))
         if unmatched and action != 'resume' and not (query and args.json):
-            print('Listed but matches no job: ' + ', '.join(map(str, unmatched)))
+            print('Listed but matches no job: ' + ', '.join(dict.fromkeys(map(_job_label, unmatched))))
         if not (query and args.json):
             for job in info.get('jobs_off', []):
                 print(f"Still off: {job['name']} ({job['profile']})")
