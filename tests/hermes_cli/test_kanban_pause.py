@@ -404,18 +404,41 @@ def test_numeric_job_ids_in_yaml_hold_only_the_listed_jobs(db, home):
     intake = _job(home, 'intake', job_id='574609305955')
     reply = _job(home, 'reply', job_id='012345670123')
     off = _job(home, 'off', enabled=False, job_id='001234567890')
+    exp = _job(home, 'exp', job_id='12345e678901')
+    zero = _job(home, 'zero', job_id='0e1234567890')
+    short = _job(home, 'short', job_id='1234567')
     _job(home, 'plain', job_id='574609305956')
     (home / 'config.yaml').write_text(
-        f'kanban:\n  pause:\n    intake_jobs: [{intake}, "{off}"]\n    reply_jobs: [{reply}]\n')
+        f'kanban:\n  pause:\n    intake_jobs: [{intake}, "{off}", {exp}, {zero}, {short}]\n    reply_jobs: [{reply}]\n')
     run_slash('pause --intake off')
     assert _due(home) == {'plain'}
     current = state()
-    assert {j['id'] for j in current['jobs_held']} == {intake, reply}
+    assert {j['id'] for j in current['jobs_held']} == {intake, reply, exp, zero, short}
     assert [j['id'] for j in current['jobs_off']] == [off]
     run_slash('pause --keep-replies')
     assert _due(home) == {'plain', 'reply'}
     run_slash('resume')
-    assert _due(home) == {'intake', 'plain', 'reply'}
+    assert _due(home) == {'intake', 'plain', 'reply', 'exp', 'zero', 'short'}
+
+
+def test_an_entry_that_matches_no_job_is_printed(db, home):
+    _job(home, 'listed', job_id='aaaaaaaaaaaa')
+    (home / 'config.yaml').write_text('kanban:\n  pause:\n    intake_jobs: [aaaaaaaaaaaa, typo000000, 12345e678901]\n')
+    out = run_slash('pause --intake off')
+    assert 'Listed but matches no job: typo000000, inf' in out
+    assert 'Listed but matches no job: typo000000, inf' in run_slash('pause --status')
+    assert 'matches no job' not in run_slash('pause --status --json')
+    assert 'matches no job' not in run_slash('resume')
+
+
+def test_a_number_entry_holds_every_job_that_reads_to_the_same_number(db, home):
+    one = _job(home, 'one', job_id='12345e678901')
+    two = _job(home, 'two', job_id='67890e111111')
+    _job(home, 'other', job_id='574609305956')
+    (home / 'config.yaml').write_text(f'kanban:\n  pause:\n    intake_jobs: [{one}]\n')
+    run_slash('pause --intake off')
+    assert _due(home) == {'other'}  # fails safe: the second id reads to the same inf
+    assert {j['id'] for j in state()['jobs_held']} == {one, two}
 
 
 def test_unreadable_pause_state_lets_the_jobs_run(db, home, monkeypatch):

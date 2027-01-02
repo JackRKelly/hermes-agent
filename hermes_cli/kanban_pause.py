@@ -196,12 +196,48 @@ def _start(conn, ids):
     return int(any(outcomes.values()))
 
 
-def _job_id(value):
-    # Cron generates 12-character IDs. YAML 1.1 reads 0 + 11 octal digits
-    # as an integer smaller than any 12-digit decimal. Restore the lost zeros.
-    if type(value) is int and 0 <= value < 8**11:
-        return f'{value:012o}'
-    return str(value)
+class _JobIds:
+    """Config entries that name cron jobs.
+
+    An unquoted id such as 574609305955, 012345670123 or 12345e678901 is read as a
+    number, never as the job's string id. So a job matches when its id string reads
+    through the same YAML reader as an entry; this cannot drift from the reader.
+    """
+
+    def __init__(self, entries=()):
+        self.entries = list(entries)
+
+    def __or__(self, other):
+        return _JobIds(self.entries + other.entries)
+
+    def __bool__(self):
+        return bool(self.entries)
+
+    @staticmethod
+    def _matches(entry, job_id, read):
+        # A number entry matches every job whose id reads to the same number. Two
+        # different ids can both read to inf (12345e678901, 67890e111111); holding
+        # both fails safe for a pause: more held, never fewer.
+        return entry == job_id or (not isinstance(entry, str) and type(entry) is type(read) and entry == read)
+
+    @staticmethod
+    def _read(job_id):
+        from utils import fast_safe_load
+        try:
+            return fast_safe_load(job_id)
+        except Exception:  # health: allow BLE001 -- an id that is not YAML only matches as a string
+            return job_id
+
+    def __contains__(self, job_id):
+        if not isinstance(job_id, str):
+            return False
+        read = self._read(job_id)
+        return any(self._matches(e, job_id, read) for e in self.entries)
+
+    def unmatched(self, job_ids):
+        """Entries that name none of `job_ids`: a typo, or digits the YAML reader lost."""
+        reads = [(j, self._read(j)) for j in job_ids]
+        return [e for e in self.entries if not any(self._matches(e, j, r) for j, r in reads)]
 
 
 def _job_sets(state):
@@ -209,10 +245,10 @@ def _job_sets(state):
     from hermes_constants import get_default_hermes_root
     config = load_user_config_effective(get_default_hermes_root() / 'config.yaml') or {}
     pause = (config.get('kanban') or {}).get('pause') or {}
-    intake, replies = ({_job_id(v) for v in pause.get(key) or []} for key in ('intake_jobs', 'reply_jobs'))
+    intake, replies = (_JobIds(pause.get(key) or []) for key in ('intake_jobs', 'reply_jobs'))
     all_jobs = intake | replies
     if not state or state.intake == 'on':
-        return all_jobs, set()
+        return all_jobs, _JobIds()
     return all_jobs, intake if state.replies == 'on' else all_jobs
 
 
@@ -256,14 +292,16 @@ def _jobs(state):
     from hermes_cli.profiles import profiles_to_serve
     listed, held = _job_sets(state)
     result = {'jobs_held': [], 'jobs_off': []}
+    seen = []
     if not listed:
-        return result
+        return result, []
     for profile, home in profiles_to_serve(True, include_standalone=True, include_parked=True):
         if not (home / 'cron' / 'jobs.json').is_file():
             continue
         with jobs.use_cron_store(home):
             for job in jobs.load_jobs():
                 jid = job.get('id')
+                seen.append(jid)
                 if jid not in listed:
                     continue
                 info = {'id': jid, 'name': job.get('name') or jid, 'profile': profile}
@@ -271,7 +309,7 @@ def _jobs(state):
                     result['jobs_off'].append(info)
                 elif jid in held:
                     result['jobs_held'].append(info)
-    return result
+    return result, listed.unmatched([j for j in seen if isinstance(j, str)])
 
 
 def status(conn, state):
@@ -337,8 +375,11 @@ def command(args):
                 _stop(conn)
         state = read(conn)
         info = status(conn, state)
-        if query or action == 'resume':
-            info.update(_jobs(state))
+        unmatched = []
+        if query or action == 'resume' or (state and args.intake == 'off'):
+            found, unmatched = _jobs(state)
+            if query or action == 'resume':
+                info.update(found)
         if query and args.json:
             print(json.dumps(info))
         elif action == 'resume':
@@ -346,6 +387,8 @@ def command(args):
             print(f"Resumed. {info['waiting']} cards can start subject to limits.{intake}")
         else:
             print(_line(info))
+        if unmatched and action != 'resume' and not (query and args.json):
+            print('Listed but matches no job: ' + ', '.join(map(str, unmatched)))
         if not (query and args.json):
             for job in info.get('jobs_off', []):
                 print(f"Still off: {job['name']} ({job['profile']})")
