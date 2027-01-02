@@ -1073,14 +1073,27 @@ With the `cpu_guard` example above, the gateway averages idle CPU over five minu
 
 Set `kanban.remote_commands.max_total` to a positive integer to limit agents across all boards while counting only main Mac work against `max_in_progress` and the profile limits for `remote_commands.profiles`. Lower `max_in_progress` first. Without a valid setting or with remote commands off, the old caps apply. Changes take effect next tick. Existing fast-lane exceptions still apply. A start counts locally until preparation succeeds, unless marked `remote_only`: when local places run out, eligible cards can still start elsewhere, but cannot fall back locally if preparation fails. `hermes kanban caps` shows the split (`places` in `--json`).
 
-Even without `max_total`, a returning card waits in its queue if the machine keeping its work is full. After 30 minutes, or immediately if the machine is disabled, normal preparation can recover the work locally. A machine error, timeout or exit 5 pauses conditional starts there for ten minutes or until a successful placement. Ordinary starts still try it. Exit 3 concerns the card and does not pause the machine.
+Even without `max_total`, a returning card waits in its queue if the machine keeping its work is full. After 30 minutes, or immediately if the machine is disabled, normal preparation can recover the work locally. A machine pause affects only conditional starts; ordinary starts still try it.
 
 With `kanban.remote_commands` enabled, Hermes first tries the usable machine with the largest share of free places (`max_running` minus running reservations, divided by `max_running`), breaking ties in configuration order. An empty one-place machine therefore takes the next card ahead of a partly used eight-place one. A full or disabled machine, or one with `max_running: 0`, is never tried. All attempts share `prepare_timeout_seconds` (default 90 seconds). Each attempt gets an equal share of the remaining time among machines still available. The `prepare` helper must keep its output free of secrets:
 
 - Exit `0` supplies a remote `cwd` and `env`.
 - Exit `3` means the card must stay local. Stop trying and record the first line of stderr.
-- Exit `5` means only this machine is unavailable. Record its first stderr line if placement fails and try the next machine. Timeouts and other failures also allow another try, with a generic reason.
-- Retained work (`keeps_work`) goes only to its original machine with `--returning`. Exit `4` or another failure leaves the work there and stops the start. Exit `3` confirms local work instead.
+- Exit `5` means the machine is unavailable. Like a timeout during first placement, it pauses remote-only starts there for ten minutes or until a successful placement. Try the next machine for fresh work.
+- Exit `6` means this machine cannot take this card. Try the next machine without pausing this one. The `remote_commands` event keeps the first stderr line under `skipped` even if the next machine succeeds. Other helper errors allow another try with a generic reason, without a pause.
+- Retained work (`keeps_work`) goes only to its original machine with `--returning`. Exit `3` confirms local work instead. Exit `4`, a timeout or a crash stops just this card for retry. Only exit `5` pauses the machine on return.
+
+Each `kanban.remote_commands.machines` entry can also limit individual profiles:
+
+```yaml
+- name: windows-pc
+  host: windows-pc
+  user: worker
+  max_running: 6
+  max_running_by_profile: {crew-pilot-claude-reviewer: 3, crew-pilot-claude-builder: 3}
+```
+
+Both limits must have room, including for returning cards. Zero excludes that profile. Unlisted profiles, or all profiles when the map is omitted, use only the machine total. Use nonempty profile names and nonnegative integers; an invalid map disables remote placement. `hermes kanban caps` shows the split, for example `windows-pc 4/6 (reviewer 3/3, builder 1/3)`.
 
 With `kanban.remote_commands` enabled, the dispatcher can mark a ready or review attempt `remote_only` during CPU pressure. It checks the profile, previous placement and available places, including starts awaiting placement. Only the worker runs the preparation helper. If preparation fails or there is no place, the card returns to its queue without a failure and waits for an ordinary start. Work retained remotely still needs its original machine. A later failure binding the prepared terminal can still fall back locally for work that isn't retained. The CPU log's `remote` count tracks conditional starts, not successful placements; check the run's latest `remote_commands` event for the result.
 

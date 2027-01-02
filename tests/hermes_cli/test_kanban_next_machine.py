@@ -34,7 +34,7 @@ def _fake(monkeypatch, respond):
     return calls
 
 
-@pytest.mark.parametrize('code', [5, 1, None])
+@pytest.mark.parametrize('code', [5, 1, None, 6])
 def test_next_machine(board, fleet, monkeypatch, code):
     conn, db, (one, _) = board
     now = [0.0]
@@ -44,7 +44,7 @@ def test_next_machine(board, fleet, monkeypatch, code):
         if name == 'mac' and code is None:
             now[0] += timeout
             raise subprocess.TimeoutExpired('helper', timeout)
-        return (code, 'offline') if name == 'mac' else (0, '')
+        return (code, 'wrong platform\nmore' if code == 6 else 'offline') if name == 'mac' else (0, '')
 
     calls = _fake(monkeypatch, respond)
     with kb.write_txn(conn):
@@ -54,7 +54,9 @@ def test_next_machine(board, fleet, monkeypatch, code):
     assert 0 < calls[1][1] <= 90 - now[0]
     assert latest(conn, one)['cwd'] == '/work'
     assert latest(conn, one)['machine'] == 'pc'
-    assert latest(conn, one)['unavailable'] == ['mac']
+    assert latest(conn, one).get('unavailable', []) == (['mac'] if code in (5, None) else [])
+    if code == 6:
+        assert latest(conn, one)['skipped'] == {'mac': 'wrong platform'}
     assert not kb._latest_event(conn, one['task_id'], 'worker_stopped', one['run_id'])
 
 
@@ -102,6 +104,31 @@ def test_retained_after_retry(board, fleet, monkeypatch):
     assert not remote._place(retry, db)
     assert len(calls) == 2 and [(n, returning) for n, _, returning in returning_calls] == [('pc', True)]
     assert latest(conn, retry) == {'machine': 'pc', 'keeps_work': True, 'reason': 'prepare failed', 'unavailable': ['pc']}
+
+
+def test_concurrent_profile_reservations(board, fleet, monkeypatch):
+    conn, db, (one, two) = board
+    fleet.pop()
+    fleet[0].update(max_running=3, max_running_by_profile={'review': 1})
+    entered, finish = Event(), Event()
+
+    def respond(name, timeout):
+        if not entered.is_set():
+            entered.set()
+            finish.wait(10)
+        return 0, ''
+
+    calls = _fake(monkeypatch, respond)
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(remote._place, one, db)
+        try:
+            assert entered.wait(5)
+            assert remote._place(two, db)
+            assert latest(conn, two)['machine'] is None
+            assert len(calls) == 1
+        finally:
+            finish.set()
+        assert future.result() and latest(conn, one)['machine'] == 'mac'
 
 
 def test_concurrent_retry_releases_first_slot(board, fleet, monkeypatch):
