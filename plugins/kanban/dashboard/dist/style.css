@@ -275,6 +275,28 @@
   flex-wrap: wrap;
 }
 
+.hermes-kanban-capacity {
+  display: flex;
+  gap: 1rem;
+  padding: 0 0.5rem;
+  overflow-x: auto;
+  white-space: nowrap;
+  flex: none;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-muted-foreground);
+}
+.hermes-kanban-capacity strong { color: var(--color-foreground); }
+.hermes-kanban-machine {
+  border-radius: 0.3rem;
+  padding: 0.1rem 0.35rem;
+  font-size: 0.7rem;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--color-ring) 14%, transparent);
+  color: var(--color-foreground);
+}
+
 .hermes-kanban-card-id {
   font-family: var(--font-mono, ui-monospace, monospace);
   font-size: 0.65rem;
@@ -956,6 +978,7 @@
 
 .hermes-kanban-run-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.6rem;
   font-size: 0.7rem;

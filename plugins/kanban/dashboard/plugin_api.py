@@ -38,6 +38,7 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_disk_guard as kbdg
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
+from plugins.kanban.dashboard import machines
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
 
 log = logging.getLogger(__name__)
@@ -355,13 +356,13 @@ def get_board(
         # One window-function query for latest summaries (avoids N+1); cards get a
         # truncated preview, the full text comes from /tasks/:id.
         summary_map = kanban_db.latest_summaries(conn, [t.id for t in tasks])
-        # One query for the active run's start per card (avoids N+1); the run
-        # clock ticks from this, not the task's first-ever start.
-        run_start_map = kanban_db.current_run_started_ats(conn, [t.id for t in tasks])
+        run_start_map, locations = machines.current_runs(conn, tasks)
         for t in tasks:
             full = summary_map.get(t.id)
             d = _task_dict(t, latest_summary=(full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None),
-                           current_run_started_at=run_start_map.get(t.id))
+                           current_run_started_at=run_start_map.get(t.current_run_id))
+            if t.status == "running":
+                d["command_machine"] = locations.get(t.current_run_id)
             if d["body"] and len(d["body"]) > _CARD_BODY_PREVIEW_CHARS:
                 d["body"] = d["body"][:_CARD_BODY_PREVIEW_CHARS]
                 d["body_truncated"] = True
@@ -472,18 +473,21 @@ def get_task(
         links = _links_for(conn, task_id)
         child_summaries = kanban_db.latest_summaries(conn, links["children"])
         children = filter(None, (kanban_db.get_task(conn, cid) for cid in links["children"]))
+        events = kanban_db.list_events(conn, task_id)
+        locations = machines.command_machines(events)
+        runs = kanban_db.list_runs(conn, task_id, state_type=run_state_type, state_name=run_state_name)
         _attach_diagnostics(task_d, _compute_task_diagnostics(conn, task_ids=[task_id]).get(task_id) or [])
         return {
             "task": task_d,
             "comments": [asdict(c) for c in kanban_db.list_comments(conn, task_id)],
-            "events": [asdict(e) for e in kanban_db.list_events(conn, task_id)],
+            "events": [asdict(e) for e in events],
             "attachments": [_attachment_dict(a) for a in kanban_db.list_attachments(conn, task_id)],
             "links": links,
             "link_tasks": _link_tasks(conn, links),
             "child_results": [
                 {"id": c.id, "title": c.title, "status": c.status, "latest_summary": child_summaries.get(c.id), "result": c.result}
                 for c in children],
-            "runs": [asdict(r) for r in kanban_db.list_runs(conn, task_id, state_type=run_state_type, state_name=run_state_name)]}
+            "runs": [dict(asdict(r), command_machine=locations.get(r.id)) for r in runs]}
 
 
 # --- POST /tasks ------------------------------------------------------------
@@ -1241,8 +1245,10 @@ def get_caps():
     Read-only: caps change with `hermes kanban caps set` (or config.yaml) and the gateway dispatcher
     applies them on its next tick. The page polls this, so a live change shows up without a reload.
     """
-    from hermes_cli.kanban_caps import caps_summary
-    return caps_summary()
+    summary = kcaps.caps_summary()
+    with _board_conn(None) as (_, conn):
+        summary["machines"] = machines.capacity(conn, summary["effective_total"])
+    return summary
 
 
 # --- Home-channel subscriptions (per-task, per-platform toggles) -------------
