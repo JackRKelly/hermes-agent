@@ -73,9 +73,21 @@ def main():
     store_module.WorkerRPC = lambda home: (lambda *a, **k: {'owner_epoch': frame['scope']['epoch']})
     store_module.RuntimeSessionStore = Store
     mw.WorkerControls = Controls
+    read_frame = mw.read_frame
+
+    def observe(stream):
+        message = read_frame(stream)
+        if message.get('type') == 'hello':
+            print('remote-pid=', message['pid'], sep='', file=sys.stderr, flush=True)
+        return message
+    mw.read_frame = observe
     if payload.get('no_remote_ready_wait'):
         desk_worker.READY_TIMEOUT_S = 5
     desk_worker.execute_desk(frame, Channel(), plan)
+    assert 'run_agent' not in sys.modules
+    import resource
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    Channel().send('metrics', cpu=usage.ru_utime + usage.ru_stime, rss=usage.ru_maxrss)
 
 
 if __name__ == '__main__':

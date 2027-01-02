@@ -22,8 +22,8 @@ from agent import desk_protocol as dp
 logger = logging.getLogger(__name__)
 
 READY_TIMEOUT_S = 90
-# Stay under the frame cap: a hook, board or memory answer is never this large.
-STORE_DENIED = frozenset({'finish', 'close', 'flush_token_counts'})
+# Only the desk may settle the gateway's execution.
+STORE_DENIED = frozenset({'finish', 'close', 'adopt', 'rpc'})
 
 
 class ProxyAgent:
@@ -63,6 +63,8 @@ class PromptAgent:
         self.skip_context_files = policy.ignore_rules
         self.load_soul_identity = not policy.ignore_rules
         self.pass_session_id = policy.pass_session_id
+        self._tool_use_enforcement = config.get('agent', {}).get('tool_use_enforcement', 'auto')
+        self._execution_guidance = config.get('agent', {}).get('execution_guidance', 'auto')
         self._memory_manager = None
         self._memory_store, self._memory_enabled, self._user_profile_enabled = None, False, False
         if not policy.ignore_rules:
@@ -96,7 +98,7 @@ class Desk:
 
     def op_store(self, frame):
         name = frame['method']
-        if name.startswith('_') or name in STORE_DENIED:
+        if name.startswith('_') or name in STORE_DENIED or name == 'rpc':
             raise ValueError(f'store method {name} is not available to the remote agent')
         return getattr(self.store, name)(*frame['args'], **frame['kwargs'])
 
@@ -109,14 +111,18 @@ class Desk:
         if block is not None:
             return {'blocked': block}
         final = modified if modified is not None else args
-        reply = {'args': dp.jsonable(final)}
-        if name == 'terminal' and hook_runs_locally(final):
+        reply = {'args': dp.jsonable(final), 'ticket': 'remote'}
+        if dp.tool_route(name) == 'desk' or (name == 'terminal' and hook_runs_locally(final)):
             # A hook sent this command to the main Mac: the remote gets a one-use ticket, never the route.
             ticket = uuid.uuid4().hex
             with self.lock:
                 self.tickets[ticket] = (name, final)
             reply['ticket'] = ticket
         return reply
+
+    def op_hook(self, frame):
+        from hermes_cli.plugins import invoke_hook
+        return invoke_hook(frame['name'], **frame['context'])
 
     def op_request_mw(self, frame):
         from hermes_cli.middleware import apply_tool_request_middleware
@@ -134,12 +140,13 @@ class Desk:
             if held is None or held[0] != name:
                 raise ValueError('unknown ticket')
             args = held[1]
-        elif dp.tool_route(name) != 'desk':
+        else:
             raise ValueError(dp.refusal(name))
         if name in ('memory', 'session_search'):
             return self._inline(name, args)
         import model_tools
-        return model_tools.handle_function_call(name, args, **frame.get('kwargs', {}))
+        return model_tools.handle_function_call(name, args, skip_pre_tool_call_hook=True,
+                                                skip_tool_request_middleware=True, **frame.get('kwargs', {}))
 
     def _inline(self, name, args):
         """``memory`` and ``session_search`` read the main Mac's own stores."""
@@ -174,14 +181,20 @@ def ssh_command(plan, terminal):
 
 def remote_bootstrap(frame, plan, policy, secrets):
     """What the other machine is told: the assignment without anything that looks like a secret."""
-    sent = json.loads(json.dumps(frame))
+    sent = {k: frame[k] for k in ('user_id', 'chat_id', 'ignore_user_config', 'route', 'safe_mode')}
+    sent['policy'] = dict(frame['policy'])
+    sent['home'] = plan['home']
     sent['api_key'] = None
-    sent['scope'] = {**sent['scope'], 'secret': ''}
+    sent['scope'] = {'session_id': frame['scope']['session_id']}
     pol = sent['policy']
     for key in ('config_json', 'client_env_json', 'request_json', 'terminal_json'):
         if isinstance(pol.get(key), str):
             pol[key] = json.dumps(dp.strip_secrets(json.loads(pol[key])))
     pol['config_secret_ref'] = None
+    pol['credential_ref'] = pol['editor_mcp_json'] = pol['client_env_json'] = None
+    config = json.loads(pol['config_json'])
+    pol['config_json'] = json.dumps({k: config[k] for k in ('model', 'agent', 'compression', 'approvals',
+        'reasoning', 'tool_search', 'display', 'security') if k in config})
     terminal = json.loads(pol['terminal_json'])
     for key in [k for k in terminal if k.startswith('TERMINAL_SSH')]:
         del terminal[key]
@@ -189,6 +202,7 @@ def remote_bootstrap(frame, plan, policy, secrets):
     pol['terminal_json'] = json.dumps(terminal)
     pol['cwd'] = plan['cwd']
     context = json.loads(pol.get('kanban_json') or 'null') or {}
+    pol['kanban_json'] = None
     env = {'HERMES_KANBAN_TASK': context.get('task_id', ''), 'HERMES_KANBAN_BOARD': context.get('board', ''),
            'HERMES_KANBAN_RUN_ID': str(context.get('run_id', '')), 'HERMES_PROFILE': context.get('profile', ''),
            'HERMES_SESSION_SOURCE': 'kanban', 'HERMES_KANBAN_WORKSPACE': plan['cwd']}
@@ -198,6 +212,8 @@ def remote_bootstrap(frame, plan, policy, secrets):
 
 def claude_token(policy):
     """The profile's private setting that becomes the Claude token on the other machine, if any."""
+    if policy.provider != 'claude-subscription-directsdk-experimental':
+        return {}
     from hermes_cli.config import load_env
     value = (load_env() or {}).get(dp.CLAUDE_TOKEN_SETTING)
     return {'CLAUDE_CODE_OAUTH_TOKEN': value} if isinstance(value, str) and value else {}
@@ -213,7 +229,7 @@ class RemoteProcess:
         threading.Thread(target=self._drain, name='desk-stderr', daemon=True).start()
 
     def _drain(self):
-        from agent.managed_worker import encode_frame  # noqa: F401 -- keeps the frame module loaded
+
         for line in self.process.stderr:
             sys.stderr.buffer.write(line)
             sys.stderr.buffer.flush()
@@ -256,6 +272,8 @@ def execute_desk(frame, channel, plan):
     set_current_session_key(frame['route'])
     os.environ['HERMES_GATEWAY_SESSION'] = '1'
     controls = mw.WorkerControls(channel, frame['route'])
+    from tools.approval import register_gateway_notify
+    register_gateway_notify(frame['route'], controls.approval)
     from hermes_cli.kanban_whole_agent import write_fence
     context = json.loads(policy.kanban_json)
     remote = None
@@ -291,7 +309,7 @@ def execute_desk(frame, channel, plan):
         gone = False
         if remote is not None:
             # 255 is SSH's own failure: the remote worker may still be alive and ends itself by its limit.
-            gone = remote.close() not in (None, 255)
+            gone = remote.close() == 0
             write_fence(context['task_id'], context['run_id'], plan['machine'], gone=gone)
         from tools.approval import unregister_gateway_notify
         unregister_gateway_notify(frame['route'])

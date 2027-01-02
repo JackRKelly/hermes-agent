@@ -113,7 +113,7 @@ class Peer:
     def call(self, op, *, timeout=CALL_TIMEOUT_S, **fields):
         """Ask the other end and wait; DeskLinkLost on a lost link or no answer, RuntimeError on its error."""
         import queue
-        box, call_id = queue.Queue(maxsize=1), next(self._ids)
+        box, call_id = queue.SimpleQueue(), next(self._ids)
         with self._lock:
             if self.lost.is_set():
                 raise DeskLinkLost('desk link lost')

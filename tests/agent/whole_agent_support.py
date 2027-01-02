@@ -23,7 +23,7 @@ class Model(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         first = str((body.get('messages') or [{}])[0].get('content', ''))
-        if first.startswith('You name chat sessions'):
+        if 'messages' not in body or first.startswith('You name chat sessions'):
             step = {'say': 'Title'}
         else:
             self.server.requests.append(body)

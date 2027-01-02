@@ -46,34 +46,41 @@ class Remote:
     def __init__(self, peer):
         self.peer = peer
         self.agent = None
-        self.tickets = {}
-        self.lock = threading.Lock()
+        # A concurrent identical call must not take another thread's host route.
+        self.grant = threading.local()
         self._activity_sent = 0.0
 
     def guard(self, name, args, **context):
         """``(block_message, modified_args)`` from the desk's hooks; any failure blocks the tool."""
+        self.grant.value = None
+        if not dp.tool_route(name):
+            return dp.refusal(name), None
         try:
             reply = self.peer.call('guard', timeout=dp.GUARD_TIMEOUT_S, name=name, args=dp.jsonable(args),
                                    context=dp.jsonable(context))
-            if not isinstance(reply, dict) or not ({'blocked', 'args'} & set(reply)):
+            if isinstance(reply, dict) and reply.get('blocked'):
+                return str(reply['blocked']), None
+            if (not isinstance(reply, dict) or set(reply) != {'args', 'ticket'}
+                    or not isinstance(reply['args'], dict) or not isinstance(reply['ticket'], str)
+                    or not reply['ticket'] or self.peer.lost.is_set()):
                 raise ValueError('broken guard answer')
+            self.grant.value = self._key(name, reply['args']), reply['ticket']
+            return None, reply['args']
         except Exception as exc:  # health: allow BLE001 -- a guard that cannot answer blocks the action
             logger.warning('guard failed for %s: %s', name, exc)
             return f'{GUARD_DOWN} ({name})', None
-        if reply.get('blocked') is not None:
-            return str(reply['blocked']), None
-        if reply.get('ticket'):
-            with self.lock:
-                self.tickets[self._key(name, reply['args'])] = reply['ticket']
-        return None, reply['args']
+
 
     @staticmethod
     def _key(name, args):
         return name, json.dumps(args, sort_keys=True, default=str)
 
     def ticket_for(self, name, args):
-        with self.lock:
-            return self.tickets.pop(self._key(name, dp.jsonable(args)), None)
+        grant = getattr(self.grant, 'value', None)
+        self.grant.value = None
+        if grant and grant[0] == self._key(name, dp.jsonable(args)) and not self.peer.lost.is_set():
+            return grant[1]
+        return None
 
     def activity(self):
         now = time.monotonic()
@@ -93,8 +100,8 @@ def _install_seams(remote):
     import tools.kanban_tools as kanban_tools
     from agent import inline_tool_executors
 
-    def pre_tool_call(function_name, function_args, **context):
-        return remote.guard(function_name, function_args, **context)
+    def pre_tool_call(tool_name, args, **context):
+        return remote.guard(tool_name, args, **context)
 
     def request_middleware(tool_name, args, **context):
         reply = remote.peer.call('request_mw', name=tool_name, args=dp.jsonable(args), context=dp.jsonable(context))
@@ -102,6 +109,7 @@ def _install_seams(remote):
                                                   changed=bool(reply['changed']), trace=list(reply['trace']))
 
     plugins._dispatch_pre_tool_call_hooks = pre_tool_call
+    plugins.invoke_hook = lambda hook_name, **kw: remote.peer.call('hook', name=hook_name, context=dp.jsonable(kw))
     middleware.apply_tool_request_middleware = request_middleware
     # The activity bridge reads the board and steers comments at the desk, never here.
     kanban_tools.heartbeat_current_worker_from_env = lambda: remote.activity() or False
@@ -114,16 +122,24 @@ def _install_seams(remote):
         route = dp.tool_route(name)
         if route is None:
             return json.dumps({'error': dp.refusal(name)})
-        ticket = remote.ticket_for(name, function_args) if route == 'remote' else None
-        if route == 'remote' and ticket is None:
+        # Nested calls from the code kernel enter here, without the outer executor's hooks.
+        if not kwargs.get('skip_pre_tool_call_hook'):
+            function_args = request_middleware(name, function_args).payload
+            block, function_args = remote.guard(name, function_args)
+            if block is not None:
+                return json.dumps({'error': block})
+            kwargs.update(skip_pre_tool_call_hook=True, skip_tool_request_middleware=True)
+        ticket = remote.ticket_for(name, function_args)
+        if not ticket:
+            return json.dumps({'error': f'{GUARD_DOWN} ({name})'})
+        if route == 'remote' and ticket == 'remote':
             return original(function_name, function_args, *args, **kwargs)
         return remote.peer.call('tool', timeout=dp.TOOL_TIMEOUT_S, name=name, args=dp.jsonable(function_args),
                                 ticket=ticket, kwargs=dp.jsonable(_plain_kwargs(args, kwargs)))
     model_tools.handle_function_call = handle_function_call
 
     def desk_inline(name):
-        return lambda agent, args, ctx: remote.peer.call('tool', timeout=dp.TOOL_TIMEOUT_S, name=name,
-                                                         args=dp.jsonable(args), ticket=None, kwargs={})
+        return lambda agent, args, ctx: handle_function_call(name, args, skip_pre_tool_call_hook=True)
     for name in ('memory', 'session_search'):
         inline_tool_executors.INLINE_TOOL_EXECUTORS[name] = desk_inline(name)
 
@@ -137,20 +153,28 @@ def _plain_kwargs(args, kwargs):
 
 def _keep_allowed_tools(agent):
     """Offer only tools this machine or the desk can serve; everything else stays refused at dispatch."""
-    agent.tools = [t for t in (agent.tools or []) if dp.tool_route(t['function']['name']) != 'refused']
+    agent.tools = [t for t in (agent.tools or []) if dp.tool_route(t['function']['name'])]
     agent.valid_tool_names = {t['function']['name'] for t in agent.tools}
 
 
-def _blocklist_token():
-    """Terminal children never inherit the Claude token, though the Claude process does (decision 12)."""
-    from tools.environments import local_env_policy as policy
-    policy._HERMES_PROVIDER_ENV_BLOCKLIST = policy._HERMES_PROVIDER_ENV_BLOCKLIST | set(dp.SECRET_NAMES)
+def _bind_claude(token):
+    """DirectSDK accepts a private env for its child. Never mutate the worker's environment."""
+    if not token:
+        return
+    from agent import agent_runtime_helpers as helpers
+    original = helpers._provider_supplied_client
+
+    def client(agent, kwargs):
+        if agent.provider == 'claude-subscription-directsdk-experimental':
+            env = dict(kwargs.get('env') or os.environ)
+            env['CLAUDE_CODE_OAUTH_TOKEN'] = token
+            kwargs = dict(kwargs, env=env)
+        return original(agent, kwargs)
+    helpers._provider_supplied_client = client
 
 
 def _bind_env(bootstrap):
-    for name, value in bootstrap['secrets'].items():
-        if name in dp.SECRET_NAMES and isinstance(value, str):
-            os.environ[name] = value
+
     os.environ.update({k: str(v) for k, v in bootstrap['env'].items()})
     os.environ['HERMES_KANBAN_DB'] = NO_BOARD
     os.environ['HERMES_HOME'] = bootstrap['home']
@@ -234,7 +258,7 @@ def main():
     from agent.managed_worker import bind_worker_policy
     bind_worker_policy(frame)  # before any runtime import, as the managed worker does
     _bind_env(bootstrap)
-    _blocklist_token()
+    _bind_claude(bootstrap.pop('secrets').get('CLAUDE_CODE_OAUTH_TOKEN'))
     peer = dp.Peer(sys.stdin.buffer, lambda f: channel.send(f.pop('type'), **f))
     store = RemoteStore(peer)
     remote = Remote(peer)
@@ -246,14 +270,16 @@ def main():
         # Calls run on pool threads: each gets a copy of the policy scope (cwd, terminal) bound here.
         scoped = contextvars.copy_context()
         peer._on_call = lambda f: scoped.copy().run(_answer, remote, store, f)
+        # Construction reads the session title synchronously through RemoteStore.
+        peer.start()
+        _watch_silence(peer, bootstrap['silence_limit_s'])
         agent = _construct(frame, policy, store, peer, remote)
         agent._build_system_prompt = lambda system_message=None: peer.call(
             'prompt', system_message=system_message, tools=dp.jsonable(agent.tools))
-        peer.start()
-        _watch_silence(peer, bootstrap['silence_limit_s'])
         channel.send('ready', pid=os.getpid())
         peer.lost.wait()
-    return 1
+    from agent.managed_worker import exit_with_own_group
+    exit_with_own_group()
 
 
 def _stop(agent):

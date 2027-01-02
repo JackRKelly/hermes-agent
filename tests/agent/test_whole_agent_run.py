@@ -1,7 +1,7 @@
 """A whole-agent card end to end: the desk here, the model loop in a process started through a fake SSH."""
 import json
 import subprocess
-from pathlib import Path
+
 
 import pytest
 
@@ -75,7 +75,7 @@ def test_full_run(placed):
     steps = [{'calls': [('kanban_show', {})]},
              {'calls': [('terminal', {'command': 'echo from-there > ran.txt && pwd'})]},
              {'calls': [('write_file', {'path': str(placed['there'] / 'out.txt'), 'content': 'written'})]},
-             {'calls': [('kanban_comment', {'body': 'halfway'})]},
+             {'calls': [('kanban_comment', {'task_id': placed['task'], 'body': 'halfway'})]},
              {'calls': [('kanban_complete', {'summary': 'all done'})]},
              {'say': 'finished'}]
     for step in steps:
@@ -83,7 +83,10 @@ def test_full_run(placed):
     desk = support.Desk(placed['frame'], placed['plan'])
     result = desk.wait('result', timeout=180)
     desk.finish()
-    assert result['result']['final_response'], result
+    assert desk.process.returncode == 0, desk.tail()[-500:]
+
+    assert result['result']['final_response'] == 'finished', (result, desk.tail())
+    assert not list(placed['home'].rglob('*.db'))
     assert (placed['there'] / 'ran.txt').read_text().strip() == 'from-there'
     assert (placed['there'] / 'out.txt').read_text() == 'written'
     task = kb.get_task(placed['conn'], placed['task'])
