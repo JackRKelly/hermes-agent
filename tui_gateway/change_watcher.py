@@ -378,7 +378,8 @@ def _skills_sig():
 _CHANGE_WATCHES: dict[str, tuple[float, Any, Any]] = {
     "pet.changed": (2.0, _pet_sig, _pet_changed_payload),
     "cron.changed": (1.0, lambda: _home_mtime_ns("cron", "jobs.json"), dict),
-    "sessions.changed": (0.5, _sessions_sig, dict),
+    # 2 s = the broadcast floor below: probing faster cannot broadcast faster, it only re-hashes rows.
+    "sessions.changed": (2.0, _sessions_sig, dict),
     # Projects created/switched by CLI or agent tooling write projects.db without any
     # state.db movement, so sessions.changed never fires and the desktop Projects
     # sidebar goes stale until a manual refresh (#56757).
@@ -398,12 +399,26 @@ _change_sigs: dict[str, Any] = {}
 _change_checked_at: dict[str, float] = {}
 _change_broadcast_at: dict[str, float] = {}
 
+# Watches whose probe is a DB read, not a stat: with nobody to tell they are not probed at all. The
+# old signature stays as the baseline, so a change made while idle fires once after a client
+# connects (a client that connects with no baseline yet seeds silently, as on a boot).
+_LISTENER_ONLY_WATCHES = frozenset({"sessions.changed"})
+
+
+def _has_change_listener() -> bool:
+    """True when a global broadcast would reach someone: a live WS peer, or the stdio TUI channel."""
+    with _live_transports_lock:
+        return bool(_live_transports) or _stdio_is_rpc_channel
+
 
 def _broadcast_watched_changes(now: float | None = None) -> None:
     """One pass: recompute due signatures, broadcast events whose signature moved.
     First sighting seeds silently so a gateway boot never fires a refresh storm."""
     now = time.monotonic() if now is None else now
+    listening = _has_change_listener()
     for event, (interval, sig_fn, payload_fn) in _CHANGE_WATCHES.items():
+        if event in _LISTENER_ONLY_WATCHES and not listening:
+            continue
         if now - _change_checked_at.get(event, -interval) < interval:
             continue
         _change_checked_at[event] = now
