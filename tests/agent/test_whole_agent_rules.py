@@ -70,8 +70,8 @@ def seams(monkeypatch):
     import model_tools
     from tools import kanban_tools
     from agent import desk_remote, inline_tool_executors
-    for module, names in ((plugins, ('_dispatch_pre_tool_call_hooks', 'invoke_hook')),
-                          (middleware, ('apply_tool_request_middleware',)),
+    for module, names in ((plugins, ('_dispatch_pre_tool_call_hooks', 'invoke_hook', 'has_hook')),
+                          (middleware, ('apply_tool_request_middleware', 'apply_llm_request_middleware')),
                           (kanban_tools, ('heartbeat_current_worker_from_env', 'inject_new_comments_from_env')),
                           (model_tools, ('handle_function_call',))):
         for name in names:
@@ -194,8 +194,10 @@ def pipe_pair(on_call, *, remote_call=None):
 def test_slow_guard_answer_blocks(monkeypatch):
     from agent import desk_remote
     monkeypatch.setattr(dp, 'GUARD_TIMEOUT_S', 0.5)
-    remote_end, _, _ = pipe_pair(lambda frame: time.sleep(3) or {'args': frame['args'], 'ticket': 'remote'})
+    release = threading.Event()
+    remote_end, _, _ = pipe_pair(lambda frame: release.wait(5) and {'args': frame['args'], 'ticket': 'remote'})
     block, args = desk_remote.Remote(remote_end).guard('terminal', {'command': 'x'})
+    release.set()
     assert 'guard unavailable' in block and args is None
 
 
@@ -208,8 +210,10 @@ def test_rubbish_from_the_desk_blocks():
 
 def test_a_closed_pipe_blocks_and_fails_waiting_calls():
     from agent import desk_remote
-    remote_end, _, (w1, w2) = pipe_pair(lambda frame: time.sleep(5))
-    threading.Timer(0.3, lambda: (w1.close(), w2.close())).start()
+    def disconnect(frame):
+        w1.close()
+        w2.close()
+    remote_end, _, (w1, w2) = pipe_pair(disconnect)
     block, _ = desk_remote.Remote(remote_end).guard('terminal', {'command': 'x'})
     assert 'guard unavailable' in block and remote_end.lost.wait(5)
     with pytest.raises(dp.DeskLinkLost):

@@ -87,16 +87,13 @@ def main():
         desk_worker.claude_token = lambda policy: {'CLAUDE_CODE_OAUTH_TOKEN': payload['claude_marker']}
     rules = payload.get('hook_rules') or []
     if rules:
-        import time
         from hermes_cli.plugins import get_plugin_manager
 
         def hook(**kw):
             """A guard: the first rule whose tool and text match the call decides."""
             for rule in rules:
                 if rule['tool'] == kw.get('tool_name') and rule['contains'] in json.dumps(kw.get('args') or {}):
-                    if rule['do'] == 'sleep':
-                        time.sleep(rule['seconds'])
-                    elif rule['do'] == 'block':
+                    if rule['do'] == 'block':
                         return {'action': 'block', 'message': 'blocked by the test guard'}
                     elif rule['do'] == 'modify':
                         return {'action': 'modify', 'args': rule['args']}

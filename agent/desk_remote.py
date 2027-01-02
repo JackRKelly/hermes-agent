@@ -31,6 +31,14 @@ class RemoteStore:
     def __init__(self, peer):
         self._peer = peer
 
+    def append_messages_batch(self, session_id, messages, *args, **kwargs):
+        reply = self._peer.call('store', method='append_messages_batch', args=[session_id, messages, *args],
+                                kwargs=kwargs)
+        for original, saved in zip(messages, reply['rows'], strict=True):
+            original.clear()
+            original.update(saved)
+        return reply['count']
+
     def __getattr__(self, name):
         if name.startswith('_'):
             raise AttributeError(name)
@@ -108,7 +116,16 @@ def _install_seams(remote):
         return middleware.RequestMiddlewareResult(payload=reply['payload'], original_payload=reply['original'],
                                                   changed=bool(reply['changed']), trace=list(reply['trace']))
 
+    def llm_request(request, **context):
+        # review-depth reads the board on the main Mac. Avoid round-tripping unchanged provider objects.
+        reply = remote.peer.call('llm_mw', request=dp.jsonable(request), context=dp.jsonable(context))
+        changed = reply['request'] is not None
+        return middleware.RequestMiddlewareResult(reply['request'] if changed else request, request,
+                                                  changed, reply['trace'])
+
+    middleware.apply_llm_request_middleware = llm_request
     plugins._dispatch_pre_tool_call_hooks = pre_tool_call
+    plugins.has_hook = lambda hook_name: remote.peer.call('has_hook', name=hook_name)
     plugins.invoke_hook = lambda hook_name, **kw: remote.peer.call('hook', name=hook_name, context=dp.jsonable(kw))
     middleware.apply_tool_request_middleware = request_middleware
     # The activity bridge reads the board and steers comments at the desk, never here.
@@ -151,9 +168,10 @@ def _plain_kwargs(args, kwargs):
     return {**dict(zip(names, args)), **{k: v for k, v in kwargs.items() if k in keep}}
 
 
-def _keep_allowed_tools(agent):
+def _keep_allowed_tools(agent, peer):
     """Offer only tools this machine or the desk can serve; everything else stays refused at dispatch."""
-    agent.tools = [t for t in (agent.tools or []) if dp.tool_route(t['function']['name'])]
+    agent.tools = [t for t in (agent.tools or []) if dp.tool_route(t['function']['name']) == 'remote']
+    agent.tools.extend(peer.call('schemas'))
     agent.valid_tool_names = {t['function']['name'] for t in agent.tools}
 
 
@@ -171,6 +189,24 @@ def _bind_claude(token):
             kwargs = dict(kwargs, env=env)
         return original(agent, kwargs)
     helpers._provider_supplied_client = client
+
+
+def _bind_command_env(peer):
+    """Do not put the read-only credential in the worker environment or the terminal snapshot."""
+    from tools.environments import local
+    make_env = local._make_run_env
+    excluded = local.LocalEnvironment._snapshot_excluded_passthrough_names
+
+    def command_env(env):
+        child = make_env(env)
+        child.pop('GH_TOKEN', None)
+        token = peer.call('command_env').get('GH_TOKEN')
+        if token:
+            child['GH_TOKEN'] = token
+        return child
+
+    local._make_run_env = command_env
+    local.LocalEnvironment._snapshot_excluded_passthrough_names = lambda self: (*excluded(self), 'GH_TOKEN')
 
 
 def _bind_env(bootstrap):
@@ -205,7 +241,7 @@ def _construct(frame, policy, store, peer, remote):
         stream_delta_callback=lambda text: event('delta')(text) if text else None,
         tool_start_callback=lambda call_id, name, args: event('tool.start')(call_id, name, args),
         tool_complete_callback=lambda call_id, name, args, result: event('tool.complete')(call_id, name, args, result))
-    _keep_allowed_tools(agent)
+    _keep_allowed_tools(agent, peer)
     remote.agent = agent
     return agent
 
@@ -264,6 +300,7 @@ def main():
     store = RemoteStore(peer)
     remote = Remote(peer)
     _install_seams(remote)
+    _bind_command_env(peer)
     from gateway.session_policy import restore_policy, policy_scope
     policy = restore_policy(frame['policy'])
     peer._on_frame = lambda f: (f.get('type') == 'stop' and remote.agent is not None and _stop(remote.agent))
@@ -296,7 +333,11 @@ def end_group_cleanly():
     me = os.getpid()
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for _ in range(10):
-            found = subprocess.run(['pgrep', '-g', str(me)], capture_output=True, text=True, check=False).stdout.split()
+            probe = subprocess.run(['pgrep', '-g', str(me)], capture_output=True, text=True, check=False)
+            # macOS pgrep excludes ancestors, so 1 (no matches) is the normal clean result there.
+            if probe.returncode not in (0, 1):
+                os._exit(1)
+            found = probe.stdout.split()
             others = [int(p) for p in found if int(p) != me]
             if not others:
                 os._exit(0)

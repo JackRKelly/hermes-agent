@@ -6,7 +6,7 @@ import queue
 import subprocess
 import sys
 import threading
-import time
+
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -14,6 +14,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_remote_commands as remote
+from tests.waiting import wait_until
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -34,7 +35,7 @@ class Model(BaseHTTPRequestHandler):
             self.server.requests.append(body)
             step = self.server.script.get() if not self.server.script.empty() else {'say': 'done'}
             if step.get('wait'):
-                time.sleep(step['wait'])
+                threading.Event().wait(step['wait'])  # simulate a model that never replies during the probe
         message = {'role': 'assistant', 'content': step.get('say')}
         finish = 'stop'
         if step.get('calls'):
@@ -92,18 +93,15 @@ def install_fake_ssh(directory, monkeypatch):
 
 def pids_gone(pids, timeout=20):
     """True once no process in *pids* is alive (a zombie its frozen parent cannot reap is dead)."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    def gone():
         alive = []
         for pid in pids:
             state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True,
                                    check=False).stdout.strip()
             if state and not state.startswith('Z'):
                 alive.append(pid)
-        if not alive:
-            return True
-        time.sleep(0.2)
-    return False
+        return not alive
+    return wait_until(gone, timeout=timeout, what=f'exit of {pids}')
 
 
 class Desk:
@@ -117,7 +115,8 @@ class Desk:
         self.frames, self.errors = [], []
         self.process.stdin.write(json.dumps(payload) + '\n')
         self.process.stdin.flush()
-        threading.Thread(target=self._read, daemon=True).start()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
         threading.Thread(target=lambda: self.errors.extend(self.process.stderr), daemon=True).start()
 
     def _read(self):
@@ -137,17 +136,13 @@ class Desk:
         self.process.stdin.flush()
 
     def wait(self, kind, timeout=120):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        def received():
             for frame in self.frames:
                 if frame['type'] == kind:
                     return frame
-            if self.process.poll() is not None and not any(f['type'] == kind for f in self.frames):
-                time.sleep(0.3)
-                if not any(f['type'] == kind for f in self.frames):
-                    raise AssertionError(f'desk ended without {kind}: {self.tail()}')
-            time.sleep(0.1)
-        raise AssertionError(f'no {kind} frame in {timeout}s: {self.tail()}')
+            if not self.reader.is_alive():
+                raise AssertionError(f'desk ended without {kind}: {self.tail()}')
+        return wait_until(received, timeout=timeout, what=kind)
 
     def finish(self, timeout=60):
         self.process.stdin.close()
@@ -155,13 +150,8 @@ class Desk:
 
     def remote_pids(self, timeout=30):
         """Pids of the remote agent(s) the desk reported (the driver logs each ``hello``)."""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            pids = [int(line.split('=')[1]) for line in self.errors if line.startswith('remote-pid=')]
-            if pids:
-                return pids
-            time.sleep(0.1)
-        raise AssertionError(f'no remote pid: {self.tail()}')
+        return wait_until(lambda: [int(line.split('=')[1]) for line in self.errors if line.startswith('remote-pid=')],
+                          timeout=timeout, what='remote pid')
 
 
 def place_card(conn, db, tmp_path, there, monkeypatch, title='placed card', config=None):

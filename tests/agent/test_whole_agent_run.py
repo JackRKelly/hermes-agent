@@ -10,6 +10,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_whole_agent import fence_reason
 from tests.agent import whole_agent_support as support
 from tests.agent.whole_agent_support import placed
+from tests.waiting import wait_until
 
 pytestmark = pytest.mark.platforms('posix')
 
@@ -32,10 +33,7 @@ def script(placed, steps):
 
 
 def first_request(placed, timeout=60):
-    deadline = time.monotonic() + timeout
-    while not placed['model'].requests and time.monotonic() < deadline:
-        time.sleep(0.1)
-    assert placed['model'].requests, 'the model was never asked'
+    wait_until(lambda: placed['model'].requests, timeout=timeout, what='first model request')
 
 
 def test_full_run(placed):
@@ -100,11 +98,11 @@ def test_comment_during_the_run_reaches_the_agent(placed):
 
 
 def test_stop_ends_the_run(placed):
-    script(placed, [{'calls': [('terminal', {'command': 'sleep 120'})]}, {'say': 'never'}])
+    script(placed, [{'calls': [('terminal', {'command': 'touch started && sleep 120'})]}, {'say': 'never'}])
     desk = support.Desk(placed['frame'], placed['plan'])
     first_request(placed)
     remote = desk.remote_pids()[0]
-    time.sleep(2)
+    wait_until((placed['there'] / 'started').exists, timeout=30)
     desk.stop()
     result = desk.wait('result', timeout=60)
     desk.finish()

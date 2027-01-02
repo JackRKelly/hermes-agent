@@ -55,7 +55,7 @@ def _ready(helper, machine, profile):
                               stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return None, 'agent_ready timed out'
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
         return None, 'agent_ready could not run'
     if done.returncode:
         return None, f'agent_ready refused ({done.returncode})'
@@ -80,7 +80,7 @@ def _record(context, receipt, extra):
 def whole_agent_plan(policy):
     """Decide, at the gateway's spawn, whether this placed card's agent runs there.
 
-    Returns the desk descriptor (machine, host, user, cwd, env and the helper's python/repo/home) or
+    Returns the desk descriptor (machine, host, user, cwd and the helper's python/repo/home) or
     None for today's way (agent here, commands there). Never raises: anything unexpected is today's way.
     """
     try:
@@ -107,7 +107,7 @@ def whole_agent_plan(policy):
                 _record(context, receipt, {'agent_reason': reason})
                 return None
             _record(context, receipt, {'agent': 'there'})
-        return {**ready, **{k: receipt[k] for k in ('machine', 'host', 'user', 'cwd', 'env')}}
+        return {**ready, **{k: receipt[k] for k in ('machine', 'host', 'user', 'cwd')}}
     except Exception:  # health: allow BLE001 -- the way that works today is the only fallback
         logger.exception('whole agent plan failed; running today\'s way')
         return None

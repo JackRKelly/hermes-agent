@@ -100,7 +100,32 @@ class Desk:
         name = frame['method']
         if name.startswith('_') or name in STORE_DENIED or name == 'rpc':
             raise ValueError(f'store method {name} is not available to the remote agent')
-        return getattr(self.store, name)(*frame['args'], **frame['kwargs'])
+        result = getattr(self.store, name)(*frame['args'], **frame['kwargs'])
+        if name == 'append_messages_batch':
+            # The owner stamps row ids in place. Mirror those stamps across the JSON boundary.
+            return {'count': result, 'rows': frame['args'][1]}
+        return result
+
+    def op_llm_mw(self, frame):
+        from hermes_cli.middleware import apply_llm_request_middleware
+        result = apply_llm_request_middleware(frame['request'], **frame['context'])
+        return {'request': result.payload if result.changed else None, 'trace': result.trace}
+
+    def op_schemas(self, frame):
+        # Profile plugins such as action items exist only at the desk. Include deferred schemas too.
+        from model_tools import get_tool_definitions
+        tools = get_tool_definitions(enabled_toolsets=list(self.policy.toolsets), quiet_mode=True,
+                                     skip_tool_search_assembly=True)
+        return [t for t in tools if dp.tool_route(t['function']['name']) == 'desk']
+
+    def op_command_env(self, frame):
+        # As in SSHEnvironment, look up just the configured read-only credential for each spawn.
+        from tools.environments.remote_common import load_hermes_env_vars, resolve_passthrough_env
+        name = json.loads(self.policy.terminal_json).get('TERMINAL_SSH_TOKEN_NAME')
+        if not name:
+            return {}
+        values, _ = resolve_passthrough_env(explicit_forward=[name], hermes_env_loader=load_hermes_env_vars)
+        return {'GH_TOKEN': values[name]} if values.get(name) else {}
 
     def op_guard(self, frame):
         """Hooks fire here, before the action. An exception is an error reply, which blocks the tool there."""
@@ -119,6 +144,10 @@ class Desk:
                 self.tickets[ticket] = (name, final)
             reply['ticket'] = ticket
         return reply
+
+    def op_has_hook(self, frame):
+        from hermes_cli.plugins import has_hook
+        return has_hook(frame['name'])
 
     def op_hook(self, frame):
         from hermes_cli.plugins import invoke_hook
@@ -191,7 +220,7 @@ def remote_bootstrap(frame, plan, policy, secrets):
     for key in ('config_json', 'client_env_json', 'request_json', 'terminal_json'):
         if isinstance(pol.get(key), str):
             pol[key] = json.dumps(dp.strip_secrets(json.loads(pol[key])))
-    pol['config_secret_ref'] = None
+    pol['config_secret_ref'] = pol['client_env_rules_json'] = None
     pol['credential_ref'] = pol['editor_mcp_json'] = pol['client_env_json'] = None
     config = json.loads(pol['config_json'])
     pol['config_json'] = json.dumps({k: config[k] for k in ('model', 'agent', 'compression', 'approvals',
@@ -204,9 +233,13 @@ def remote_bootstrap(frame, plan, policy, secrets):
     pol['cwd'] = plan['cwd']
     context = json.loads(pol.get('kanban_json') or 'null') or {}
     pol['kanban_json'] = None
-    env = {'HERMES_KANBAN_TASK': context.get('task_id', ''), 'HERMES_KANBAN_BOARD': context.get('board', ''),
+    exports = dp.strip_secrets(json.loads(json.loads(policy.terminal_json).get('TERMINAL_SSH_EXPORTS') or '{}'))
+    env = {k: exports[k] for k in ('PATH', 'TMPDIR', 'HERMES_REMOTE_COMMANDS', 'GIT_AUTHOR_NAME',
+           'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL') if k in exports}
+    env.update({'HERMES_KANBAN_TASK': context.get('task_id', ''), 'HERMES_KANBAN_BOARD': context.get('board', ''),
            'HERMES_KANBAN_RUN_ID': str(context.get('run_id', '')), 'HERMES_PROFILE': context.get('profile', ''),
-           'HERMES_SESSION_SOURCE': 'kanban', 'HERMES_KANBAN_WORKSPACE': plan['cwd']}
+           'HERMES_SESSION_SOURCE': 'kanban', 'HERMES_KANBAN_WORKSPACE': plan['cwd']})
+    secrets = {k: secrets[k] for k in dp.SECRET_NAMES if k in secrets}
     return {'frame': sent, 'cwd': plan['cwd'], 'home': plan['home'], 'env': env, 'secrets': secrets,
             'silence_limit_s': dp.SILENCE_LIMIT_S}
 
@@ -257,6 +290,10 @@ class RemoteProcess:
 def execute_desk(frame, channel, plan):
     from agent import managed_worker as mw
     mw.bind_worker_policy(frame)
+    # The gateway overlays the owning profile's private settings on the worker environment.
+    # Read the Claude secret from that profile's file only; host tools and SSH must not inherit it.
+    os.environ.pop(dp.CLAUDE_TOKEN_SETTING, None)
+    os.environ.pop('CLAUDE_CODE_OAUTH_TOKEN', None)
     from agent.runtime_session_store import RuntimeSessionStore, WorkerRPC
     scope = dict(frame['scope'])
     rpc = WorkerRPC(frame['home'])
