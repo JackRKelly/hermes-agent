@@ -25,6 +25,8 @@ def _fake(monkeypatch, respond):
     calls = []
 
     def helper(argv, timeout, **kwargs):
+        if argv[0] == 'ssh':
+            return subprocess.CompletedProcess(argv, 0)
         name = json.loads(argv[argv.index('--machine') + 1])['name']
         calls.append((name, timeout, '--returning' in argv))
         code, reason = respond(name, timeout)
@@ -54,7 +56,7 @@ def test_next_machine(board, fleet, monkeypatch, code):
     assert 0 < calls[1][1] <= 90 - now[0]
     assert latest(conn, one)['cwd'] == '/work'
     assert latest(conn, one)['machine'] == 'pc'
-    assert latest(conn, one).get('unavailable', []) == (['mac'] if code in (5, None) else [])
+    assert latest(conn, one).get('unavailable', []) == (['mac'] if code == 5 else [])
     if code == 6:
         assert latest(conn, one)['skipped'] == {'mac': 'wrong platform'}
     assert not kb._latest_event(conn, one['task_id'], 'worker_stopped', one['run_id'])

@@ -1,4 +1,5 @@
 """Opt-in SSH placement shared by the submitter and its fresh managed worker."""
+import hashlib
 import json
 import logging
 from collections import Counter
@@ -30,6 +31,7 @@ class _Failure:
     reason: str
     unavailable: bool = False
     skipped: bool = False
+    timed_out: bool = False
 
 
 def _prepare(cfg, machine, task, run, deadline, flags):
@@ -64,7 +66,10 @@ def _prepare(cfg, machine, task, run, deadline, flags):
         return dict(machine=machine['name'], host=machine['host'], user=machine['user'], cwd=cwd, env=env,
                     github_token_env=cfg['github_token_env'], **({'keeps_work': True} if flags or data.get('keeps_work') is True else {}))
     except subprocess.TimeoutExpired:
-        return _Failure('prepare timed out', unavailable=not flags)
+        # A slow checkout is not evidence that other cards cannot use this host.
+        target = dict(TERMINAL_SSH_USER=machine['user'], TERMINAL_SSH_HOST=machine['host'])
+        down = not flags and not _reachable(target, timeout=5)
+        return _Failure('prepare timed out', unavailable=down, timed_out=True)
     except Exception:  # health: allow BLE001 -- never put raw helper output or exceptions on the board
         return _Failure('prepare failed')
 
@@ -125,8 +130,8 @@ class _Places:
         self.by_profile, self.placed_by_profile = Counter(), Counter()
         self.history, self.paused, self.success = {}, {}, {}
         self.waits, self.covered, self.loaded = {}, set(), False
-        # Per card/profile: (event id, created_at, refused run was remote_only) of the last placement event.
-        self.marks, self.edits, self.helper = {}, {}, None
+        # Per card/profile: (event id, refused run was remote_only) of the last placement event.
+        self.marks, self.changes, self.helper = {}, {}, None
         folders = cfg.get('workspaces')
         self.folders = None if folders is None else {os.path.normpath(os.path.expanduser(f)) for f in folders}
         # Set when a card waits or starts elsewhere: the only ticks worth a log line.
@@ -218,7 +223,7 @@ class _Places:
         return True
 
     def _load(self):
-        """Batch placement history, covered card IDs, wait starts and edits in four queries.
+        """Batch placement history, covered card IDs, wait starts and changes in four queries.
 
         One query per card would make the tick's cost grow with the queue (it runs under the
         dispatch lock). Cards not covered fall back to `_previous`.
@@ -230,19 +235,21 @@ class _Places:
         ids = f"""(SELECT id FROM tasks WHERE status IN ('ready','review') AND assignee IN ({marks}))"""
         profiles = list(self.cfg['profiles'])
         raw = {}
-        for task, profile, payload, run, event, stamp, marked in self.conn.execute(f"""SELECT e.task_id, r.profile,
-                e.payload, e.run_id, e.id, e.created_at,
+        for task, profile, payload, run, event, marked in self.conn.execute(f"""SELECT e.task_id, r.profile,
+                e.payload, e.run_id, e.id,
                 EXISTS(SELECT 1 FROM task_events m WHERE m.run_id=e.run_id AND m.kind='remote_only')
                 FROM task_events e JOIN task_runs r ON r.id=e.run_id
                 WHERE e.kind='remote_commands' AND e.task_id IN {ids} ORDER BY e.id""", profiles):
             raw[task, profile] = payload, run
-            self.marks[task, profile] = event, stamp, bool(marked)
+            self.marks[task, profile] = event, bool(marked)
+        # Refused submitters spawn too, but only admitted workers bind. Work in any
+        # profile can change what the next one needs (e.g. a new head for review).
         for task, event in self.conn.execute(f"""SELECT task_id, max(id) FROM task_events
-                WHERE kind='edited' AND task_id IN {ids} GROUP BY task_id""", profiles):
-            self.edits[task] = event
+                WHERE kind IN ('edited','worker_bound') AND task_id IN {ids} GROUP BY task_id""", profiles):
+            self.changes[task] = event
         try:
-            # ctime, not mtime: an install may copy the helper and keep its old mtime.
-            self.helper = os.stat(os.path.expanduser(self.cfg['prepare'])).st_ctime
+            # Metadata-only installs must not restart every refused card.
+            self.helper = hashlib.sha256(Path(self.cfg['prepare']).expanduser().read_bytes()).hexdigest()[:16]
         except OSError:
             self.helper = None
         self.covered = {r[0] for r in self.conn.execute(f'SELECT id FROM tasks WHERE id IN {ids}', profiles)}
@@ -286,16 +293,19 @@ class _Places:
         """Freeze the tick's restrictions for pending estimates and the submitter."""
         marker = {'paused': list(self.paused)} if self.paused else {}
         last, run = self._last(task, profile)
+        if self.helper is not None:
+            marker['helper_digest'] = self.helper
         if run and self._refused((task, profile), last):
-            # Missing on old receipts means final, as does exhausting the fleet.
-            marker['untried'] = [] if last.get('keeps_work') else last.get('untried', [])
+            marker['untried'] = last.get('untried', [])
+            if last.get('retry_timeouts'):
+                marker['retry_timeouts'] = last['retry_timeouts']
+                marker['untried'] = marker['untried'] + last['retry_timeouts']
         return marker
 
     def _refused(self, key, last):
         """True while the last refusal still restricts a remote_only start.
 
-        One try per machine per card/profile, not one per tick. The refusal stops counting once
-        the card was edited or the helper changed, since either may now place it. A refusal in an
+        A card edit, a worker running or new helper bytes reset the fleet for this card. A refusal in an
         ordinary start never counts: the card went on to work, so its branch or PR moved.
         """
         if last.get('machine') and not last.get('reason'):
@@ -303,11 +313,11 @@ class _Places:
         info = self.marks.get(key)
         if info is None:
             return True
-        event, stamp, marked = info
-        if not marked or self.edits.get(key[0], 0) > event:
+        event, marked = info
+        if not marked or self.changes.get(key[0], 0) > event:
             return False
-        # Event stamps are whole seconds, so compare whole seconds: a tie keeps the refusal.
-        return self.helper is None or int(self.helper) <= stamp
+        # A readable helper gives pre-digest receipts one fresh try.
+        return self.helper is None or self.helper == last.get('helper_digest')
 
     def _choice(self, last, marker, profile):
         if marker.get('untried') == []:
@@ -370,7 +380,7 @@ def _reserved_places(conn):
     return used, by_profile
 
 
-def _reserve(conn, cfg, task, run, previous, failures, untried):
+def _reserve(conn, cfg, task, run, previous, failures, marker):
     profile = os.environ.get('HERMES_PROFILE')
     enabled = cfg.get('enabled') is True and isinstance(cfg.get('profiles'), list) and profile in cfg['profiles']
     returning = previous.get('keeps_work') is True
@@ -399,17 +409,28 @@ def _reserve(conn, cfg, task, run, previous, failures, untried):
             machine = machines[0]
             flags = ['--returning'] if free else ['--returning', '--no-place']
         # A competing claim can take the retry's last place before we ask the helper.
-        reservation = {'machine': machine['name']} if machine else _no_place(untried)
+        reservation = {'machine': machine['name']} if machine else _no_place(marker)
         if returning:
             reservation['keeps_work'] = True
         kb._append_event(conn, task, 'remote_commands', reservation, run_id=run)
         return machine, flags, count
 
 
-def _no_place(untried):
+def _no_place(marker):
+    # Losing a slot race spends neither a first attempt nor a timeout retry.
     receipt = {'machine': None, 'reason': 'no free place'}
+    retries = marker.get('retry_timeouts', [])
+    untried = [name for name in marker.get('untried', []) if name not in retries]
     if untried:
         receipt['untried'] = untried
+    if retries:
+        receipt['retry_timeouts'] = retries
+    return _stamp(receipt, marker)
+
+
+def _stamp(receipt, marker):
+    if receipt.get('reason') and marker.get('helper_digest'):
+        receipt['helper_digest'] = marker['helper_digest']
     return receipt
 
 
@@ -432,14 +453,13 @@ def _try_machines(conn, cfg, task, run, previous, deadline, marker):
     failures = {}
     while True:
         # No machine: flags None = not this run's place, do not start; flags [] = no place.
-        machine, flags, count = _reserve(conn, cfg, task, run, previous, failures, marker.get('untried'))
+        machine, flags, count = _reserve(conn, cfg, task, run, previous, failures, marker)
         if not machine:
             if not failures or flags is None:
                 return None, flags is not None
             break
         now = time.monotonic()
         if now >= deadline and not flags:
-            failures[machine['name']] = _Failure('prepare timed out', unavailable=True)
             break
         limit = now + (deadline - now) / count if count > 1 and not flags else deadline
         result = _prepare(cfg, machine, task, run, limit, flags)
@@ -449,20 +469,33 @@ def _try_machines(conn, cfg, task, run, previous, deadline, marker):
         if flags:
             # Only the original machine can restore retained work, even on exit 6.
             reason = f"waiting for a place on {machine['name']}" if '--no-place' in flags else result.reason
-            return _receipt(dict(machine=machine['name'], keeps_work=True, reason=reason), failures), True
+            receipt = _receipt(dict(machine=machine['name'], keeps_work=True, reason=reason), failures)
+            return _remaining(receipt, candidates, failures, marker), True
         if count <= 1 or time.monotonic() >= deadline:
             break
-    return _refusal(cfg, candidates, failures), True
+    return _remaining(_refusal(cfg, failures), candidates, failures, marker), True
 
 
-def _refusal(cfg, candidates, failures):
+def _refusal(cfg, failures):
+    if not failures:
+        return {'machine': None, 'reason': 'prepare budget exhausted'}
     # Preserve single-host reasons and leave space for later machines even after noisy stderr.
     reason = next(iter(failures.values())).reason
     if len(cfg['machines']) > 1:
         width = max(5, (240 + len('; ')) // len(failures) - len('; '))
         reason = '; '.join(f'{name[:width // 2]}: {why.reason}'[:width] for name, why in failures.items())
-    receipt = _receipt({'machine': None, 'reason': reason[:240]}, failures)
-    untried = [m['name'] for m in candidates if m.get('enabled', True) and m['name'] not in failures]
+    return _receipt({'machine': None, 'reason': reason[:240]}, failures)
+
+
+def _remaining(receipt, candidates, failures, marker):
+    # Carry unused retries across partial attempts, but never replenish a spent one.
+    prior = marker.get('retry_timeouts', [])
+    retries = [name for name in prior if name not in failures]
+    retries.extend(name for name, error in failures.items() if error.timed_out and name not in prior)
+    if retries:
+        receipt['retry_timeouts'] = retries
+    untried = [m['name'] for m in candidates if m.get('enabled', True)
+               and m['name'] not in failures and m['name'] not in prior]
     if untried:
         receipt['untried'] = untried
     return receipt
@@ -497,6 +530,8 @@ def _stop(conn, params, reason, *, marked=False, previous=None):
                 failure: dict = dict(machine=None, reason=reason)
                 if receipt.get('keeps_work'):
                     failure.update(machine=receipt['machine'], keeps_work=True)
+                mark = kb._latest_event(conn, task, 'remote_only', run)
+                _stamp(failure, json.loads(mark[0] or '{}'))
                 kb._append_event(conn, task, 'remote_commands', failure, run_id=run)
         kb._append_event(conn, params['task_id'], 'worker_stopped',
                          dict(claim_lock=params['claim_lock'], cause=reason), run_id=params['run_id'])
@@ -536,7 +571,7 @@ def _place(params, db):
                 # A slow helper must never overwrite the next attempt's work location.
                 if not conn.execute('SELECT 1 FROM tasks WHERE id=? AND current_run_id=?', (task, run)).fetchone():
                     return False
-                kb._append_event(conn, task, 'remote_commands', placement, run_id=run)
+                kb._append_event(conn, task, 'remote_commands', _stamp(placement, restrictions), run_id=run)
             if 'cwd' in placement or (not marked and not placement.get('keeps_work')):
                 return True
             reason = placement['reason']
@@ -571,17 +606,17 @@ def bind_remote(conn, context, policy):
             kb._append_event(conn, task, 'remote_commands', {'machine': None, 'reason': f'local: bind failed ({reason})'}, run_id=run)
 
 
-def _reachable(terminal):
+def _reachable(terminal, *, timeout=15):
     # Probe independently: a dead multiplexed connection may still be hanging on a command.
     target = f"{terminal['TERMINAL_SSH_USER']}@{terminal['TERMINAL_SSH_HOST']}"
-    cmd = ['ssh', '-oControlPath=none', '-oBatchMode=yes', '-oConnectTimeout=10']
+    cmd = ['ssh', '-oControlPath=none', '-oBatchMode=yes', f'-oConnectTimeout={min(10, timeout)}']
     if terminal.get('TERMINAL_SSH_KEY'):
         cmd.extend(['-i', terminal['TERMINAL_SSH_KEY']])
     if terminal.get('TERMINAL_SSH_PORT', '22') != '22':
         cmd.extend(['-p', str(terminal['TERMINAL_SSH_PORT'])])
     try:
         return subprocess.run([*cmd, target, 'true'],
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False).returncode == 0
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 

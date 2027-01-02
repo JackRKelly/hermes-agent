@@ -1079,7 +1079,8 @@ With `kanban.remote_commands` enabled, Hermes first tries the usable machine wit
 
 - Exit `0` supplies a remote `cwd` and `env`.
 - Exit `3` means the card must stay local. Stop trying and record the first line of stderr.
-- Exit `5` means the machine is unavailable. Like a timeout during first placement, it pauses remote-only starts there for ten minutes or until a successful placement. Try the next machine for fresh work.
+- Exit `5` means the machine is unavailable. It pauses remote-only starts there for ten minutes or until a successful placement. Try the next machine for fresh work.
+- A timeout during first placement pauses the machine only if a separate `ssh true` check fails (at most five seconds). Running out of time before asking a machine never pauses it.
 - Exit `6` means this machine cannot take this card. Try the next machine without pausing this one. The `remote_commands` event keeps the first stderr line under `skipped` even if the next machine succeeds. Other helper errors allow another try with a generic reason, without a pause.
 - Retained work (`keeps_work`) goes only to its original machine with `--returning`. Exit `3` confirms local work instead. Exit `4`, a timeout or a crash stops just this card for retry. Only exit `5` pauses the machine on return.
 
@@ -1097,7 +1098,9 @@ Both limits must have room, including for returning cards. Zero excludes that pr
 
 With `kanban.remote_commands` enabled, the dispatcher can mark a ready or review attempt `remote_only` during CPU pressure. It checks the profile, previous placement and available places, including starts awaiting placement. Only the worker runs the preparation helper. If preparation fails or there is no place, the card returns to its queue without a failure. Work retained remotely still needs its original machine. A later failure binding the prepared terminal can still fall back locally for work that isn't retained. The CPU log's `remote` count tracks conditional starts, not successful placements; check the run's latest `remote_commands` event for the result.
 
-A refusal during an ordinary start never blocks a later remote-only start. If a `remote_only` attempt runs out of machines to ask, its receipt lists enabled machines it couldn't try under `untried`. The card can try those machines when one is unpaused and has room for its profile. Without that list, the refusal stands until someone edits the card or the `prepare` helper changes. Either change gives the card a fresh try across the fleet. Hermes compares the helper's change time (not its modification time, which an install can preserve) with the refusal in whole seconds. A tie or an unreadable helper does not grant a fresh try.
+A refusal during an ordinary start never blocks a later remote-only start. A `remote_only` receipt lists enabled machines it couldn't ask under `untried`, including when the shared time ran out. A machine that timed out gets one more try (`retry_timeouts`). A second timeout counts as a refusal. Both lists respect pauses and available places for the profile.
+
+A refusal stands until someone edits the card, a worker starts work on the card in any profile, or the `prepare` helper's contents change. Each gives the card a fresh try across the fleet. Hermes compares a short digest of the helper once per dispatch tick. Touching it or changing permissions doesn't reset refusals. An unreadable helper doesn't grant a retry; once readable, a receipt without a digest gets one fresh try.
 
 Set `kanban.remote_commands.workspaces` to limit remote-only starts to cards whose `workspace_path` sits directly inside a listed folder (`~` is expanded). An empty list (`workspaces: []`) allows no remote-only starts. A card with no path, or in any other folder, is skipped without spending its try and without an event. Unset, nothing is checked; a value that is not a list of non-empty strings turns remote places off, like the other invalid settings. Ordinary starts are unchanged. Like the rest of `remote_commands`, it is read from the default home's `config.yaml` on each tick:
 

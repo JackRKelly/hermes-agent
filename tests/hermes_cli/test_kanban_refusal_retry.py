@@ -1,5 +1,9 @@
 """When a machine's refusal still bars a remote_only start, which folders may start, and which machine is chosen."""
 import os
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -11,13 +15,16 @@ from tests.hermes_cli.test_kanban_urgent_lane import _card, _running, _tick
 pytest_plugins = ['tests.hermes_cli.test_kanban_urgent_lane', 'tests.hermes_cli.test_kanban_places']
 
 
-def _refuse(conn, task, *, marked):
+def _refuse(conn, task, *, marked, legacy=False):
     """One finished run that the helper refused, back in the queue; `marked` = it was remote_only."""
+    receipt = {'machine': None, 'reason': 'busy'}
+    if not legacy:
+        receipt.update(remote.remote_places(conn).marker(task, 'builder'))
     run = kb.claim_task(conn, task).current_run_id
     with kb.write_txn(conn):
         if marked:
             kb._append_event(conn, task, 'remote_only', {'cause': 'cpu'}, run_id=run)
-        kb._append_event(conn, task, 'remote_commands', {'machine': None, 'reason': 'busy'}, run_id=run)
+        kb._append_event(conn, task, 'remote_commands', receipt, run_id=run)
         conn.execute("UPDATE tasks SET status='ready', claim_lock=NULL WHERE id=?", (task,))
 
 
@@ -29,7 +36,7 @@ def _may_start(conn, task):
 
 @pytest.fixture
 def helper(fleet, tmp_path):
-    """The prepare helper is a real file so its ctime can be compared with a refusal."""
+    """The prepare helper is a real file so we can change its bytes or just metadata."""
     conn, cfg = fleet
     cfg['prepare'] = str(tmp_path / 'prepare')
     (tmp_path / 'prepare').write_text('#!/bin/sh\n')
@@ -48,20 +55,23 @@ def test_remote_only_refusal_blocks_until_edit_or_new_helper(helper):
     # The next refusal counts again, and an older edit does not lift it.
     _refuse(conn, task, marked=True)
     assert not _may_start(conn, task)
-    # A helper changed after the refusal (ctime newer than the event) gives one more try.
+    # Even a newer filesystem change time is not evidence of a new helper.
     conn.execute("UPDATE task_events SET created_at=created_at-100 WHERE kind='remote_commands'")
-    assert _may_start(conn, task)
+    Path(helper[1]['prepare']).touch()
+    assert not _may_start(conn, task)
 
 
-def test_cloned_helper_allows_one_retry_even_with_old_mtime(helper, spawn_fn, spawns, monkeypatch):
+@pytest.mark.parametrize('legacy', [False, True])
+def test_cloned_helper_allows_one_retry_even_with_old_mtime(helper, spawn_fn, spawns, monkeypatch, legacy):
     conn, cfg = helper
     _running(conn, 16, 'busy')
     task = _card(conn, 'refused', 'builder')
-    _refuse(conn, task, marked=True)
-    # A cloned helper keeps the source mtime. Put the refusal strictly between the two times.
+    _refuse(conn, task, marked=True, legacy=legacy)
+    if not legacy:
+        Path(cfg['prepare']).write_text('changed')
     os.utime(cfg['prepare'], (1, 1))
-    changed = int(os.stat(cfg['prepare']).st_ctime)
-    conn.execute("UPDATE task_events SET created_at=? WHERE kind='remote_commands'", (changed - 1,))
+    # Don't let a newer ctime grant the retry.
+    conn.execute("UPDATE task_events SET created_at=created_at+100 WHERE kind='remote_commands'")
     _tick(conn, spawn_fn)
     assert spawns == [task]
     card = kb.get_task(conn, task)
@@ -71,8 +81,6 @@ def test_cloned_helper_allows_one_retry_even_with_old_mtime(helper, spawn_fn, sp
     _sweep(conn, dict(task_id=task, run_id=run), monkeypatch)
     card = kb.get_task(conn, task)
     assert card is not None and card.status == 'ready'
-    # Pin the next refusal to the helper's whole second, independent of test speed.
-    conn.execute("UPDATE task_events SET created_at=? WHERE kind='remote_commands' AND run_id=?", (changed, run))
     _tick(conn, spawn_fn)
     _tick(conn, spawn_fn)
     assert spawns == [task]
@@ -167,7 +175,8 @@ def test_partial_refusal(helper, spawn_fn, spawns, monkeypatch, change):
         with kb.write_txn(conn):
             kb._append_event(conn, task, 'edited', {'fields': ['body']})
     elif change == 'helper':
-        conn.execute("UPDATE task_events SET created_at=created_at-100 WHERE kind='remote_commands'")
+        Path(cfg['prepare']).write_text('changed')
+        conn.execute("UPDATE task_events SET created_at=created_at+100 WHERE kind='remote_commands'")
     else:
         limits['builder'] = 1
         conn.execute("UPDATE task_events SET created_at=created_at-601 WHERE kind='remote_commands' AND run_id IS NULL")
@@ -239,3 +248,62 @@ def test_query_count_does_not_grow_with_the_queue(helper, tmp_path):
         return len(seen)
 
     assert queries(200) == queries(5)
+
+
+def test_work_in_another_profile_resets_refusal(helper):
+    conn, _ = helper
+    task = _card(conn, 'refused', 'builder')
+    _refuse(conn, task, marked=True)
+    conn.execute("UPDATE tasks SET assignee='reviewer' WHERE id=?", (task,))
+    run = kb.claim_task(conn, task).current_run_id
+    with kb.write_txn(conn):
+        kb._append_event(conn, task, 'worker_bound', {'pid': 123}, run_id=run)
+        conn.execute("UPDATE tasks SET status='ready', claim_lock=NULL, assignee='builder' WHERE id=?", (task,))
+    assert _may_start(conn, task)
+    _refuse(conn, task, marked=True)
+    assert not _may_start(conn, task)
+
+
+@pytest.mark.parametrize('reachable', [True, False])
+def test_start_timeout_checks_connection_and_retries_once(helper, spawn_fn, spawns, monkeypatch, reachable):
+    conn, _ = helper
+    _running(conn, 16, 'busy')
+    task = _card(conn, 'slow', 'builder')
+    for attempt in (1, 2):
+        _tick(conn, spawn_fn)
+        assert spawns == [task] * attempt
+        card = kb.get_task(conn, task)
+        params = dict(task_id=task, run_id=card.current_run_id, claim_lock=card.claim_lock)
+        calls = Mock(side_effect=[subprocess.TimeoutExpired('helper', 45),
+                                  subprocess.CompletedProcess([], 0 if reachable else 255)])
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, 'run', calls)
+            assert not remote.prepare_run(params, conn.execute('PRAGMA database_list').fetchone()[2])
+        assert calls.call_count == 2
+        probe = calls.call_args
+        assert probe.args[0][0] == 'ssh' and probe.args[0][-2:] == ['u@h', 'true']
+        assert 0 < probe.kwargs['timeout'] <= 5
+        assert bool(remote.remote_places(conn).paused) is not reachable
+        _sweep(conn, params, monkeypatch)
+        conn.execute("UPDATE task_events SET created_at=created_at-601 WHERE kind='remote_commands'")
+    for _ in range(4):
+        _tick(conn, spawn_fn)
+    assert spawns == [task, task]
+    with kb.write_txn(conn):
+        kb._append_event(conn, task, 'edited', {'fields': ['body']})
+    assert _may_start(conn, task)
+
+
+def test_budget_expired_before_reservation_is_untried(helper, spawn_fn, spawns, monkeypatch):
+    conn, _ = helper
+    _running(conn, 16, 'busy')
+    task = _card(conn, 'slow', 'builder')
+    _tick(conn, spawn_fn)
+    run = dict(task_id=task, run_id=kb.get_task(conn, task).current_run_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(remote, 'time', SimpleNamespace(monotonic=Mock(side_effect=[0, 91])))
+        assert not _prepare(conn, task, monkeypatch, 0)
+    assert latest(conn, run).get('untried') == ['mac']
+    assert not remote.remote_places(conn).paused
+    _sweep(conn, run, monkeypatch)
+    assert _may_start(conn, task)
