@@ -381,25 +381,30 @@
   // ``quietMs``; while events keep arriving, at most one load per
   // ``intervalMs`` (trailing, so the last change is never dropped).
   // ``schedule(load)`` remembers the newest load function.
-  function createReloadThrottle(timers, quietMs, intervalMs) {
+  function createReloadThrottle(quietMs, intervalMs) {
     let timer = null;
     let lastRunAt = -Infinity;
     let pending = null;
+    // A visible tab can hide after scheduling but before the timer fires.
+    // Keep just the newest request until visibility returns.
+    function flush() {
+      clearTimeout(timer);
+      timer = null;
+      if (!pending || document.visibilityState === "hidden") return;
+      lastRunAt = Date.now();
+      const fn = pending;
+      pending = null;
+      fn();
+    }
     return {
+      flush,
       schedule: function (load) {
         pending = load;
-        if (timer) return;
-        const delay = Math.max(quietMs, lastRunAt + intervalMs - timers.now());
-        timer = timers.setTimeout(function () {
-          timer = null;
-          lastRunAt = timers.now();
-          const fn = pending;
-          pending = null;
-          fn();
-        }, delay);
+        if (timer !== null || document.visibilityState === "hidden") return;
+        timer = setTimeout(flush, Math.max(quietMs, lastRunAt + intervalMs - Date.now()));
       },
       cancel: function () {
-        if (timer) timers.clearTimeout(timer);
+        clearTimeout(timer);
         timer = null;
         pending = null;
       },
@@ -1068,11 +1073,7 @@
     const cursorRef = useRef(0);
     const reloadThrottleRef = useRef(null);
     if (!reloadThrottleRef.current) {
-      reloadThrottleRef.current = createReloadThrottle({
-        setTimeout: function (fn, ms) { return setTimeout(fn, ms); },
-        clearTimeout: function (id) { clearTimeout(id); },
-        now: function () { return Date.now(); },
-      }, 250, 3000);
+      reloadThrottleRef.current = createReloadThrottle(250, 10000);
     }
     const wsRef = useRef(null);
     const wsBackoffRef = useRef(1000);
@@ -1084,14 +1085,26 @@
     const [caps, setCaps] = useState(null);
     useEffect(function () {
       let alive = true;
+      // A missed poll leaves no timer. Resume once, then wait a full period.
+      let timer = null;
       function loadCaps() {
+        timer = null;
+        if (document.visibilityState === "hidden") return;
+        timer = setTimeout(loadCaps, CAPS_POLL_MS);
         SDK.fetchJSON(`${API}/caps`)
           .then(function (c) { if (alive) setCaps(c); })
           .catch(function () { if (alive) setCaps(null); });
       }
+      function resumeCaps() {
+        if (timer === null) loadCaps();
+      }
       loadCaps();
-      const timer = setInterval(loadCaps, CAPS_POLL_MS);
-      return function () { alive = false; clearInterval(timer); };
+      document.addEventListener("visibilitychange", resumeCaps);
+      return function () {
+        alive = false;
+        clearTimeout(timer);
+        document.removeEventListener("visibilitychange", resumeCaps);
+      };
     }, []);
 
     // --- load config once ---------------------------------------------------
@@ -1158,7 +1171,12 @@
 
     useEffect(function () {
       loadBoard();
-      return function () { reloadThrottleRef.current.cancel(); };
+      const throttle = reloadThrottleRef.current;
+      document.addEventListener("visibilitychange", throttle.flush);
+      return function () {
+        document.removeEventListener("visibilitychange", throttle.flush);
+        throttle.cancel();
+      };
     }, [loadBoard]);
 
     // --- WebSocket ---------------------------------------------------------

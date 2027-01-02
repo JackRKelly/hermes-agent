@@ -30,6 +30,7 @@ def watcher_home(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_pairing_roots_cache", None, raising=False)
     monkeypatch.setattr(server, "_sessions_db_sig_cache", {})
 
+    monkeypatch.setattr(server, "_has_change_listener", lambda: True)  # idle gating: test_change_watcher_idle.py
     events = []
     monkeypatch.setattr(
         server, "_broadcast_global_event", lambda ev, payload=None: events.append((ev, payload))

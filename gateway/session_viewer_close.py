@@ -23,6 +23,7 @@ from functools import partial
 from pathlib import Path
 
 from gateway.session_history_mount import is_history_mount
+from hermes_state_common import meta_prefix_range
 from hermes_state_local import local_receipt
 from hermes_state_mutation_retirement import VIEWER_CLOSE_PREFIX
 from hermes_state_runtime import RuntimeStoreError
@@ -150,8 +151,9 @@ def rearm_persisted_closes(authority):
     """Boot/serve recovery, after the local sessions are restored: every stored close whose session
     is mounted with no viewer goes back to ``pending_closes``. The caller schedules the drain, whose
     idle point (after any queued turn; never past an ``unknown`` one) completes it. Returns the ids."""
+    where, params = meta_prefix_range(CLOSE_PREFIX)
     with authority.db._read_ctx() as conn:
-        stored = conn.execute('SELECT key, value FROM state_meta WHERE key LIKE ?', (CLOSE_PREFIX + '%',)).fetchall()
+        stored = conn.execute(f'SELECT key, value FROM state_meta WHERE {where}', params).fetchall()
     armed = []
     for key, record in stored:
         session_id = key[len(CLOSE_PREFIX):]

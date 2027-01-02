@@ -114,7 +114,7 @@ def test_live_events_reload_the_board_throttled_and_skip_heartbeats():
     """Every WS event used to refetch the whole board after 250 ms, so a busy board
     re-downloaded it every few seconds per tab. Runs the real bundle functions on a fake
     clock: heartbeat-only batches never reload, the first reload after quiet is <= 250 ms,
-    and a steady stream reloads at most once per 3 s without dropping the last change."""
+    and visible tabs throttle live reads to one per 10 s. Hidden tabs catch up once on return."""
     node = shutil.which("node")
     if not node:
         pytest.skip("node not available")

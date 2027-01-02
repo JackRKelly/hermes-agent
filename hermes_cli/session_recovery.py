@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator, Optional
 
 from hermes_cli.timefmt import EPOCH_MAX, EPOCH_MIN
 from hermes_state import SessionDB
-from hermes_state_common import FTS_STORAGE_VERSION, SCHEMA_VERSION
+from hermes_state_common import FTS_STORAGE_VERSION, SCHEMA_VERSION, meta_prefix_range
 from hermes_state_repair import _db_opens_cleanly
 
 
@@ -821,7 +821,8 @@ def _verify_structure(conn: sqlite3.Connection, verification: dict[str, Any]) ->
     verification["schema_version"] = int(schema_row[0]) if schema_row else None
     if verification["schema_version"] != SCHEMA_VERSION:
         errors.append(f"schema version is {verification['schema_version']}, expected {SCHEMA_VERSION}")
-    meta = dict(conn.execute("SELECT key, value FROM state_meta WHERE key LIKE 'fts_%'").fetchall())
+    fts_where, fts_params = meta_prefix_range("fts_")
+    meta = dict(conn.execute(f"SELECT key, value FROM state_meta WHERE {fts_where}", fts_params).fetchall())
     meta = {str(key): value for key, value in meta.items()}
     verification["fts_meta"] = meta
     if meta.get("fts_storage_version") != str(FTS_STORAGE_VERSION):

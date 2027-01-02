@@ -203,7 +203,10 @@ def test_free_retry(board, monkeypatch, lane, failure, spawn_fn, spawns):
     cfg['enabled'] = True
     cfg['machines'][0]['max_running'] = 1
     _tick(conn, spawn_fn, cpu_tick=CpuTick(POLICY, 10))
-    assert not spawns
+    # Losing the place asked no machine, so the freed place is offered again even during a hold.
+    assert spawns == ([task] if failure == 'full' else [])
+    if failure == 'full':
+        return
     _tick(conn, spawn_fn)
     assert spawns == [task]
     assert remote.prepare_run(dict(params, run_id=kb.get_task(conn, task).current_run_id), db)
