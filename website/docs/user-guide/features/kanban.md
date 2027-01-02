@@ -1193,6 +1193,27 @@ While the guard is on, a disk-full failure (`errno.ENOSPC`, `No space left on de
 | `kanban.disk_guard.heavy_assignees` | `["crew-pilot-*-builder"]` | assignee globs whose cards are always heavy |
 | `kanban.disk_guard.extra_paths` | `[]` | more paths to measure (e.g. a repo on another volume) |
 
+### Pausing the board (`hermes kanban pause`)
+
+One switch holds the whole board: while it is on, no card starts, in any lane (ready, review, urgent, support, reply, approved send). The gate is inside `claim_task` and `claim_review_task`, in their write transaction, so a tick, a cron pass or `dispatch --ignore-caps` that read its rows before the pause still cannot start a card after it. A refused claim changes nothing: no status, event or failure count. Pause writes one row in the board's own database and never touches cards, limits, assignees, priorities, schedules or cron jobs, so `resume` just deletes the row.
+
+| Command | Does |
+|---|---|
+| `hermes kanban pause [--reason T] [--intake on\|off] [--keep-replies] [--stop-running]` | Pause. Defaults: intake on (new cards are recorded, nothing starts), replies paused, running cards finish. Pausing again changes only the options given and keeps `since` and the picks. |
+| `hermes kanban pause --status [--json]` | Show the state, change nothing. |
+| `hermes kanban start <card>...` | Let a card run while paused. |
+| `hermes kanban resume` | Lift the pause. |
+
+`/kanban pause`, `resume` and `start` work from chat, but are refused inside a card worker and a delegated child. `--status` works everywhere.
+
+- **`start <card>`**: picks a ready or review card; a scheduled card whose parents are done is woken and picked. Done, archived, triage, blocked, open-parent and unassigned cards are refused with the reason. A pick lasts until resume or until the card is done, so its retry, CI wait and own review keep going; its child cards stay paused. Picks still obey the total and profile limits, memory, CPU, disk and provider holds.
+- **`--keep-replies`** (or `--replies on`): also allows customer reply cards made by the monitors (including their full run) and sends Jack approved. Support and urgent stay paused. Use `hermes kanban pause --replies off` to stop new replies without reopening the queue or losing picks.
+- **`--stop-running`**: after the pause commits, reclaims every running card that is not allowed (worktree and branch kept; they start again after resume). A card claimed but not yet spawned never ends up with a live worker.
+- **Intake off**: with `--intake off`, the cron tick skips the jobs listed in `kanban.pause.intake_jobs` (and `kanban.pause.reply_jobs` unless `--keep-replies`), in every profile's cron store. Quote every job ID in YAML, for example `intake_jobs: ["012345670123"]`; an unquoted ID made of digits (or digits with one `e`) is read as a number. A listed number holds every job whose ID reads to the same number (two IDs such as `12345e678901` and `67890e111111` both read to infinity, so both are held: more held, never fewer). `pause --status` and `pause --intake off` print `Listed but matches no job:` followed by the unmatched values as YAML parsed them, once per distinct label. For example, `inf (an unquoted ID read as a number: quote it)` means you should quote the original ID in the job list. The jobs stay enabled and an overdue one runs by the normal late rule after resume; a run in progress finishes and a manual run still works. If the pause state cannot be read, the jobs run.
+- **The sign**: `list`, `stats`, `caps` and `status` start with a `PAUSED since ...` line. `hermes kanban health --json` has a top-level `paused` key (null when running), and a paused board never counts as a stuck dispatcher. `pause --status --json` returns `paused`, `since` (epoch seconds), `by`, `reason`, `intake`, `replies`, `picked`, `waiting`, `running`, `jobs_held` and `jobs_off`; other tools can read it in-process with `kanban_pause.summary(conn)`.
+
+The tick still cleans up dead workers and promotes finished waits while paused. It differs from `hermes pause` (the emergency stop), which also stops every cron job and every chat turn and cannot pick a card; the board pause leaves chat, cron and every other profile alone. It takes effect in the gateway with its next restart.
+
 ### Drag-to-delete and bulk delete (dashboard)
 
 The dashboard exposes a **trash drop zone** on the kanban page — drag any card into it to delete the task (cascades through `task_events`, child links, and subscriptions). A confirmation prompt protects against accidents. Bulk delete is also reachable via `DELETE /api/plugins/kanban/tasks` with a JSON body `{"ids": ["t_abc", "t_def", ...]}`.

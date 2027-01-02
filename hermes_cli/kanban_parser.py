@@ -421,6 +421,18 @@ _SPECS = [
          description="Concurrency caps (kanban.max_in_progress, kanban.max_in_progress_per_profile, "
                      "kanban.max_in_progress_by_profile) are re-read by the gateway dispatcher every "
                      "tick. Values must be integers in 1..32 and per-profile caps at most the total."),
+    _cmd("pause", [
+        _reason("Why the board is paused (shown on every status line)"),
+        _arg("--intake", choices=("on", "off"), help="off also holds the cron jobs in kanban.pause.intake_jobs"),
+        _arg("--keep-replies", dest="replies", action="store_const", const="on", help="Alias for --replies on"),
+        _arg("--replies", choices=("on", "off"), help="Allow or pause customer replies and approved sends"),
+        _arg("--stop-running", action="store_true", help="Also reclaim the cards running now (worktree and branch kept)"),
+        _arg("--status", action="store_true", help="Show the pause and change nothing"),
+        _json_flag(help="With --status: machine-readable state"),
+    ], help="Hold the whole board: nothing starts, cards and limits stay as they are"),
+    _cmd("resume", [], help="Lift the board pause"),
+    _cmd("start", [_arg("task_ids", nargs="+", metavar="task_id", help="Card(s) allowed to run while paused")],
+         help="Let one card run while the board is paused"),
     _cmd("health", [_json_flag(),
                     _arg("--probe", metavar="PROVIDER", help="Half-open PROVIDER's breaker: one probe on the next tick"),
                     _arg("--reset", metavar="PROVIDER", help="Close PROVIDER's breaker: its cards spawn again")],

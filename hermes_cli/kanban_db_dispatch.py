@@ -1852,6 +1852,8 @@ def dispatch_profile_allowlist_summary() -> str:
 
 
 def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
+    if _kbpause.read(conn):  # a paused board holding its cards is idle, not stuck
+        return False
     rows = conn.execute(
         "SELECT DISTINCT assignee FROM tasks "
         "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
@@ -2211,14 +2213,15 @@ def _dispatch_lane_task(
         # KANBAN_GUIDANCE already supplies the lifecycle; reviewers also need sdlc-review.
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
     try:
-        pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
-        if pid:
-            _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
+        with _kbpause.spawn_fence(conn, claimed) as live:  # --stop-running may have reclaimed it meanwhile
+            if not live:
+                return False
+            pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
+            if pid:
+                _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
         # Fires AFTER the PID (when reported) is durably persisted. Best-effort.
         _kb._fire_worker_spawned_hook(conn, claimed, str(workspace), pid, board=board)
-        # consecutive_failures is deliberately NOT reset here: resetting on
-        # spawn would let a task that keeps timing out loop forever. Cleared
-        # only on successful completion (complete_task).
+        # Only completion resets failures: clearing on spawn would allow endless timeout loops.
         result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
         _count_spawn(claimed.assignee)
         return True
@@ -2242,16 +2245,13 @@ def _dispatch_lane_task(
 def _apply_default_assignee(
     conn: sqlite3.Connection, task_id: str, assignee: str, *, dry_run: bool,
 ) -> bool:
-    """Persist ``kanban.default_assignee`` on an unassigned ready row.
-
-    Mutating the row keeps board state honest: the task is legitimately owned
-    by the default, not "unassigned but secretly routed". ``dry_run`` reports
-    without writing. Returns False when the write failed.
-    """
+    """Persist default ownership for the board to see; dry runs only report it."""
     if dry_run:
         return True
     try:
         with _kb.write_txn(conn):
+            if not _kbpause.allowed(conn, task_id):  # pause won the race with default assignment
+                return False
             _kbop.assign_default(conn, task_id, assignee)
             _kb._append_event(
                 conn, task_id, "assigned",
@@ -2399,11 +2399,10 @@ def _dispatch_once_locked(
     if _kbdg.hold_all_lanes(conn, result, disk, dry_run=dry_run):
         return result
     places = _kbcaps.remote_places(conn, board)
-    # Per-profile cap (#21582): no single profile's local model / API quota /
-    # browser pool is melted by a fan-out. Deferred tasks go to
-    # skipped_per_profile_capped, not skipped_unassigned. Counted BEFORE the
-    # fast lane so its spawns count against the profile in the row loop below,
-    # and before the review reservation, which must see the rows that loop refuses.
+    pause = _kbpause.read(conn)  # a hint only: the claim re-reads it under the write lock
+    fast_lane = _kbpause.fast_settings(pause, fast_lane)
+    # Count before the fast lane so its starts consume profile slots in the row loop,
+    # and review reservation sees the same per-profile holds (#21582).
     per_profile_cap, per_profile_running = _kbcaps.per_profile_state(
         conn, _kcaps.ProfileCapPolicy.build(max_in_progress_per_profile, max_in_progress_by_profile))
     lane_kwargs: dict[str, Any] = dict(
@@ -2420,7 +2419,7 @@ def _dispatch_once_locked(
     spawn_budget = _kbcaps.budget_after_fast_lane(result, spawn_budget, fast, dry_run=dry_run)
     # The fast lane already spawned or recorded the rows it tried.
     rows = _dispatch_rows(conn, include_review=review_dispatch_enabled())
-    rows = _kbcaps.rows_after_fast_lane(rows, fast)
+    rows = _kbcaps.rows_after_fast_lane(_kbpause.candidates(conn, rows, pause), fast)
     if not may_spawn:
         result.held_cap = sum(1 for r in rows if r["status"] == "ready")
         return _kbcaps.log_places(result, places, max_in_progress, held=bool(rows))
@@ -2916,3 +2915,4 @@ from hermes_cli import kanban_db_respawn_pr as _kbpr
 from hermes_cli import kanban_db_run_cap as _kbrc
 from hermes_cli import kanban_db_workspace as _kbw
 from hermes_cli import kanban_disk_guard as _kbdg
+from hermes_cli import kanban_pause as _kbpause

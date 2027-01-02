@@ -68,15 +68,17 @@ def _split(arg):
         raise RuntimeStoreError('invalid_params', field='arg', detail=str(exc)) from None
 
 
-def _first_token(arg):
-    """/kanban's verb as its handler parses it (shlex, hermes_cli/kanban.py ``run_slash``)."""
+def _kanban_read(arg):
+    """Only the status form of pause is safe on read-only chat surfaces."""
     tokens = iter(_split(arg))
     for token in tokens:
         if token == '--board':
             next(tokens, None)
         elif not token.startswith('--board='):
-            return token.lower()
-    return ''
+            if token == 'pause':
+                return set(tokens) in ({'--status'}, {'--status', '--json'})
+            return token.lower() in _KANBAN_READS
+    return True
 
 
 def _first_word(arg):
@@ -94,7 +96,7 @@ _READ_ARGUMENTS = {
     'usage': lambda arg: not arg.strip(),
     'memory': lambda arg: _first_word(arg) in {'', 'pending'},
     'suggestions': lambda arg: not arg.strip(),
-    'kanban': lambda arg: _first_token(arg) in _KANBAN_READS,
+    'kanban': _kanban_read,
 }
 
 

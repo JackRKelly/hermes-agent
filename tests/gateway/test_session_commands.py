@@ -169,3 +169,11 @@ async def test_command_authority_precedes_resolution_and_mutation(tmp_path, monk
                 'params': {'session_id': 'local-test', **payload}})
             assert result.get('error', {}).get('message') == reason, result
         await connection.close()
+
+
+def test_only_pause_status_is_read_only():
+    from gateway.session_commands import command_verdict
+    for args in ('pause --status', '--board dev pause --status --json', 'pause --json --status'):
+        assert command_verdict('kanban', args) == 'read'
+    for args in ('pause', 'pause --reason="--status"', 'resume', 'start t_card'):
+        assert command_verdict('kanban', args) == 'refused'

@@ -372,6 +372,7 @@ class _KanbanDispatcher:
         attempted = 0
         successes = 0
         from hermes_cli import kanban_db as _kb
+        from hermes_cli import kanban_pause as _pause
         with _default_profile_secret_scope(), _kb.pin_first_board_resolution():
             for slug in self._board_slugs():
                 if attempted >= auto_decompose_per_tick or self.stopping():
@@ -382,9 +383,11 @@ class _KanbanDispatcher:
                 try:
                     os.environ["HERMES_KANBAN_BOARD"] = slug
                     try:
-                        triage_ids = _decomp.list_triage_ids()
+                        # Decomposing creates and launches cards: held with the board. Read in here, so a board that
+                        # cannot be read costs only itself this step, never the other boards their tick.
+                        triage_ids = [] if _pause.paused(slug) else _decomp.list_triage_ids()
                     except Exception as exc:
-                        logger.debug("kanban auto-decompose: list_triage_ids failed on board %s (%s)", slug, exc)
+                        logger.debug("kanban auto-decompose: cannot read board %s (%s)", slug, exc)
                         triage_ids = []
                     for tid in triage_ids:
                         if attempted >= auto_decompose_per_tick or self.stopping():
