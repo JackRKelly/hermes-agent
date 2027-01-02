@@ -118,12 +118,12 @@ def _stop(conn):
                 print(f'Stopped {tid}')
 
 
-def _pick(conn, tid):
+def _pick(conn, tid, state: Pause):
     from hermes_cli import kanban_db as kb
     task = kb.get_task(conn, tid)
     if not task:
         return 'not found'
-    if read(conn).replies == 'on' and _reply(conn, tid):  # the reply lane starts it past the limits; a pick would not
+    if state.replies == 'on' and _reply(conn, tid):  # the reply lane starts it past the limits; a pick would not
         return 'already allowed as a reply card (--keep-replies)'
     if task.status == 'blocked':
         return 'blocked: an approval or question is open'
@@ -176,11 +176,12 @@ def _hold(conn, tid):
 def _start(conn, ids):
     from hermes_cli import kanban_db as kb
     not_paused = 'Not paused. The queue starts each card in turn; hermes kanban urgent moves it ahead.'
-    if not read(conn):
+    initial = read(conn)
+    if not initial:
         print(not_paused)
         return 0
     # Checks and wakes run outside the pick transaction: unblock_task opens its own write transaction.
-    outcomes = {tid: _pick(conn, tid) for tid in dict.fromkeys(ids)}
+    outcomes = {tid: _pick(conn, tid, initial) for tid in dict.fromkeys(ids)}
     with kb.write_txn(conn):
         state = read(conn)
         if not state:  # resumed while we checked: the cards simply run in their turn
@@ -308,6 +309,7 @@ def command(args):
     from hermes_cli.kanban import _profile_author
     action = args.kanban_action
     query = action == 'pause' and args.status
+    previous = None
     if not query and (os.environ.get('HERMES_KANBAN_TASK') or is_delegated_child_process_context()):
         raise PermissionError(f'{action} is orchestrator-only; not available to a card worker or delegated child')
     with kbc.connect_closing() as conn:
@@ -316,12 +318,13 @@ def command(args):
         if not query:
             with kb.write_txn(conn):
                 if action == 'resume':
+                    previous = read(conn)
                     conn.execute('DELETE FROM board_pause')
                 else:
                     conn.execute('INSERT OR IGNORE INTO board_pause VALUES(1,?,?,NULL,\'on\',\'off\',\'[]\')',
                                  (int(time.time()), _profile_author()))
                     conn.execute('UPDATE board_pause SET reason=coalesce(?,reason), intake=coalesce(?,intake), '
-                                 'replies=coalesce(?,replies)', (args.reason, args.intake, 'on' if args.keep_replies else None))
+                                 'replies=coalesce(?,replies)', (args.reason, args.intake, args.replies))
             if action == 'pause' and args.stop_running:
                 _stop(conn)
         state = read(conn)
@@ -331,7 +334,8 @@ def command(args):
         if query and args.json:
             print(json.dumps(info))
         elif action == 'resume':
-            print(f"Resumed. {info['waiting']} cards can start subject to limits. Intake jobs run again.")
+            intake = ' Intake jobs run again.' if previous and previous.intake == 'off' else ''
+            print(f"Resumed. {info['waiting']} cards can start subject to limits.{intake}")
         else:
             print(_line(info))
         if not (query and args.json):

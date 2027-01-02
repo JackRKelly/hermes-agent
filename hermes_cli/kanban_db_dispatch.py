@@ -2225,9 +2225,7 @@ def _dispatch_lane_task(
                 _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
         # Fires AFTER the PID (when reported) is durably persisted. Best-effort.
         _kb._fire_worker_spawned_hook(conn, claimed, str(workspace), pid, board=board)
-        # consecutive_failures is deliberately NOT reset here: resetting on
-        # spawn would let a task that keeps timing out loop forever. Cleared
-        # only on successful completion (complete_task).
+        # Only completion resets failures: clearing on spawn would allow endless timeout loops.
         result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
         _count_spawn(claimed.assignee)
         return True
@@ -2251,16 +2249,13 @@ def _dispatch_lane_task(
 def _apply_default_assignee(
     conn: sqlite3.Connection, task_id: str, assignee: str, *, dry_run: bool,
 ) -> bool:
-    """Persist ``kanban.default_assignee`` on an unassigned ready row.
-
-    Mutating the row keeps board state honest: the task is legitimately owned
-    by the default, not "unassigned but secretly routed". ``dry_run`` reports
-    without writing. Returns False when the write failed.
-    """
+    """Persist default ownership for the board to see; dry runs only report it."""
     if dry_run:
         return True
     try:
         with _kb.write_txn(conn):
+            if not _kbpause.allowed(conn, task_id):  # pause won the race with default assignment
+                return False
             _kbop.assign_default(conn, task_id, assignee)
             _kb._append_event(
                 conn, task_id, "assigned",
@@ -2408,11 +2403,8 @@ def _dispatch_once_locked(
         return result
     pause = _kbpause.read(conn)  # a hint only: the claim re-reads it under the write lock
     fast_lane = _kbpause.fast_settings(pause, fast_lane)
-    # Per-profile cap (#21582): no single profile's local model / API quota /
-    # browser pool is melted by a fan-out. Deferred tasks go to
-    # skipped_per_profile_capped, not skipped_unassigned. Counted BEFORE the
-    # fast lane so its spawns count against the profile in the row loop below,
-    # and before the review reservation, which must see the rows that loop refuses.
+    # Count before the fast lane so its starts consume profile slots in the row loop,
+    # and review reservation sees the same per-profile holds (#21582).
     per_profile_cap, per_profile_running = _kbcaps.per_profile_state(
         conn, _kcaps.ProfileCapPolicy.build(max_in_progress_per_profile, max_in_progress_by_profile))
     lane_kwargs: dict[str, Any] = dict(

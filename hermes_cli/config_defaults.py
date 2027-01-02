@@ -1942,11 +1942,9 @@ DEFAULT_CONFIG = {
         # root profile named "default", so on a shared kanban.db every home can otherwise claim
         # default-assigned cards.
         "dispatch_profiles": None,
-        # Auto-run the decomposer on Triage tasks every tick. False = manual via `hermes kanban
-        # decompose <id>` or the dashboard's Decompose button.
+        # Decompose triage tasks each tick. False = manual via CLI or dashboard.
         "auto_decompose": True,
-        # Max triage tasks decomposed per tick, bounding the aux-LLM burst from a bulk load. Excess
-        # defers to the next tick.
+        # Bound the aux-LLM burst after bulk loads; excess triage tasks wait until next tick.
         "auto_decompose_per_tick": 3,
         # Running tasks with no heartbeat (last_heartbeat_at) for this many seconds are reclaimed to
         # ready on the next tick; a still-running local worker is terminated first. 0 = off.
@@ -1959,8 +1957,7 @@ DEFAULT_CONFIG = {
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.
         "done_sub_retention_days": 30,
-        # Cron job ids held while the board is paused with intake off (`hermes kanban pause`):
-        # intake_jobs always, reply_jobs unless --keep-replies. Read from the root config.
+        # Root cron IDs held with intake off: intake_jobs always, reply_jobs unless --keep-replies.
         "pause": {"intake_jobs": [], "reply_jobs": []},
     },
     # Bot Mode cross-connection relay (tools/bot_relay.py): envelopes queued by message_agent for

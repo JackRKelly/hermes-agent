@@ -424,7 +424,8 @@ _SPECS = [
     _cmd("pause", [
         _reason("Why the board is paused (shown on every status line)"),
         _arg("--intake", choices=("on", "off"), help="off also holds the cron jobs in kanban.pause.intake_jobs"),
-        _arg("--keep-replies", action="store_true", help="Let customer replies and approved sends run"),
+        _arg("--keep-replies", dest="replies", action="store_const", const="on", help="Alias for --replies on"),
+        _arg("--replies", choices=("on", "off"), help="Allow or pause customer replies and approved sends"),
         _arg("--stop-running", action="store_true", help="Also reclaim the cards running now (worktree and branch kept)"),
         _arg("--status", action="store_true", help="Show the pause and change nothing"),
         _json_flag(help="With --status: machine-readable state"),

@@ -171,16 +171,19 @@ def drop_stale_override(
     return True
 
 
-def backstop_override(conn: sqlite3.Connection, task_id: str, assignee: Optional[str]) -> None:
-    """Dispatch backstop: a disallowed override is never passed to the worker. Clear it (same txn
-    as the event) so the worker spawns on the profile default."""
+def backstop_override(conn: sqlite3.Connection, task_id: str, assignee: Optional[str]) -> bool:
+    """Clear refused overrides with their event. False stops this attempt if pause won the race."""
     from hermes_cli import kanban_db as _kb
 
     if conn.execute(
         "SELECT 1 FROM tasks WHERE id = ? AND model_override IS NOT NULL", (task_id,)
     ).fetchone():
         with _kb.write_txn(conn):
+            from hermes_cli.kanban_pause import allowed
+            if not allowed(conn, task_id):
+                return False
             drop_stale_override(conn, task_id, assignee, source="dispatch")
+    return True
 
 
 def assign_default(conn: sqlite3.Connection, task_id: str, assignee: str) -> None:

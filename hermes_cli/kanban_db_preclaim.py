@@ -154,7 +154,8 @@ def claim_routed(
     written) before the fingerprint is taken. ``claim_*`` are looked up on ``_kb`` at
     call time so tests and callers that patch them keep working.
     """
-    _kbop.backstop_override(conn, task_id, assignee)
+    if not _kbop.backstop_override(conn, task_id, assignee):
+        return None  # never claim past a skipped backstop, even if resume has landed
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task
     for _ in range(_MAX_ROUTE_ATTEMPTS):
         apply = compute_route(conn, task_id, lane)

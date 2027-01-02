@@ -68,6 +68,7 @@ def state():
 
 @pytest.mark.parametrize('limit', [None, 1, 0])
 def test_no_refill_in_any_lane(db, limit):
+    kb.create_task(db, title='unassigned')
     for n in range(12):
         card(db, priority=n)
     _mark(db, card(db))
@@ -78,7 +79,8 @@ def test_no_refill_in_any_lane(db, limit):
     before = rows(db)
     run_slash('pause')
     for _ in range(3):
-        assert tick(db, max_in_progress_per_profile=limit) == []
+        assert tick(db, max_in_progress_per_profile=limit, default_assignee='engineering') == []
+    assert not dispatch.dispatch_once(db, dry_run=True, default_assignee='engineering').auto_assigned_default
     assert rows(db) == before
     run_slash('resume')
     assert rows(db) == before
@@ -98,6 +100,24 @@ def test_claim_refused_after_a_tick_read_its_rows(db):
     assert kb.claim_review_task(db, review) is None
     assert [r for r in rows(db) if r[0] == tid] == [r for r in before if r[0] == tid]
     assert db.execute('SELECT count(*) FROM task_events').fetchone()[0] == events + 1  # only the new card's event
+
+
+def test_stale_tick_cannot_assign_or_drop_a_provider_override(db, home):
+    from hermes_cli.kanban_db_preclaim import claim_routed
+    from tests.hermes_cli.test_kanban_override_policy import POLICY_EMPTY
+
+    unassigned = kb.create_task(db, title='unassigned')
+    tid = card(db, model_override='some-model', provider_override='venice')
+    (home / 'config.yaml').write_text(POLICY_EMPTY)
+    before = rows(db)
+    run_slash('pause')
+    assert not dispatch._apply_default_assignee(db, unassigned, 'engineering', dry_run=False)
+    assert claim_routed(db, tid, 'engineering', 'ready', ttl_seconds=None) is None
+    assert rows(db) == before
+    run_slash('resume')
+    assert dispatch._apply_default_assignee(db, unassigned, 'engineering', dry_run=False)
+    assert claim_routed(db, tid, 'engineering', 'ready', ttl_seconds=None) is not None
+    assert kb.get_task(db, tid).model_override is None
 
 
 def test_unblock_from_another_process_does_not_start_the_card(db):
@@ -185,9 +205,12 @@ def test_keep_replies_allows_only_replies_and_approved_sends(db, monkeypatch):
 
 
 def test_scheduled_reply_is_not_woken_while_replies_are_paused(db):
+    from hermes_cli import kanban_reply_lane
     reply = draft(db, customer=True)
     kb.schedule_task(db, reply, reason='provider backoff retry')
+    stale = db.execute('SELECT * FROM tasks WHERE id=?', (reply,)).fetchone()
     run_slash('pause')
+    assert not kanban_reply_lane.resume(db, stale)
     assert tick(db) == [] and tick(db) == []
     assert kb.get_task(db, reply).status == 'scheduled'
     run_slash('pause --keep-replies')
@@ -220,6 +243,7 @@ def test_stop_running_wins_over_a_claim_that_was_not_spawned_yet(db, monkeypatch
 
 
 def test_pause_and_resume_leave_the_board_as_it_was(db, home):
+    kb.create_task(db, title='unassigned')
     (home / 'config.yaml').write_text('kanban:\n  max_in_progress: 3\n  max_in_progress_per_profile: 1\n')
     for n in range(4):
         card(db, priority=n)
@@ -228,6 +252,8 @@ def test_pause_and_resume_leave_the_board_as_it_was(db, home):
     before = (rows(db), [tuple(r) for r in db.execute('SELECT * FROM task_events ORDER BY id')])
     run_slash('pause --reason "new Mac work" --intake off')
     run_slash('pause --keep-replies')
+    assert tick(db, default_assignee='engineering') == []
+    assert not dispatch.dispatch_once(db, dry_run=True, default_assignee='engineering').auto_assigned_default
     run_slash('resume')
     assert (rows(db), [tuple(r) for r in db.execute('SELECT * FROM task_events ORDER BY id')]) == before
     assert (home / 'config.yaml').read_bytes() == config
@@ -236,13 +262,31 @@ def test_pause_and_resume_leave_the_board_as_it_was(db, home):
 
 def test_pause_again_keeps_since_and_picks(db):
     tid = card(db)
-    run_slash('pause --reason one')
+    run_slash('pause --reason one --keep-replies')
     run_slash(f'start {tid}')
     db.execute('UPDATE board_pause SET since=1000')
     db.commit()
     run_slash('pause --intake off')
     current = state()
     assert (current['since'], current['reason'], current['intake'], current['picked']) == (1000, 'one', 'off', [tid])
+    assert current['replies'] == 'on'
+    run_slash('pause --replies off')
+    assert state() == {**current, 'replies': 'off'}
+
+
+def test_start_racing_resume(db, monkeypatch):
+    tid = card(db)
+    run_slash('pause')
+    get_task = kb.get_task
+
+    def resume_first(*args, **kwargs):
+        with kbc.connect_closing() as other, kb.write_txn(other):
+            other.execute('DELETE FROM board_pause')
+        return get_task(*args, **kwargs)
+
+    monkeypatch.setattr(kb, 'get_task', resume_first)
+    assert 'Not paused' in run_slash(f'start {tid}')
+    assert not state()['paused']
 
 
 def test_controls_are_refused_in_a_worker_and_a_delegated_child(db, monkeypatch, home):
@@ -274,7 +318,7 @@ def test_sign_and_health_show_the_pause(db):
         assert run_slash(command).startswith('PAUSED since'), command
     assert 'new Mac work. Intake on, replies paused, 0 picked, 3 waiting.' in run_slash('list')
     assert not run_slash('list --json').startswith('PAUSED')
-    run_slash('resume')
+    assert 'Intake jobs run again' not in run_slash('resume')
     assert not run_slash('list').startswith('PAUSED')
 
 
@@ -301,7 +345,8 @@ def test_intake_off_holds_listed_jobs_in_every_store(db, home):
     other.mkdir(parents=True)
     (other / 'config.yaml').write_text('{}\n')
     intake, in_profile = _job(home, 'intake'), _job(other, 'intake-other')
-    reply, off, plain = _job(home, 'reply'), _job(home, 'off', enabled=False), _job(home, 'plain')
+    reply, off = _job(home, 'reply'), _job(home, 'off', enabled=False)
+    _job(home, 'plain')
     (home / 'config.yaml').write_text(
         f'kanban:\n  pause:\n    intake_jobs: [{intake}, {in_profile}, {off}]\n    reply_jobs: [{reply}]\n')
     run_slash('pause')  # intake on: cards are recorded, the jobs keep running

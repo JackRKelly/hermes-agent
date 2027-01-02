@@ -68,7 +68,10 @@ def resume(conn, row):
     """Lift only machine backoffs before admission, once, under the board write lock."""
     if row['status'] == 'ready':
         return True
+    from hermes_cli.kanban_pause import allowed
     with kb.write_txn(conn):
+        if not allowed(conn, row['id']):  # the pause may have committed after lane selection
+            return False
         event = conn.execute('SELECT kind,payload FROM task_events WHERE task_id=? ORDER BY id DESC LIMIT 1',
                              (row['id'],)).fetchone()
         if not event or event['kind'] not in ('scheduled', 'block_loop_detected'):
