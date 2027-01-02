@@ -497,10 +497,11 @@ def _refusal(cfg, failures):
 
 def _remaining(receipt, candidates, failures, marker):
     # Carry unused retries across partial attempts, but never replenish a spent one. A broken
-    # connection (exit 5) is retried like a timeout after its pause, but not retained work: that is bound to one machine.
+    # connection (exit 5) is retried like a timeout after its pause, retained work included: it is bound to
+    # one machine, so giving up on that machine would strand the card silently.
     prior = marker.get('retry_timeouts', [])
     retries = [name for name in prior if name not in failures]
-    retries.extend(name for name, error in failures.items() if (error.timed_out or (error.unavailable and not receipt.get('keeps_work'))) and name not in prior)
+    retries.extend(name for name, error in failures.items() if (error.timed_out or error.unavailable) and name not in prior)
     if retries:
         receipt['retry_timeouts'] = retries
     untried = [m['name'] for m in candidates if m.get('enabled', True)

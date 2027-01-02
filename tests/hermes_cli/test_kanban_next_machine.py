@@ -105,7 +105,8 @@ def test_retained_after_retry(board, fleet, monkeypatch):
     returning_calls = _fake(monkeypatch, lambda *_: (5, 'offline'))
     assert not remote._place(retry, db)
     assert len(calls) == 2 and [(n, returning) for n, _, returning in returning_calls] == [('pc', True)]
-    assert latest(conn, retry) == {'machine': 'pc', 'keeps_work': True, 'reason': 'prepare failed', 'unavailable': ['pc']}
+    # One more try after the pause, like a timeout: a single exit 5 must not strand retained work.
+    assert latest(conn, retry) == {'machine': 'pc', 'keeps_work': True, 'reason': 'prepare failed', 'unavailable': ['pc'], 'retry_timeouts': ['pc']}
 
 
 def test_concurrent_profile_reservations(board, fleet, monkeypatch):
