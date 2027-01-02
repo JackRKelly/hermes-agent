@@ -147,6 +147,22 @@ def live_process_pids(paths, exclude=()) -> dict[str, list[int]]:
     return {real[root]: pids for root, pids in hits.items()}
 
 
+def _surviving_dir(parent: Path, wt: Path, memo: dict[Path, Path]) -> Path:
+    """Nearest ancestor of *parent* (itself included) that still exists, stopping at *wt*.
+    *memo* caches every folder visited so each is checked on disk once per call."""
+    walked: list[Path] = []
+    while parent not in memo:
+        if parent == wt or wt not in parent.parents or parent.exists():
+            memo[parent] = parent
+            break
+        walked.append(parent)  # a whole deleted subtree: its surviving ancestor moved
+        parent = parent.parent
+    found = memo[parent]
+    for seen in walked:
+        memo[seen] = found
+    return found
+
+
 def _last_activity(path: str) -> float:
     """Newest mtime among the tree's HEAD/reflog, every changed or untracked file, and the
     directory holding each changed path.
@@ -176,11 +192,10 @@ def _last_activity(path: str) -> float:
     candidates = [Path(git_dir) / name for name in ("HEAD", "logs/HEAD")] if git_dir else []
     changed = [wt / entry[3:] for entry in status.stdout.split("\0") if len(entry) > 3]
     candidates += changed
+    # Thousands of changed files share a few folders: resolve each folder once, not once per file.
+    survivors: dict[Path, Path] = {}
     for item in changed:
-        parent = item.parent
-        while parent != wt and not parent.exists() and wt in parent.parents:
-            parent = parent.parent  # a whole deleted subtree: its surviving ancestor moved
-        candidates.append(parent)
+        candidates.append(_surviving_dir(item.parent, wt, survivors))
     for candidate in dict.fromkeys(candidates):
         try:
             newest = max(newest, candidate.lstat().st_mtime)
@@ -278,7 +293,9 @@ def plan_sweep(repo_root: str, max_age_hours: int = 24, settings: Optional[dict]
         tier = _tier_hours(entry.name, max_age_hours)
         d = Decision(entry.name, str(entry), "", "", round((now - mtime) / 3600, 1), mtime=mtime, force=force,
                      verdict=verdict, lock_state=lock_state, tier_hours=tier, planned_at=now)
-        if live.get(str(entry)):
+        if verdict == ops.NOT_A_WORKTREE:
+            d.action, d.reason = "skip-not-worktree", "no .git of its own; not a worktree, left untouched"
+        elif live.get(str(entry)):
             d.action, d.reason = "skip-live-process", f"in use by pid {', '.join(map(str, live[str(entry)][:5]))}"
         elif verdict == "locked-live":
             d.action, d.reason = "skip-live-lock", "lock owner still running"
