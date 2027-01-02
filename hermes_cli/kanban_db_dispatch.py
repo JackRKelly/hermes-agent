@@ -2301,7 +2301,7 @@ def _dispatch_rows(conn: sqlite3.Connection, *, include_review: bool) -> list[sq
     alone first starved priority-1000 review cards behind priority-0 ready ones (Nov 30)."""
     where = "('ready', 'review')" if include_review else "('ready')"
     return conn.execute(
-        f"SELECT id, assignee, status FROM tasks WHERE status IN {where} "
+        f"SELECT id, assignee, status, workspace_path FROM tasks WHERE status IN {where} "
         "AND claim_lock IS NULL ORDER BY priority DESC, created_at ASC, rowid ASC",
     ).fetchall()
 
