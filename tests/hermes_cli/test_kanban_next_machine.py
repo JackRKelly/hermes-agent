@@ -36,7 +36,7 @@ def _fake(monkeypatch, respond):
     return calls
 
 
-@pytest.mark.parametrize('code', [5, 1, None, 6])
+@pytest.mark.parametrize('code', [5, remote.CONNECTION_EXIT, 1, None, 6])
 def test_next_machine(board, fleet, monkeypatch, code):
     conn, db, (one, _) = board
     now = [0.0]
@@ -56,10 +56,53 @@ def test_next_machine(board, fleet, monkeypatch, code):
     assert 0 < calls[1][1] <= 90 - now[0]
     assert latest(conn, one)['cwd'] == '/work'
     assert latest(conn, one)['machine'] == 'pc'
+    # The fake SSH probe answers: only exit 5 pauses on its own, a broken link (7) needs a failed probe.
     assert latest(conn, one).get('unavailable', []) == (['mac'] if code == 5 else [])
     if code == 6:
         assert latest(conn, one)['skipped'] == {'mac': 'wrong platform'}
     assert not kb._latest_event(conn, one['task_id'], 'worker_stopped', one['run_id'])
+
+
+def _run_exit(board, fleet, monkeypatch, code, answers, left=4.0):
+    """Place one remote-only card whose only machine's helper exits `code` with `left` seconds of share left."""
+    conn, db, (one, _) = board
+    fleet.pop()
+    monkeypatch.setenv('TEST_REMOTE_TOKEN', 'private-value')
+    monkeypatch.setattr(remote, 'time', SimpleNamespace(monotonic=lambda: 0, time=remote.time.time))
+    probes = []
+
+    def run(argv, timeout, **kwargs):
+        if argv[0] == 'ssh':
+            probes.append((argv[-2:], timeout))
+            return subprocess.CompletedProcess(argv, 0 if answers else 255)
+        remote.time.monotonic = lambda: 90 - left
+        return subprocess.CompletedProcess(argv, code, '', 'private-value' if answers else 'offline')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    with kb.write_txn(conn):
+        kb._append_event(conn, one['task_id'], 'remote_only', {}, run_id=one['run_id'])
+    assert not remote._place(dict(one, claim_lock='lock'), db)
+    return latest(conn, one), ('mac' in remote.remote_places(conn).paused), probes
+
+
+@pytest.mark.parametrize('answers', [True, False])
+def test_connection_failure_checks_host_before_pause(board, fleet, monkeypatch, answers):
+    result, paused, probes = _run_exit(board, fleet, monkeypatch, remote.CONNECTION_EXIT, answers)
+    assert paused is not answers
+    assert result['machine'] is None and result['retry_timeouts'] == ['mac']
+    assert result['reason'] == ('prepare failed' if answers else 'offline')
+    assert probes == [(['u@h', 'true'], 4.0)]
+
+
+def test_unavailable_exit_pauses_even_when_host_answers(board, fleet, monkeypatch):
+    # Exit 5 covers disk, SSD budget and config: ssh answering says nothing about those.
+    result, paused, probes = _run_exit(board, fleet, monkeypatch, 5, True)
+    assert paused and probes == [] and result['retry_timeouts'] == ['mac']
+
+
+def test_connection_failure_without_time_to_probe_does_not_pause(board, fleet, monkeypatch):
+    result, paused, probes = _run_exit(board, fleet, monkeypatch, remote.CONNECTION_EXIT, False, left=1.0)
+    assert not paused and probes == [] and result['retry_timeouts'] == ['mac']
 
 
 @pytest.mark.parametrize('marked', [False, True])
