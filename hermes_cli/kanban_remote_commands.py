@@ -34,14 +34,18 @@ class _Failure:
     retryable: bool = False
 
 
-def _connection_failure(machine, deadline, flags, reason):
-    # Retained work stays pinned and keeps its existing pause on exit 5.
-    if flags:
-        return _Failure('prepare failed', unavailable=True, retryable=True)
-    # Never borrow the next machine's share or infer an outage without a probe.
+# Helper exit for a broken first-placement link (ssh 255). Exit 5 stays "machine unavailable" (disk,
+# SSD budget, config), which an answering host must still pause for; never infer it from stderr.
+CONNECTION_EXIT = 7
+# Below this share a probe cannot finish, and a timeout would pause a host nobody asked.
+_PROBE_FLOOR = 2
+
+
+def _connection_failure(machine, deadline, reason):
+    # Fresh work only: pause just when the host also fails a separate probe within this attempt's share.
     remaining = deadline - time.monotonic()
     target = dict(TERMINAL_SSH_USER=machine['user'], TERMINAL_SSH_HOST=machine['host'])
-    down = remaining > 0 and not _reachable(target, timeout=min(5, remaining))
+    down = remaining >= _PROBE_FLOOR and not _reachable(target, timeout=min(5, remaining))
     return _Failure(reason, unavailable=down, retryable=True)
 
 
@@ -55,9 +59,12 @@ def _prepare(cfg, machine, task, run, deadline, flags):
         # The helper contract is non-secret; refuse even an accidental echo of the configured credential.
         secret = os.environ.get(cfg['github_token_env'])
         exposed = secret and (secret in result.stdout or secret in (result.stderr or ''))
-        if result.returncode == 5:
-            reason = 'prepare failed' if exposed else ((result.stderr or '').strip() or 'unavailable').splitlines()[0][:240]
-            return _connection_failure(machine, deadline, flags, reason)
+        if result.returncode in (5, CONNECTION_EXIT):
+            reason = 'prepare failed' if exposed or flags else ((result.stderr or '').strip() or 'unavailable').splitlines()[0][:240]
+            # Retained work stays pinned and keeps its pause on either exit.
+            if result.returncode == 5 or flags:
+                return _Failure(reason, unavailable=True, retryable=True)
+            return _connection_failure(machine, deadline, reason)
         if exposed:
             if result.returncode == 3 and not flags:
                 return {'machine': None, 'reason': 'prepare failed'}
