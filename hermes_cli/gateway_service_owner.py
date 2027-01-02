@@ -19,6 +19,17 @@ import sys
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
+LAUNCH_DAEMONS = Path("/Library/LaunchDaemons")
+
+
+def system_launchd_owner(label: str, home: Path) -> bool:
+    """The definition owns this home even while launchd is between gateway processes."""
+    daemon = LAUNCH_DAEMONS / f"{label}.plist"
+    if not daemon.is_file():
+        return False
+    raw = pinned_home(daemon)
+    return raw is None or _resolve(raw) == _resolve(home)
+
 
 def pinned_home(definition_path: Path) -> str | None:
     """``HERMES_HOME`` pinned by the systemd unit or launchd plist at *definition_path*, or None."""

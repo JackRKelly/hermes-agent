@@ -187,6 +187,13 @@ def _launchd(home: Path, deadline: float) -> ExistingService | None:
     import pwd
     suffix = service_suffix(home)
     label = f"ai.hermes.gateway{'-' + suffix if suffix else ''}"
+    from hermes_cli.gateway_service_owner import system_launchd_owner
+    if system_launchd_owner(label, home):
+        # System wins even if a duplicate login job is loaded. Only root can start it.
+        result = _run(["launchctl", "print", f"system/{label}"], deadline)
+        if result.returncode not in (0, 113):
+            raise RuntimeStartError("service_manager_unavailable")
+        return ExistingService("launchd", (), result.returncode == 0 and "state = running" in result.stdout)
     account = pwd.getpwuid(os.getuid())  # windows-footgun: ok — native launchd only
     account_home = Path(account.pw_dir)
     plist = account_home / "Library/LaunchAgents" / f"{label}.plist"
@@ -275,7 +282,7 @@ def discover_existing_gateway_service(home: Path, *, deadline: float) -> Existin
 
 def start_existing_gateway_service(service: ExistingService, *, deadline: float) -> None:
     """Request start once; only live control readiness can establish success."""
-    if service.running:
+    if service.running or not service.start_argv:  # observe a system daemon; never spawn a competing owner
         return
     if service.backend == "s6":
         from hermes_cli.service_manager import S6ServiceManager

@@ -162,7 +162,8 @@ def _discover_launchd() -> list[dict]:
         if launchd_label_foreign_home(label) is not None:
             continue
         domain, pid = _locate_launchd_gateway_service(label)
-        if domain is None or not pid or pid <= 0:
+        # A boot daemon stays up for the post-update SIGUSR1, never bootout/bootstrap.
+        if domain in (None, "system") or not pid or pid <= 0:
             continue
         plist = get_launchd_plist_path().with_name(f"{label}.plist")
         jobs.append({"kind": "launchd", "label": label, "domain": domain, "plist": str(plist), "pid": int(pid),
@@ -386,7 +387,12 @@ def _start_job(job: dict) -> None:
     replaces does (``launchd_restart``); that refresh also loads it."""
     from hermes_cli.gateway import (
         _launchctl_bootstrap, _wait_for_launchd_service_pid, get_launchd_label, refresh_launchd_plist_if_needed,
+        system_owns_gateway,
     )
+    if system_owns_gateway(job["label"]):  # A saved pause record can predate the daemon.
+        from hermes_cli.gateway_launchd import _restart_system_gateway
+        _restart_system_gateway(job["label"])
+        return
     if not (job["label"] == get_launchd_label() and refresh_launchd_plist_if_needed()):
         _launchctl_bootstrap(job["domain"], job["plist"], job["label"])
     subprocess.run(["launchctl", "kickstart", f"{job['domain']}/{job['label']}"],
