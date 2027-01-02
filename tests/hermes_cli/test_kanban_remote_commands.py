@@ -315,14 +315,48 @@ def test_returning(board, monkeypatch, case):
         assert latest(conn, run)['machine'] == ('mac' if case == 'placed' else None)
 
 
+@pytest.mark.parametrize('choice', [{}, {'github_token': False}, {'github_token': 0}, {'github_token': 'false'}])
+def test_token_choice_survives_retry_on_second_machine(board, monkeypatch, choice):
+    conn, db, (run, _) = board
+    task = run['task_id']
+    cfg = remote._config()
+    monkeypatch.setattr(remote, '_config', lambda: cfg)
+    expected = None if choice.get('github_token') is False else 'TEST_REMOTE_TOKEN'
+    for machine, fields in [('mac', choice), ('second', {})]:
+        if machine == 'second':
+            with kb.write_txn(conn):
+                kb._append_event(conn, task, 'worker_stopped', dict(cause='restart', claim_lock=kb.get_task(conn, task).claim_lock),
+                                 run_id=run['run_id'])
+            _sweep(conn, run, monkeypatch)
+            run = dict(task_id=task, run_id=kb.claim_task(conn, task).current_run_id)
+            cfg['machines'][0].update(name=machine, host='other')
+        with monkeypatch.context() as m:
+            output = json.dumps(dict(cwd='/work', env={}, **fields))
+            m.setattr(subprocess, 'run', lambda *a, **kw: subprocess.CompletedProcess(a, 0, output))
+            assert remote.prepare_run(run, db)
+            assert remote.prepare_run(run, db)
+        assert latest(conn, run)['machine'] == machine
+        policy = {'terminal_json': '{"TERMINAL_SSH_TOKEN_NAME":"STALE"}'}
+        remote.bind_remote(conn, run, policy)
+        scope = json.loads(policy['terminal_json'])
+        assert scope['TERMINAL_ENV'] == 'ssh'
+        assert scope.get('TERMINAL_SSH_TOKEN_NAME') == expected
+
+
 @pytest.mark.platforms('posix')
-def test_placed_tools(board, tmp_path, monkeypatch):
+@pytest.mark.parametrize('without_token', [False, True])
+def test_placed_tools(board, tmp_path, monkeypatch, without_token):
     conn, db, (run, _) = board
     frame = _frame(board, tmp_path, monkeypatch)
     (tmp_path / 'sub').mkdir()
     frame['policy']['config_json'] = '{"approvals":{"single_query_mode":"approve"}}'
     ssh = tmp_path / 'ssh'
     ssh.write_text('''#!/bin/bash
+if [[ -e "${0%/*}/no-token" ]]; then
+    [[ -z ${TEST_REMOTE_TOKEN+x}${GH_TOKEN+x}${GITHUB_TOKEN+x}${LC_HERMES_GH_TOKEN+x} ]] || exit 91
+    [[ "$*" != *SendEnv=* ]] || exit 92
+    [[ "$*" != *"bash -"* || "$*" == *"unset GH_TOKEN GITHUB_TOKEN LC_HERMES_GH_TOKEN TEST_REMOTE_TOKEN "* ]] || exit 93
+fi
 while [[ $# -gt 0 && $1 != u@h ]]; do shift; done
 shift
 export VIA_SSH=yes
@@ -334,7 +368,11 @@ exec /bin/bash -c "${cmd//fixture.txt/remote-file.txt}"
     monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
     monkeypatch.setenv('TEST_REMOTE_TOKEN', 'remote-only')
     with monkeypatch.context() as m:
-        output = json.dumps(dict(cwd=str(tmp_path), env={'LABEL': 'placed'}))
+        data = dict(cwd=str(tmp_path), env={'LABEL': 'placed'})
+        if without_token:
+            data['github_token'] = False
+            (tmp_path / 'no-token').touch()
+        output = json.dumps(data)
         m.setattr(subprocess, 'run', lambda *a, **kw: subprocess.CompletedProcess(a, 0, output))
         remote.prepare_run(run, db)
     child = subprocess.run([sys.executable, '-c', '''
@@ -343,13 +381,13 @@ from agent.managed_worker import bind_worker_policy
 frame = json.load(sys.stdin)
 bind_worker_policy(frame)
 from tests.hermes_cli.test_kanban_remote_commands import _exercise
-_exercise(frame)
-'''], input=json.dumps(frame), text=True, capture_output=True, timeout=120, check=False)
+_exercise(frame, sys.argv[1] == 'True')
+''', str(without_token)], input=json.dumps(frame), text=True, capture_output=True, timeout=120, check=False)
     assert child.returncode == 0, child.stderr[-2500:]
     _sweep(conn, run, monkeypatch)
 
 
-def _exercise(frame):
+def _exercise(frame, without_token):
     from pathlib import Path
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -381,8 +419,8 @@ def _exercise(frame):
         return []
     def turn():
         with patch('hermes_cli.lifecycle.invoke_hook', hook):
-            before = call('terminal', command='cd sub; export STILL=here; echo "$VIA_SSH:$LABEL:$GH_TOKEN"', _run_on_main_mac=True)
-            assert 'yes:placed:remote-only' in before['output'], before
+            before = call('terminal', command='cd sub; export STILL=here; echo "$VIA_SSH:$LABEL:$GH_TOKEN:end"', _run_on_main_mac=True)
+            assert ('yes:placed::end' if without_token else 'yes:placed:remote-only:end') in before['output'], before
             local = call('terminal', command='push')
             assert str(Path.cwd() / 'sub') + '::::' in local['output'], local
             after = call('terminal', command='echo "$PWD:$VIA_SSH:$STILL"')
