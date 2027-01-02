@@ -5,7 +5,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch, kanban_remote_commands as remote
 from tests.hermes_cli.test_kanban_places import _prepare
-from tests.hermes_cli.test_kanban_remote_commands import _sweep
+from tests.hermes_cli.test_kanban_remote_commands import _sweep, latest
 from tests.hermes_cli.test_kanban_urgent_lane import _card, _running, _tick
 
 pytest_plugins = ['tests.hermes_cli.test_kanban_urgent_lane', 'tests.hermes_cli.test_kanban_places']
@@ -140,6 +140,64 @@ def test_wrong_workspaces_type_gives_no_places(helper, bad):
 
 def _machine(name, max_running, **extra):
     return dict(name=name, host='h', user='u', max_running=max_running, **extra)
+
+
+@pytest.mark.parametrize('change', ['room', 'paused', 'edit', 'helper', 'refuse', 'race'])
+def test_partial_refusal(helper, spawn_fn, spawns, monkeypatch, change):
+    conn, cfg = helper
+    _running(conn, 16, 'busy')
+    limits = {'builder': 0}
+    mac = _machine('mac', 2, max_running_by_profile=limits)
+    cfg['machines'] = [_machine('pc', 1), mac, _machine('off', 1, enabled=False)]
+    task = _card(conn, 'UI', 'builder')
+    if change == 'paused':
+        limits['builder'] = 1
+        with kb.write_txn(conn):
+            kb._append_event(conn, task, 'remote_commands', {'unavailable': ['mac']})
+    _tick(conn, spawn_fn)
+    assert spawns == [task]
+    card = kb.get_task(conn, task)
+    assert card is not None
+    first = dict(task_id=task, run_id=card.current_run_id)
+    assert not _prepare(conn, task, monkeypatch, 6)
+    _sweep(conn, first, monkeypatch)
+    _tick(conn, spawn_fn)
+    assert spawns == [task]  # the PC is still free, but it already said no
+    if change == 'edit':
+        with kb.write_txn(conn):
+            kb._append_event(conn, task, 'edited', {'fields': ['body']})
+    elif change == 'helper':
+        conn.execute("UPDATE task_events SET created_at=created_at-100 WHERE kind='remote_commands'")
+    else:
+        limits['builder'] = 1
+        conn.execute("UPDATE task_events SET created_at=created_at-601 WHERE kind='remote_commands' AND run_id IS NULL")
+    expected = 'pc' if change in ('edit', 'helper') else 'mac'
+    places = remote.remote_places(conn)
+    places.charge(task, 'builder', True)
+    assert places.used == {expected: 1}
+    _tick(conn, spawn_fn)
+    assert spawns == [task, task]
+    assert latest(conn, first)['untried'] == ['mac']
+    assert remote.remote_places(conn).used == {expected: 1}
+    card = kb.get_task(conn, task)
+    assert card is not None
+    second = dict(task_id=task, run_id=card.current_run_id)
+    if change == 'race':
+        limits['builder'] = 0  # lost the place between dispatch and reservation
+        assert not _prepare(conn, task, monkeypatch, 0)
+        _sweep(conn, second, monkeypatch)
+        assert not _may_start(conn, task)
+        limits['builder'] = 1
+        assert _may_start(conn, task)
+    elif change == 'refuse':
+        assert not _prepare(conn, task, monkeypatch, 6)
+        _sweep(conn, second, monkeypatch)
+        assert latest(conn, second)['skipped'] == {'mac': 'busy'}
+        assert not latest(conn, second).get('untried')
+        assert not _may_start(conn, task)
+    else:
+        assert _prepare(conn, task, monkeypatch, 0)
+        assert latest(conn, second)['machine'] == expected
 
 
 def test_free_picks_the_largest_share():

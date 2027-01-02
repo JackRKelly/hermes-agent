@@ -77,8 +77,10 @@ def _previous(conn, task, profile):
     return (json.loads(row[0]), row[1]) if row else ({}, None)
 
 
-def _machines(cfg, previous):
-    return [m for m in cfg['machines'] if not previous.get('keeps_work') or m['name'] == previous['machine']]
+def _machines(cfg, previous, untried=None):
+    if previous.get('keeps_work'):
+        return [m for m in cfg['machines'] if m['name'] == previous['machine']]
+    return [m for m in cfg['machines'] if untried is None or m['name'] in untried]
 
 
 def _validate_profile_limits(machine):
@@ -154,7 +156,7 @@ class _Places:
         before = self.total
         pending = []
         for task, profile, payload, marked in conn.execute("""SELECT t.id,t.assignee,e.payload,
-                EXISTS(SELECT 1 FROM task_events WHERE run_id=t.current_run_id AND kind='remote_only')
+                (SELECT coalesce(payload,'{}') FROM task_events WHERE run_id=t.current_run_id AND kind='remote_only')
                 FROM tasks t LEFT JOIN task_events e ON e.id=(SELECT max(id) FROM task_events
                 WHERE run_id=t.current_run_id AND kind='remote_commands') WHERE t.status='running'"""):
             self.total += 1
@@ -172,7 +174,7 @@ class _Places:
             else:
                 self.main += 1
         for task, profile, marked in pending:
-            self.started(task, profile, marked, conn)
+            self.started(task, profile, bool(marked), conn, json.loads(marked) if marked else {})
         return self.total - before
 
     def _count(self, name, profile, placed):
@@ -201,7 +203,7 @@ class _Places:
         if not last.get('keeps_work'):
             return False
         machines = _machines(self.cfg, last)
-        if not machines or not machines[0].get('enabled', True) or self._choice(last, False, profile)[0]:
+        if not machines or not machines[0].get('enabled', True) or self._choice(last, {}, profile)[0]:
             return False
         # Scope the clock to the attempt retaining work, not the lifetime of the card.
         self._load()
@@ -274,18 +276,25 @@ class _Places:
             if self.folders is not None and (not row['workspace_path'] or os.path.dirname(
                     os.path.normpath(os.path.expanduser(row['workspace_path']))) not in self.folders):
                 return False
-            last, run = self._last(row['id'], row['assignee'])
-            if run and self._refused((row['id'], row['assignee']), last):
-                return False
-            machine, _ = self._choice(last, True, row['assignee'])
+            last, _ = self._last(row['id'], row['assignee'])
+            machine, _ = self._choice(last, self.marker(row['id'], row['assignee']), row['assignee'])
             return machine is not None
         except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError):
             return False
 
-    def _refused(self, key, last):
-        """True while the last placement refusal still bars another remote_only start.
+    def marker(self, task, profile):
+        """Freeze the tick's restrictions for pending estimates and the submitter."""
+        marker = {'paused': list(self.paused)} if self.paused else {}
+        last, run = self._last(task, profile)
+        if run and self._refused((task, profile), last):
+            # Missing on old receipts means final, as does exhausting the fleet.
+            marker['untried'] = [] if last.get('keeps_work') else last.get('untried', [])
+        return marker
 
-        One failed remote_only try per card/profile, not one per tick. The refusal stops counting once
+    def _refused(self, key, last):
+        """True while the last refusal still restricts a remote_only start.
+
+        One try per machine per card/profile, not one per tick. The refusal stops counting once
         the card was edited or the helper changed, since either may now place it. A refusal in an
         ordinary start never counts: the card went on to work, so its branch or PR moved.
         """
@@ -300,16 +309,21 @@ class _Places:
         # Event stamps are whole seconds, so compare whole seconds: a tie keeps the refusal.
         return self.helper is None or int(self.helper) <= stamp
 
-    def _choice(self, last, marked, profile):
-        machines = [m for m in _machines(self.cfg, last) if not marked or m['name'] not in self.paused]
+    def _choice(self, last, marker, profile):
+        if marker.get('untried') == []:
+            return None, 0
+        machines = [m for m in _machines(self.cfg, last, marker.get('untried'))
+                    if m['name'] not in marker.get('paused', ())]
         return _free(machines, self.used, profile, self.by_profile)
 
-    def started(self, task, profile, marked=False, conn=None):
+    def started(self, task, profile, marked=False, conn=None, marker=None):
         """Charge a pending start now so later rows cannot reuse its place this tick."""
         if profile in self.cfg['profiles']:
             try:
                 last, _ = _previous(conn, task, profile) if conn else self._last(task, profile)
-                machine, _ = self._choice(last, marked, profile)
+                if marker is None:
+                    marker = self.marker(task, profile) if marked else {}
+                machine, _ = self._choice(last, marker, profile)
             except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError):
                 machine, _ = _free(self.cfg['machines'], self.used, profile, self.by_profile)
             if machine:
@@ -356,7 +370,7 @@ def _reserved_places(conn):
     return used, by_profile
 
 
-def _reserve(conn, cfg, task, run, previous, failures):
+def _reserve(conn, cfg, task, run, previous, failures, untried):
     profile = os.environ.get('HERMES_PROFILE')
     enabled = cfg.get('enabled') is True and isinstance(cfg.get('profiles'), list) and profile in cfg['profiles']
     returning = previous.get('keeps_work') is True
@@ -384,11 +398,19 @@ def _reserve(conn, cfg, task, run, previous, failures):
             # An interrupted reservation must still point the next attempt at the only copy.
             machine = machines[0]
             flags = ['--returning'] if free else ['--returning', '--no-place']
-        reservation = {'machine': machine['name']} if machine else {'machine': None, 'reason': 'no free place'}
+        # A competing claim can take the retry's last place before we ask the helper.
+        reservation = {'machine': machine['name']} if machine else _no_place(untried)
         if returning:
             reservation['keeps_work'] = True
         kb._append_event(conn, task, 'remote_commands', reservation, run_id=run)
         return machine, flags, count
+
+
+def _no_place(untried):
+    receipt = {'machine': None, 'reason': 'no free place'}
+    if untried:
+        receipt['untried'] = untried
+    return receipt
 
 
 def _receipt(result, failures):
@@ -402,12 +424,15 @@ def _receipt(result, failures):
     return result
 
 
-def _try_machines(conn, cfg, task, run, previous, deadline):
+def _try_machines(conn, cfg, task, run, previous, deadline, marker):
     """Return the final receipt or, without one, whether an ordinary start may proceed."""
+    # Keep paused machines in the receipt but never reserve them this run.
+    candidates = _machines(cfg, previous, marker.get('untried'))
+    cfg = dict(cfg, machines=[m for m in candidates if m['name'] not in marker.get('paused', ())])
     failures = {}
     while True:
         # No machine: flags None = not this run's place, do not start; flags [] = no place.
-        machine, flags, count = _reserve(conn, cfg, task, run, previous, failures)
+        machine, flags, count = _reserve(conn, cfg, task, run, previous, failures, marker.get('untried'))
         if not machine:
             if not failures or flags is None:
                 return None, flags is not None
@@ -427,12 +452,20 @@ def _try_machines(conn, cfg, task, run, previous, deadline):
             return _receipt(dict(machine=machine['name'], keeps_work=True, reason=reason), failures), True
         if count <= 1 or time.monotonic() >= deadline:
             break
+    return _refusal(cfg, candidates, failures), True
+
+
+def _refusal(cfg, candidates, failures):
     # Preserve single-host reasons and leave space for later machines even after noisy stderr.
     reason = next(iter(failures.values())).reason
     if len(cfg['machines']) > 1:
         width = max(5, (240 + len('; ')) // len(failures) - len('; '))
         reason = '; '.join(f'{name[:width // 2]}: {why.reason}'[:width] for name, why in failures.items())
-    return _receipt({'machine': None, 'reason': reason[:240]}, failures), True
+    receipt = _receipt({'machine': None, 'reason': reason[:240]}, failures)
+    untried = [m['name'] for m in candidates if m.get('enabled', True) and m['name'] not in failures]
+    if untried:
+        receipt['untried'] = untried
+    return receipt
 
 
 def prepare_run(params, db):
@@ -492,10 +525,9 @@ def _place(params, db):
             cfg = _config()
             for machine in cfg.get('machines', []):
                 _validate_profile_limits(machine)
-            if marker and (paused := json.loads(marker[0] or '{}').get('paused')):
-                cfg = dict(cfg, machines=[m for m in cfg['machines'] if m['name'] not in paused])
+            restrictions = json.loads(marker[0] or '{}') if marker else {}
             deadline = time.monotonic() + float(cfg.get('prepare_timeout_seconds', 90))
-            placement, optional_start = _try_machines(conn, cfg, task, run, previous, deadline)
+            placement, optional_start = _try_machines(conn, cfg, task, run, previous, deadline, restrictions)
             if not placement:
                 if marked:
                     return _stop(conn, params, 'no remote place', marked=True, previous=previous)
