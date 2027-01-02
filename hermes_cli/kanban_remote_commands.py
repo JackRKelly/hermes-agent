@@ -120,7 +120,7 @@ def _invalid_total():
 class _Places:
     """One tick's estimate. Only the submitter makes a binding reservation."""
 
-    def __init__(self, conn, cfg):
+    def __init__(self, conn, cfg, board=None):
         self.conn, self.cfg = conn, cfg
         self.limit = cfg.get('max_total')
         if 'max_total' in cfg and (type(self.limit) is not int or self.limit < 1):
@@ -134,6 +134,9 @@ class _Places:
         self.marks, self.changes, self.helper = {}, {}, None
         folders = cfg.get('workspaces')
         self.folders = None if folders is None else {os.path.normpath(os.path.expanduser(f)) for f in folders}
+        # Scratch paths are assigned only after claim. Predict the parent without creating it.
+        self.scratch_allowed = (self.folders is not None and
+                                os.path.normpath(kb.workspaces_root(board=board)) in self.folders)
         # Set when a card waits or starts elsewhere: the only ticks worth a log line.
         self.noted = False
         self.total = self.main = 0
@@ -280,9 +283,12 @@ class _Places:
             return False
         try:
             # Checked before the refusal so a card that can never be placed keeps its one try.
-            if self.folders is not None and (not row['workspace_path'] or os.path.dirname(
-                    os.path.normpath(os.path.expanduser(row['workspace_path']))) not in self.folders):
-                return False
+            if self.folders is not None:
+                if row['workspace_path']:
+                    if os.path.dirname(os.path.normpath(os.path.expanduser(row['workspace_path']))) not in self.folders:
+                        return False
+                elif row['workspace_kind'] != 'scratch' or not self.scratch_allowed:
+                    return False
             last, _ = self._last(row['id'], row['assignee'])
             machine, _ = self._choice(last, self.marker(row['id'], row['assignee']), row['assignee'])
             return machine is not None
@@ -362,7 +368,7 @@ def remote_places(conn, board=None):
         if not all(isinstance(s, str) and s.strip() for s in fields):
             return None
         from hermes_cli import kanban_db_dispatch as dispatch
-        places = _Places(conn, cfg)
+        places = _Places(conn, cfg, board)
         dispatch.count_running_tasks_other_boards(board, count=places._read)
         return places
     except (Exception, SystemExit):  # health: allow BLE001 -- unreadable config cannot lift the hold

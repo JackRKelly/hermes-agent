@@ -8,6 +8,8 @@ from unittest.mock import Mock
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch, kanban_remote_commands as remote
+from hermes_cli.kanban_cpu_guard import CpuTick
+from tests.hermes_cli.test_kanban_cpu_guard import POLICY
 from tests.hermes_cli.test_kanban_places import _prepare
 from tests.hermes_cli.test_kanban_remote_commands import _sweep, latest
 from tests.hermes_cli.test_kanban_urgent_lane import _card, _running, _tick
@@ -122,6 +124,48 @@ def test_workspaces_limit_remote_only_starts(helper, tmp_path, monkeypatch):
     cfg['workspaces'] = ['~/wt/']
     assert {name: _may_start(conn, t) for name, t in cards.items()} == dict(
         inside=True, home=True, outside=False, nested=False, none=False)
+
+
+def test_pathless_review_uses_only_listed_scratch_root(helper, spawn_fn, spawns, tmp_path):
+    conn, cfg = helper
+    cfg['profiles'] = ['reviewer']
+    _running(conn, 16, 'busy')
+    for kind in ('worktree', 'dir'):
+        task = _card(conn, kind, 'reviewer', status='review')
+        conn.execute('UPDATE tasks SET workspace_kind=? WHERE id=?', (kind, task))
+    scratch = _card(conn, 'scratch', 'reviewer', status='review')
+    card = kb.get_task(conn, scratch)
+    assert card and not card.workspace_path
+    cfg['workspaces'] = [str(tmp_path / 'other')]
+    _tick(conn, spawn_fn, cpu_tick=CpuTick(POLICY, 10))
+    assert not spawns
+    cfg['workspaces'] = [str(kb.workspaces_root())]
+    _tick(conn, spawn_fn, cpu_tick=CpuTick(POLICY, 10))
+    assert spawns == [scratch] and kb._latest_event(conn, scratch, 'remote_only')
+    card = kb.get_task(conn, scratch)
+    assert card and card.workspace_path and Path(card.workspace_path).parent == kb.workspaces_root()
+    assert not conn.execute("SELECT 1 FROM task_events WHERE kind='remote_only' AND task_id!=?", (scratch,)).fetchone()
+
+
+def test_pathless_builder_gets_only_one_try(helper, spawn_fn, spawns, monkeypatch):
+    conn, cfg = helper
+    cfg['workspaces'] = [str(kb.workspaces_root())]
+    _running(conn, 16, 'busy')
+    task = _card(conn, 'scratch', 'builder')
+    _tick(conn, spawn_fn)
+    assert spawns == [task]
+    card = kb.get_task(conn, task)
+    assert card
+    run = dict(task_id=task, run_id=card.current_run_id)
+    assert not _prepare(conn, task, monkeypatch, 3)
+    _sweep(conn, run, monkeypatch)
+    _tick(conn, spawn_fn)
+    _tick(conn, spawn_fn)
+    assert spawns == [task]
+    with kb.write_txn(conn):
+        kb._append_event(conn, task, 'edited', {'fields': ['body']})
+    _tick(conn, spawn_fn)
+    assert spawns == [task, task]
 
 
 def test_workspace_veto_keeps_the_try_and_writes_nothing(helper, tmp_path, spawn_fn, spawns):
@@ -273,6 +317,7 @@ def test_start_timeout_checks_connection_and_retries_once(helper, spawn_fn, spaw
         _tick(conn, spawn_fn)
         assert spawns == [task] * attempt
         card = kb.get_task(conn, task)
+        assert card
         params = dict(task_id=task, run_id=card.current_run_id, claim_lock=card.claim_lock)
         calls = Mock(side_effect=[subprocess.TimeoutExpired('helper', 45),
                                   subprocess.CompletedProcess([], 0 if reachable else 255)])
@@ -299,7 +344,9 @@ def test_budget_expired_before_reservation_is_untried(helper, spawn_fn, spawns, 
     _running(conn, 16, 'busy')
     task = _card(conn, 'slow', 'builder')
     _tick(conn, spawn_fn)
-    run = dict(task_id=task, run_id=kb.get_task(conn, task).current_run_id)
+    card = kb.get_task(conn, task)
+    assert card
+    run = dict(task_id=task, run_id=card.current_run_id)
     with monkeypatch.context() as patch:
         patch.setattr(remote, 'time', SimpleNamespace(monotonic=Mock(side_effect=[0, 91])))
         assert not _prepare(conn, task, monkeypatch, 0)
