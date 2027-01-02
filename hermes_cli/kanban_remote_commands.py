@@ -52,6 +52,11 @@ def _prepare(cfg, machine, task, run, deadline, flags):
             return _Failure(reason, unavailable=True)
         if result.returncode == 6:
             return _Failure(((result.stderr or '').strip() or 'unsupported').splitlines()[0][:240], skipped=True)
+        if result.returncode == 4 and flags and '--no-place' not in flags:
+            # Exit 4 is the helper's own fixed words for a returning builder (never a path or raw error), so
+            # the board may show why it could not start. Any other code can be a crash: stay plain.
+            line = ((result.stderr or '').strip().splitlines() or [''])[0][:240]
+            return _Failure(f'prepare failed: {line}' if line else 'prepare failed')
         if result.returncode or '--no-place' in flags:
             raise ValueError('prepare failed')
         data = json.loads(result.stdout)
