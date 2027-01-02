@@ -31,7 +31,18 @@ class _Failure:
     reason: str
     unavailable: bool = False
     skipped: bool = False
-    timed_out: bool = False
+    retryable: bool = False
+
+
+def _connection_failure(machine, deadline, flags, reason):
+    # Retained work stays pinned and keeps its existing pause on exit 5.
+    if flags:
+        return _Failure('prepare failed', unavailable=True, retryable=True)
+    # Never borrow the next machine's share or infer an outage without a probe.
+    remaining = deadline - time.monotonic()
+    target = dict(TERMINAL_SSH_USER=machine['user'], TERMINAL_SSH_HOST=machine['host'])
+    down = remaining > 0 and not _reachable(target, timeout=min(5, remaining))
+    return _Failure(reason, unavailable=down, retryable=True)
 
 
 def _prepare(cfg, machine, task, run, deadline, flags):
@@ -43,15 +54,17 @@ def _prepare(cfg, machine, task, run, deadline, flags):
                                 env={k: v for k, v in os.environ.items() if k not in ('GH_TOKEN', 'LC_HERMES_GH_TOKEN', cfg['github_token_env'])})
         # The helper contract is non-secret; refuse even an accidental echo of the configured credential.
         secret = os.environ.get(cfg['github_token_env'])
-        if secret and (secret in result.stdout or secret in (result.stderr or '')):
+        exposed = secret and (secret in result.stdout or secret in (result.stderr or ''))
+        if result.returncode == 5:
+            reason = 'prepare failed' if exposed else ((result.stderr or '').strip() or 'unavailable').splitlines()[0][:240]
+            return _connection_failure(machine, deadline, flags, reason)
+        if exposed:
             if result.returncode == 3 and not flags:
                 return {'machine': None, 'reason': 'prepare failed'}
-            return _Failure('prepare failed', unavailable=result.returncode == 5)
+            return _Failure('prepare failed')
         if result.returncode == 3:
             return {'machine': None, 'reason': ((result.stderr or '').strip() or 'local').splitlines()[0][:240]}
-        if result.returncode == 5:
-            reason = 'prepare failed' if flags else ((result.stderr or '').strip() or 'unavailable').splitlines()[0][:240]
-            return _Failure(reason, unavailable=True)
+
         if result.returncode == 6:
             return _Failure(((result.stderr or '').strip() or 'unsupported').splitlines()[0][:240], skipped=True)
         if result.returncode or '--no-place' in flags:
@@ -69,7 +82,7 @@ def _prepare(cfg, machine, task, run, deadline, flags):
         # A slow checkout is not evidence that other cards cannot use this host.
         target = dict(TERMINAL_SSH_USER=machine['user'], TERMINAL_SSH_HOST=machine['host'])
         down = not flags and not _reachable(target, timeout=5)
-        return _Failure('prepare timed out', unavailable=down, timed_out=True)
+        return _Failure('prepare timed out', unavailable=down, retryable=True)
     except Exception:  # health: allow BLE001 -- never put raw helper output or exceptions on the board
         return _Failure('prepare failed')
 
@@ -496,12 +509,11 @@ def _refusal(cfg, failures):
 
 
 def _remaining(receipt, candidates, failures, marker):
-    # Carry unused retries across partial attempts, but never replenish a spent one. A broken
-    # connection (exit 5) is retried like a timeout after its pause, retained work included: it is bound to
-    # one machine, so giving up on that machine would strand the card silently.
+    # A timeout or broken connection gets one retry even when the host answers.
+    # Carry unused retries across partial attempts, but never replenish a spent one.
     prior = marker.get('retry_timeouts', [])
     retries = [name for name in prior if name not in failures]
-    retries.extend(name for name, error in failures.items() if (error.timed_out or error.unavailable) and name not in prior)
+    retries.extend(name for name, error in failures.items() if error.retryable and name not in prior)
     if retries:
         receipt['retry_timeouts'] = retries
     untried = [m['name'] for m in candidates if m.get('enabled', True)
@@ -619,7 +631,8 @@ def bind_remote(conn, context, policy):
 def _reachable(terminal, *, timeout=15):
     # Probe independently: a dead multiplexed connection may still be hanging on a command.
     target = f"{terminal['TERMINAL_SSH_USER']}@{terminal['TERMINAL_SSH_HOST']}"
-    cmd = ['ssh', '-oControlPath=none', '-oBatchMode=yes', f'-oConnectTimeout={min(10, timeout)}']
+    # SSH requires whole seconds; the subprocess still enforces the exact budget.
+    cmd = ['ssh', '-oControlPath=none', '-oBatchMode=yes', f'-oConnectTimeout={min(10, math.ceil(timeout))}']
     if terminal.get('TERMINAL_SSH_KEY'):
         cmd.extend(['-i', terminal['TERMINAL_SSH_KEY']])
     if terminal.get('TERMINAL_SSH_PORT', '22') != '22':

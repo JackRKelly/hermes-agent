@@ -56,10 +56,37 @@ def test_next_machine(board, fleet, monkeypatch, code):
     assert 0 < calls[1][1] <= 90 - now[0]
     assert latest(conn, one)['cwd'] == '/work'
     assert latest(conn, one)['machine'] == 'pc'
-    assert latest(conn, one).get('unavailable', []) == (['mac'] if code == 5 else [])
+    assert 'unavailable' not in latest(conn, one)  # The fake SSH probe answers.
     if code == 6:
         assert latest(conn, one)['skipped'] == {'mac': 'wrong platform'}
     assert not kb._latest_event(conn, one['task_id'], 'worker_stopped', one['run_id'])
+
+
+@pytest.mark.parametrize('answers', [True, False])
+def test_connection_failure_checks_host_before_pause(board, fleet, monkeypatch, answers):
+    conn, db, (one, _) = board
+    fleet.pop()
+    monkeypatch.setenv('TEST_REMOTE_TOKEN', 'private-value')
+    monkeypatch.setattr(remote, 'time', SimpleNamespace(monotonic=lambda: 0, time=remote.time.time))
+    probes = []
+
+    def run(argv, timeout, **kwargs):
+        if argv[0] == 'ssh':
+            probes.append((argv[-2:], timeout))
+            assert '-oConnectTimeout=2' in argv
+            return subprocess.CompletedProcess(argv, 0 if answers else 255)
+        remote.time.monotonic = lambda: 88.5
+        return subprocess.CompletedProcess(argv, 5, '', 'private-value' if answers else 'offline')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    with kb.write_txn(conn):
+        kb._append_event(conn, one['task_id'], 'remote_only', {}, run_id=one['run_id'])
+    assert not remote._place(dict(one, claim_lock='lock'), db)
+    result = latest(conn, one)
+    assert ('mac' in remote.remote_places(conn).paused) is not answers
+    assert result['machine'] is None and result['retry_timeouts'] == ['mac']
+    assert result['reason'] == ('prepare failed' if answers else 'offline')
+    assert probes == [(['u@h', 'true'], 1.5)]
 
 
 @pytest.mark.parametrize('marked', [False, True])
