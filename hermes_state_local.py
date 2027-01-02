@@ -4,9 +4,11 @@ import threading
 import time
 from collections import OrderedDict
 
+from hermes_state_common import (LOCAL_POLICY_PREFIX, local_receipt_json_sql, local_receipt_key_sql,
+                                 local_receipt_long_lineage_sql)
 from hermes_state_runtime import RuntimeStoreError, _epoch, _json
 
-POLICY_PREFIX = 'gateway.local_policy.v1:'
+POLICY_PREFIX = LOCAL_POLICY_PREFIX
 API_BINDING_PREFIX = 'gateway.api.binding.v1.'
 API_DECLARED_PREFIX = 'gateway.api.conversation.v1.'
 
@@ -165,12 +167,14 @@ def retire_local_receipts(conn, session_ids, *, by_owner=False):
         return
     if by_owner:
         owner_keys = sorted({POLICY_PREFIX + local_lineage_owner(conn, sid) for sid in targets})
-        policies = [(key, row[0]) for key in owner_keys
+        policies = [(key, _policy_target(row[0])) for key in owner_keys
                     for row in [conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()] if row]
     else:
-        # Prefix scans (GLOB uses the key index), not one LIKE per id: a prune retires thousands.
-        policies = conn.execute('SELECT key,value FROM state_meta WHERE key GLOB ?', (POLICY_PREFIX + '*',))
-    gone = [key for key, value in policies if _policy_target(value) in targets]
+        # One covering-index scan of every receipt's target (``idx_state_meta_local_receipt``: no value is
+        # read), not one LIKE per id: a prune retires thousands. A malformed receipt names no target.
+        policies = conn.execute(f"SELECT key, {local_receipt_json_sql('$.entry.session_id')} "
+                                f'FROM state_meta WHERE {local_receipt_key_sql()}')
+    gone = [key for key, target in policies if target in targets]
     gone += [key for key, value in conn.execute('SELECT key,value FROM state_meta WHERE key GLOB ?',
                                                 (API_DECLARED_PREFIX + '*',)) if value in targets]
     gone += [API_BINDING_PREFIX + sid for sid in targets]
@@ -185,12 +189,14 @@ def moved_receipts(conn, target_ids=None):
     current target counts: an earlier ``/new`` segment that moved leaves the conversation the
     receipt guards local, and releasing it would strand that transcript. *target_ids* narrows the
     scan to the rows one repoint rewrote."""
+    # Served by ``idx_state_meta_local_receipt`` alone (target and route live in the index, so no receipt
+    # value is read): the SQL is hermes_state_common's shared spelling, not this module's.
     rows = conn.execute(
-        "SELECT substr(m.key, ?), s.id, s.source FROM state_meta m JOIN sessions s "
-        "ON s.id = CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.entry.session_id') END "
-        "WHERE m.key GLOB ? AND s.session_key IS NOT NULL "
-        "AND s.session_key IS NOT CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.route') END",
-        (len(POLICY_PREFIX) + 1, POLICY_PREFIX + '*')).fetchall()
+        'SELECT substr(m.key, ?), s.id, s.source FROM state_meta m JOIN sessions s '
+        f"ON s.id = {local_receipt_json_sql('$.entry.session_id', 'm.')} "
+        f"WHERE {local_receipt_key_sql('m.')} AND s.session_key IS NOT NULL "
+        f"AND s.session_key IS NOT {local_receipt_json_sql('$.route', 'm.')}",
+        (len(POLICY_PREFIX) + 1,)).fetchall()
     return {owner: (target, source) for owner, target, source in rows
             if target_ids is None or target in target_ids}
 
@@ -321,8 +327,9 @@ def local_lineage_index(conn):
     reset segment to ``(owner, lineage)`` for the row that represents the conversation. A delete
     of that row removes the whole lineage (``hermes_state_mutation_guards.delete_targets``)."""
     superseded, heads = set(), {}
-    rows = conn.execute("SELECT value FROM state_meta WHERE key GLOB ? AND json_valid(value) "
-                        "AND json_array_length(value, '$.lineage') > 1", (POLICY_PREFIX + '*',)).fetchall()
+    # ``idx_state_meta_local_lineage`` holds only the reset receipts: no other receipt's value is read.
+    rows = conn.execute(f'SELECT value FROM state_meta WHERE {local_receipt_key_sql()} '
+                        f'AND {local_receipt_long_lineage_sql()}').fetchall()
     for (raw,) in rows:
         receipt = json.loads(raw)
         owner, lineage = receipt.get('session_id'), receipt.get('lineage')

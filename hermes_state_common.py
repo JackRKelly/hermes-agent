@@ -781,8 +781,46 @@ CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
 # so the text must stay free of the words it reads as storage damage, lock contention or disk trouble.
 # Share the exact expression with retirement so SQLite can seek by session id.
 ROUTE_SESSION_SQL = _sql_json_extract("entry_json", "$.session_id")
+
+LOCAL_POLICY_PREFIX = 'gateway.local_policy.v1:'
+
+
+# The local creation receipts weigh tens of KB each (843 MB for 25k rows on the default store), and the
+# receipt scans (moved_receipts, boot recovery, the lineage listing) used to parse every value, reading
+# its overflow pages, on each call. These SQL fragments are the ONE spelling the partial indexes below and
+# those queries share: SQLite serves a query from an expression or partial index only when its text is
+# the index's, so a query must embed them verbatim and never re-spell them. The literal GLOB (never a
+# bound parameter) is what lets the planner prove a query's WHERE implies the partial index's.
+def local_receipt_key_sql(alias: str = '') -> str:
+    """The ``key GLOB`` term that selects the local creation receipts."""
+    return f"{alias}key GLOB '{LOCAL_POLICY_PREFIX}*'"
+
+
+def local_receipt_json_sql(path: str, alias: str = '') -> str:
+    """A receipt's JSON field; NULL for a malformed receipt (``json_extract`` raises on one, even behind
+    ``json_valid(...) AND``, so it sits in a CASE branch, which also keeps the index writes from failing)."""
+    return f"CASE WHEN json_valid({alias}value) THEN json_extract({alias}value, '{path}') END"
+
+
+def local_receipt_long_lineage_sql(alias: str = '') -> str:
+    """Whether a receipt's lineage holds more than one segment (a canonical reset happened)."""
+    return f"CASE WHEN json_valid({alias}value) THEN json_array_length({alias}value, '$.lineage') END > 1"
+
+
+# Covering indexes over the receipt keys (``key`` leads so the planner range-scans them instead of the
+# primary key, which would read every value): one holds the target and route a receipt names, the other
+# indexes only the receipts with a reset lineage, so the lineage listing reads those alone.
+LOCAL_RECEIPT_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS idx_state_meta_local_receipt ON state_meta(key,
+    ({local_receipt_json_sql('$.entry.session_id')}), ({local_receipt_json_sql('$.route')}))
+    WHERE {local_receipt_key_sql()};
+CREATE INDEX IF NOT EXISTS idx_state_meta_local_lineage ON state_meta(key)
+    WHERE {local_receipt_key_sql()} AND {local_receipt_long_lineage_sql()};
+"""
+
 DEFERRED_INDEX_SQL = f"""
 CREATE INDEX IF NOT EXISTS idx_gateway_routing_session ON gateway_routing({ROUTE_SESSION_SQL});
+{LOCAL_RECEIPT_INDEX_SQL}
 DROP TRIGGER IF EXISTS sessions_runtime_ledger_delete_guard;
 CREATE TRIGGER IF NOT EXISTS sessions_runtime_ledger_delete_guard
 BEFORE DELETE ON sessions
