@@ -63,6 +63,52 @@ def client(kanban_home):
 # GET /board on an empty DB
 # ---------------------------------------------------------------------------
 
+def test_command_machines(client, monkeypatch):
+    from hermes_cli import kanban_remote_commands as remote
+
+    machines = [dict(name=name, host="private", user="agent", max_running=4)
+                for name in ("new-mac", "pc", "studio-two")]
+    machines[1]["label"] = "Windows"
+    monkeypatch.setattr(remote, "_config", lambda: dict(
+        enabled=True, profiles=["builder"], prepare="helper", github_token_env="TEST_TOKEN", machines=machines))
+    with kbc.connect() as conn:
+        def attempt(title, events):
+            tid = kb.create_task(conn, title=title, assignee="builder")
+            run = kb.claim_task(conn, tid).current_run_id
+            for kind, data in events:
+                kb._append_event(conn, tid, kind, data, run_id=run)
+            return tid
+
+        receipt = "remote_commands"
+        attempt("local", [("worker_bound", {})])
+        attempt("pending", [("spawned", {})])
+        attempt("reserved", [(receipt, {"machine": "new-mac"})])
+        mac = attempt("mac", [(receipt, {"machine": "new-mac", "cwd": "private"})])
+        attempt("pc", [(receipt, {"machine": "new-mac"}), (receipt, {"machine": "pc", "cwd": "private"})])
+        attempt("fallback", [(receipt, {"machine": "studio-two", "cwd": "private"})])
+        tid = attempt("refused", [("remote_only", {}), (receipt, {"machine": "pc", "keeps_work": True,
+                                                                  "reason": "busy"}), ("worker_stopped", {})])
+        conn.commit()
+    api = "/api/plugins/kanban"
+    board = client.get(api + "/board").json()
+    cards = next(c["tasks"] for c in board["columns"] if c["name"] == "running")
+    assert {c["title"]: c["command_machine"] for c in cards} == {
+        "local": "Main Mac", "pending": None, "reserved": None, "mac": "New Mac",
+        "pc": "Windows", "fallback": "Studio Two", "refused": None}
+    assert "private" not in json.dumps(board)
+    assert client.get(api + "/tasks/" + tid).json()["runs"][0]["command_machine"] is None
+    caps = client.get(api + "/caps").json()
+    assert caps["machines"][1] == {"label": "New Mac", "running": 1, "limit": 4}
+    assert "private" not in json.dumps(caps["machines"])
+    with kbc.connect() as conn:
+        assert kb.request_review(conn, mac, summary="ready", reviewer="reviewer")
+        run = kb.claim_review_task(conn, mac).current_run_id
+        kb._append_event(conn, mac, receipt, {"machine": None, "reason": "local"}, run_id=run)
+        conn.commit()
+    runs = client.get(api + "/tasks/" + mac).json()["runs"]
+    assert [r["command_machine"] for r in runs] == ["New Mac", "Main Mac"]
+
+
 def test_board_empty(client):
     r = client.get("/api/plugins/kanban/board")
     assert r.status_code == 200

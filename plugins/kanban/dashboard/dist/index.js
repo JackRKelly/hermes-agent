@@ -1773,6 +1773,11 @@
           dialogProps: kanbanDialogs.dialogProps,
           dialogState: kanbanDialogs.dialogState,
         }),
+        caps && caps.machines && h("div", { className: "hermes-kanban-capacity",
+          title: "Host-wide slots in use, including reservations, as in hermes kanban caps show" },
+          caps.machines.map(function (m, index) {
+            return h("span", { key: index }, m.label, " ", h("strong", null, `${m.running}/${m.limit ?? "–"}`));
+          })),
         h(BoardColumns, {
           board: filteredBoard,
           boardMeta: boardList.find(function (item) { return item.slug === board; }) || null,
@@ -3602,6 +3607,13 @@
     return "";
   }
 
+  function MachineBadge({ run }) {
+    const machine = run.command_machine;
+    return h("span", { className: "hermes-kanban-machine",
+      title: machine ? `Commands on ${machine}` : "No confirmed command location" },
+      machine || (run.ended_at ? "Not placed" : "Starting"));
+  }
+
   function TaskCard(props) {
     const { t: i18n } = useI18n();
     const t = props.task;
@@ -3693,6 +3705,7 @@
             ),
             h("span", { className: "hermes-kanban-card-id",
                         title: `Task id: ${t.id}. Use this id with kanban_show, /kanban show, or hermes kanban show.` }, t.id),
+            t.status === "running" && h(MachineBadge, { run: t }),
             t.warnings && t.warnings.count > 0
               ? h("span", {
                   className: cn(
@@ -4741,6 +4754,7 @@
               r.ended_at ? (r.outcome || r.status || tx(t, "ended", "ended")) : tx(t, "active", "active")),
             h("span", { className: "hermes-kanban-run-profile" },
               r.profile ? `@${r.profile}` : tx(t, "noProfile", "(no profile)")),
+            h(MachineBadge, { run: r }),
             h("span", { className: "hermes-kanban-run-elapsed" }, fmtElapsed(r)),
             h("span", { className: "hermes-kanban-run-ago" },
               timeAgo ? timeAgo(r.started_at) : ""),
