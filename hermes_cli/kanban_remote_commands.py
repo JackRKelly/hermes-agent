@@ -2,6 +2,7 @@
 import json
 import logging
 from collections import Counter
+from fractions import Fraction
 from functools import lru_cache
 import math
 import os
@@ -70,12 +71,15 @@ def _machines(cfg, previous):
 
 
 def _free(machines, used):
-    # max keeps config order on ties. Count candidates to share the remaining time.
+    # Largest share of free places, so an empty one-place PC beats a busy eight-place Mac (by count
+    # the PC would wait until the Mac had 7 used). A full machine is never a candidate, which also
+    # keeps max_running 0 out of the division. max keeps config order on ties.
+    # Count candidates to share the remaining time.
     def room(m):
         return m['max_running'] - used.get(m['name'], 0)
 
     available = [m for m in machines if m.get('enabled', True) is True and m.get('host') and m.get('user') and room(m) > 0]
-    return max(available, key=room, default=None), len(available)
+    return max(available, key=lambda m: Fraction(room(m), m['max_running']), default=None), len(available)
 
 
 @lru_cache(maxsize=1)
@@ -95,6 +99,10 @@ class _Places:
         self.used, self.placed, self.remote = Counter(), Counter(), Counter()
         self.history, self.paused, self.success = {}, {}, {}
         self.waits, self.covered, self.loaded = {}, set(), False
+        # Per card/profile: (event id, created_at, refused run was remote_only) of the last placement event.
+        self.marks, self.edits, self.helper = {}, {}, None
+        folders = cfg.get('workspaces')
+        self.folders = None if folders is None else {os.path.normpath(os.path.expanduser(f)) for f in folders}
         # Set when a card waits or starts elsewhere: the only ticks worth a log line.
         self.noted = False
         self.total = self.main = 0
@@ -175,7 +183,7 @@ class _Places:
         return True
 
     def _load(self):
-        """Batch placement history, covered card IDs and wait starts in three queries.
+        """Batch placement history, covered card IDs, wait starts and edits in four queries.
 
         One query per card would make the tick's cost grow with the queue (it runs under the
         dispatch lock). Cards not covered fall back to `_previous`.
@@ -187,10 +195,21 @@ class _Places:
         ids = f"""(SELECT id FROM tasks WHERE status IN ('ready','review') AND assignee IN ({marks}))"""
         profiles = list(self.cfg['profiles'])
         raw = {}
-        for task, profile, payload, run in self.conn.execute(f"""SELECT e.task_id, r.profile, e.payload, e.run_id
+        for task, profile, payload, run, event, stamp, marked in self.conn.execute(f"""SELECT e.task_id, r.profile,
+                e.payload, e.run_id, e.id, e.created_at,
+                EXISTS(SELECT 1 FROM task_events m WHERE m.run_id=e.run_id AND m.kind='remote_only')
                 FROM task_events e JOIN task_runs r ON r.id=e.run_id
                 WHERE e.kind='remote_commands' AND e.task_id IN {ids} ORDER BY e.id""", profiles):
             raw[task, profile] = payload, run
+            self.marks[task, profile] = event, stamp, bool(marked)
+        for task, event in self.conn.execute(f"""SELECT task_id, max(id) FROM task_events
+                WHERE kind='edited' AND task_id IN {ids} GROUP BY task_id""", profiles):
+            self.edits[task] = event
+        try:
+            # ctime, not mtime: an install may copy the helper and keep its old mtime.
+            self.helper = os.stat(os.path.expanduser(self.cfg['prepare'])).st_ctime
+        except OSError:
+            self.helper = None
         self.covered = {r[0] for r in self.conn.execute(f'SELECT id FROM tasks WHERE id IN {ids}', profiles)}
         for (task, profile), (payload, run) in raw.items():
             self.history[task, profile] = json.loads(payload), run
@@ -218,14 +237,34 @@ class _Places:
         if row['assignee'] not in self.cfg['profiles']:
             return False
         try:
+            # Checked before the refusal so a card that can never be placed keeps its one try.
+            if self.folders is not None and (not row['workspace_path'] or os.path.dirname(
+                    os.path.normpath(os.path.expanduser(row['workspace_path']))) not in self.folders):
+                return False
             last, run = self._last(row['id'], row['assignee'])
-            # One failed try per card/profile until normal placement succeeds, not one per tick.
-            if run and (not last.get('machine') or last.get('reason')):
+            if run and self._refused((row['id'], row['assignee']), last):
                 return False
             machine, _ = self._choice(last, True)
             return machine is not None
         except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError):
             return False
+
+    def _refused(self, key, last):
+        """True while the last placement refusal still bars another remote_only start.
+
+        One failed remote_only try per card/profile, not one per tick. The refusal stops counting once
+        the card was edited or the helper changed, since either may now place it. A refusal in an
+        ordinary start never counts: the card went on to work, so its branch or PR moved.
+        """
+        if last.get('machine') and not last.get('reason'):
+            return False
+        info = self.marks.get(key)
+        if info is None:
+            return True
+        event, stamp, marked = info
+        if not marked or self.edits.get(key[0], 0) > event:
+            return False
+        return self.helper is None or self.helper <= stamp
 
     def _choice(self, last, marked):
         return _free([m for m in _machines(self.cfg, last) if not marked or m['name'] not in self.paused], self.used)
@@ -252,6 +291,10 @@ def remote_places(conn, board=None):
         if cfg.get('enabled') is not True or not isinstance(cfg['profiles'], list) or not isinstance(cfg['machines'], list):
             return None
         fields = [*cfg['profiles'], cfg['prepare'], cfg['github_token_env']]
+        if cfg.get('workspaces') is not None:
+            if not isinstance(cfg['workspaces'], list):
+                return None
+            fields.extend(cfg['workspaces'])
         timeout = cfg.get('prepare_timeout_seconds', 90)
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             return None
@@ -309,6 +352,7 @@ def _try_machines(conn, cfg, task, run, previous, deadline):
     """Return the final receipt or, without one, whether an ordinary start may proceed."""
     failures = {}
     while True:
+        # No machine: flags None = not this run's place, do not start; flags [] = no place.
         machine, flags, count = _reserve(conn, cfg, task, run, previous, failures)
         if not machine:
             if not failures or flags is None:

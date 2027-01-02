@@ -73,13 +73,14 @@ def test_all_refuse(board, fleet, monkeypatch, marked):
     assert bool(kb._latest_event(conn, one['task_id'], 'worker_stopped', one['run_id'])) is marked
 
 
-def test_most_room_then_card_veto(board, fleet, monkeypatch):
+def test_largest_share_then_card_veto(board, fleet, monkeypatch):
     conn, db, (one, two) = board
     fleet[1]['max_running'] = 3
-    assert remote.remote_places(conn).used == {'pc': 2}
+    # Equal shares (1 of 1 free on mac, 3 of 3 on pc): config order decides, so mac goes first.
+    assert remote.remote_places(conn).used == {'mac': 1, 'pc': 1}
     calls = _fake(monkeypatch, lambda *_: (3, 'local only'))
     assert remote._place(one, db)
-    assert [name for name, *_ in calls] == ['pc']
+    assert [name for name, *_ in calls] == ['mac']
     assert latest(conn, one) == {'machine': None, 'reason': 'local only'}
     fleet.pop()
     assert remote._place(two, db)

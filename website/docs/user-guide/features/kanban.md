@@ -1074,7 +1074,7 @@ Set `kanban.remote_commands.max_total` to a positive integer to limit agents acr
 
 Even without `max_total`, a returning card waits in its queue if the machine keeping its work is full. After 30 minutes, or immediately if the machine is disabled, normal preparation can recover the work locally. A machine error, timeout or exit 5 pauses conditional starts there for ten minutes or until a successful placement. Ordinary starts still try it. Exit 3 concerns the card and does not pause the machine.
 
-With `kanban.remote_commands` enabled, Hermes first tries the usable machine with the most free places (`max_running` minus running reservations), breaking ties in configuration order. All attempts share `prepare_timeout_seconds` (default 90 seconds). Each attempt gets an equal share of the remaining time among machines still available. The `prepare` helper must keep its output free of secrets:
+With `kanban.remote_commands` enabled, Hermes first tries the usable machine with the largest share of free places (`max_running` minus running reservations, divided by `max_running`), breaking ties in configuration order. An empty one-place machine therefore takes the next card ahead of a partly used eight-place one. A full or disabled machine, or one with `max_running: 0`, is never tried. All attempts share `prepare_timeout_seconds` (default 90 seconds). Each attempt gets an equal share of the remaining time among machines still available. The `prepare` helper must keep its output free of secrets:
 
 - Exit `0` supplies a remote `cwd` and `env`.
 - Exit `3` means the card must stay local. Stop trying and record the first line of stderr.
@@ -1082,6 +1082,17 @@ With `kanban.remote_commands` enabled, Hermes first tries the usable machine wit
 - Retained work (`keeps_work`) goes only to its original machine with `--returning`. Exit `4` or another failure leaves the work there and stops the start. Exit `3` confirms local work instead.
 
 With `kanban.remote_commands` enabled, the dispatcher can mark a ready or review attempt `remote_only` during CPU pressure. It checks the profile, previous placement and available places, including starts awaiting placement. Only the worker runs the preparation helper. If preparation fails or there is no place, the card returns to its queue without a failure and waits for an ordinary start. Work retained remotely still needs its original machine. A later failure binding the prepared terminal can still fall back locally for work that isn't retained. The CPU log's `remote` count tracks conditional starts, not successful placements; check the run's latest `remote_commands` event for the result.
+
+A card whose last placement was refused does not start remote-only again until something could change the answer: the refused run was itself `remote_only`, the card has had no edit since, and the `prepare` helper file has not changed since (its change time, not its modified time, is compared with the refusal). A refusal in an ordinary start never blocks, because the card went on to work and its branch or PR has moved. Once the card is edited, or the helper changes, it gets exactly one more remote-only try; its next refusal blocks it again. There is no time-based expiry, so a card that fails for its own reason does not waste a start every time. If the helper file cannot be read, the refusal counts.
+
+Set `kanban.remote_commands.workspaces` to a list of folders to start remote-only only cards whose `workspace_path` sits directly inside one of them (`~` is expanded). A card with no path, or in any other folder, is skipped without spending its try and without an event. Unset, nothing is checked; a value that is not a list of non-empty strings turns remote places off, like the other invalid settings. Ordinary starts are unchanged. Like the rest of `remote_commands`, it is read from the default home's `config.yaml` on each tick:
+
+```yaml
+kanban:
+  remote_commands:
+    workspaces:
+      - ~/Code/Cybership/v2/.worktrees
+```
 
 Memory pressure applies independently. On macOS the dispatcher reads the kernel's `kern.memorystatus_vm_pressure_level` (1 normal, 2 warning, 4 critical), not free memory. Critical pressure stops new starts in every lane. Neither guard stops running cards.
 
