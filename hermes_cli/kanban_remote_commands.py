@@ -264,7 +264,8 @@ class _Places:
         event, stamp, marked = info
         if not marked or self.edits.get(key[0], 0) > event:
             return False
-        return self.helper is None or self.helper <= stamp
+        # Event stamps are whole seconds, so compare whole seconds: a tie keeps the refusal.
+        return self.helper is None or int(self.helper) <= stamp
 
     def _choice(self, last, marked):
         return _free([m for m in _machines(self.cfg, last) if not marked or m['name'] not in self.paused], self.used)

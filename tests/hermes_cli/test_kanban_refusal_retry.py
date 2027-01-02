@@ -2,10 +2,9 @@
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch, kanban_remote_commands as remote
-from tests.hermes_cli.test_kanban_places import fleet
 from tests.hermes_cli.test_kanban_urgent_lane import _card, _running, _tick
 
-pytest_plugins = ['tests.hermes_cli.test_kanban_urgent_lane']
+pytest_plugins = ['tests.hermes_cli.test_kanban_urgent_lane', 'tests.hermes_cli.test_kanban_places']
 
 
 def _refuse(conn, task, *, marked):
