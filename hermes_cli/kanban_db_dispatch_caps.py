@@ -516,8 +516,7 @@ def mark_remote_only(conn, claimed, required: bool, places) -> None:
         from hermes_cli import kanban_db as kb
         with kb.write_txn(conn):
             marker: dict[str, Any] = {'cause': 'capacity' if places.limit else 'cpu'}
-            if places.paused:
-                marker['paused'] = list(places.paused)
+            marker.update(places.marker(claimed.id, claimed.assignee))
             kb._append_event(conn, claimed.id, 'remote_only', marker, run_id=claimed.current_run_id)
 
 
