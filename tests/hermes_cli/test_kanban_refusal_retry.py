@@ -1,7 +1,11 @@
 """When a machine's refusal still bars a remote_only start, which folders may start, and which machine is chosen."""
+import os
+
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch, kanban_remote_commands as remote
+from tests.hermes_cli.test_kanban_places import _prepare
+from tests.hermes_cli.test_kanban_remote_commands import _sweep
 from tests.hermes_cli.test_kanban_urgent_lane import _card, _running, _tick
 
 pytest_plugins = ['tests.hermes_cli.test_kanban_urgent_lane', 'tests.hermes_cli.test_kanban_places']
@@ -49,6 +53,31 @@ def test_remote_only_refusal_blocks_until_edit_or_new_helper(helper):
     assert _may_start(conn, task)
 
 
+def test_cloned_helper_allows_one_retry_even_with_old_mtime(helper, spawn_fn, spawns, monkeypatch):
+    conn, cfg = helper
+    _running(conn, 16, 'busy')
+    task = _card(conn, 'refused', 'builder')
+    _refuse(conn, task, marked=True)
+    # A cloned helper keeps the source mtime. Put the refusal strictly between the two times.
+    os.utime(cfg['prepare'], (1, 1))
+    changed = int(os.stat(cfg['prepare']).st_ctime)
+    conn.execute("UPDATE task_events SET created_at=? WHERE kind='remote_commands'", (changed - 1,))
+    _tick(conn, spawn_fn)
+    assert spawns == [task]
+    card = kb.get_task(conn, task)
+    assert card is not None and card.current_run_id is not None
+    run = card.current_run_id
+    assert not _prepare(conn, task, monkeypatch, 3)
+    _sweep(conn, dict(task_id=task, run_id=run), monkeypatch)
+    card = kb.get_task(conn, task)
+    assert card is not None and card.status == 'ready'
+    # Pin the next refusal to the helper's whole second, independent of test speed.
+    conn.execute("UPDATE task_events SET created_at=? WHERE kind='remote_commands' AND run_id=?", (changed, run))
+    _tick(conn, spawn_fn)
+    _tick(conn, spawn_fn)
+    assert spawns == [task]
+
+
 def test_unreadable_helper_keeps_the_refusal(fleet):
     conn, _ = fleet  # prepare='helper' does not exist
     task = _card(conn, 'refused', 'builder')
@@ -80,6 +109,8 @@ def test_workspaces_limit_remote_only_starts(helper, tmp_path, monkeypatch):
     cards = _paths(conn, inside=str(tmp_path / 'wt' / 'one'), home='~/wt/two', outside=str(tmp_path / 'other' / 'one'),
                    nested=str(tmp_path / 'wt' / 'a' / 'b'), none=None)
     assert all(_may_start(conn, t) for t in cards.values())  # unset: no check
+    cfg['workspaces'] = []
+    assert not any(_may_start(conn, t) for t in cards.values())
     cfg['workspaces'] = ['~/wt/']
     assert {name: _may_start(conn, t) for name, t in cards.items()} == dict(
         inside=True, home=True, outside=False, nested=False, none=False)
