@@ -98,14 +98,15 @@ def test_urgent_and_support_pass_cpu_hold(db, spawn_fn, spawns, monkeypatch, spi
 @pytest.mark.parametrize("pressure,idle,starts,cause", [
     ("critical", 16, 0, "memory"), ("elevated", 10, 0, "cpu"), ("ok", 15, 1, "cpu"),
 ])
-def test_tighter_guard_and_review_reservation(db, spawn_fn, spawns, monkeypatch, pressure, idle, starts, cause):
+def test_tighter_guard_and_cpu_start_by_priority(db, spawn_fn, spawns, monkeypatch, pressure, idle, starts, cause):
     monkeypatch.setattr(kbd, "_memory_pressure_level", lambda: pressure)
     monkeypatch.setattr(kbd, "count_running_tasks_other_boards", lambda board: 8)
-    _card(db, "routine", priority=10)
-    review = _card(db, "review", status="review")
+    routine = _card(db, "routine", priority=10)
+    _card(db, "review", status="review")
     result = _tick(db, spawn_fn, cpu_tick=CpuTick(POLICY, idle))
     assert result.held_limit == cause
-    assert spawns == [review][:starts]
+    # The CPU start goes by priority: the priority 10 card beats the review at 0 (no review reservation).
+    assert spawns == [routine][:starts]
 
 
 @pytest.mark.real_memory_guard
