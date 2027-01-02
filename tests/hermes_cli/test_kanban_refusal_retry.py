@@ -321,13 +321,18 @@ def test_start_timeout_checks_connection_and_retries_once(helper, spawn_fn, spaw
         params = dict(task_id=task, run_id=card.current_run_id, claim_lock=card.claim_lock)
         calls = Mock(side_effect=[subprocess.TimeoutExpired('helper', 45),
                                   subprocess.CompletedProcess([], 0 if reachable else 255)])
+        tokens = {'TEST_REMOTE_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'LC_HERMES_GH_TOKEN'}
         with monkeypatch.context() as patch:
+            for name in tokens:
+                patch.setenv(name, 'remote-only')
             patch.setattr(subprocess, 'run', calls)
             assert not remote.prepare_run(params, conn.execute('PRAGMA database_list').fetchone()[2])
         assert calls.call_count == 2
         probe = calls.call_args
         assert probe.args[0][0] == 'ssh' and probe.args[0][-2:] == ['u@h', 'true']
         assert 0 < probe.kwargs['timeout'] <= 5
+        # The helper never said whether this card may have a token.
+        assert probe.kwargs['env'] and not tokens & probe.kwargs['env'].keys()
         assert bool(remote.remote_places(conn).paused) is not reachable
         _sweep(conn, params, monkeypatch)
         conn.execute("UPDATE task_events SET created_at=created_at-601 WHERE kind='remote_commands'")

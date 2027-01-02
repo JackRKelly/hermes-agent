@@ -85,14 +85,25 @@ def _prepare(cfg, machine, task, run, deadline, flags):
             raise ValueError('invalid preparation')
         # Worker config reads see only the frozen profile. Carry the root setting's name, never its value.
         return dict(machine=machine['name'], host=machine['host'], user=machine['user'], cwd=cwd, env=env,
-                    github_token_env=cfg['github_token_env'], **({'keeps_work': True} if flags or data.get('keeps_work') is True else {}))
+                    github_token_env=cfg['github_token_env'], **_placement_options(data, flags))
     except subprocess.TimeoutExpired:
         # A slow checkout is not evidence that other cards cannot use this host.
-        target = dict(TERMINAL_SSH_USER=machine['user'], TERMINAL_SSH_HOST=machine['host'])
+        # The helper never answered, so this card may still have asked for no token.
+        target = dict(TERMINAL_SSH_USER=machine['user'], TERMINAL_SSH_HOST=machine['host'],
+                      TERMINAL_SSH_EXCLUDE_TOKEN=cfg['github_token_env'])
         down = not flags and not _reachable(target, timeout=5)
         return _Failure('prepare timed out', unavailable=down, retryable=True)
     except Exception:  # health: allow BLE001 -- never put raw helper output or exceptions on the board
         return _Failure('prepare failed')
+
+
+def _placement_options(data, flags):
+    options = {}
+    if flags or data.get('keeps_work') is True:
+        options['keeps_work'] = True
+    if data.get('github_token') is False:
+        options['github_token'] = False
+    return options
 
 
 def _previous(conn, task, profile):
@@ -623,9 +634,17 @@ def bind_remote(conn, context, policy):
         if remote['machine'] is None:
             return
         terminal = json.loads(policy['terminal_json'])
+        # Reservations and failed retries can hide an earlier opt-out in the latest receipt.
+        no_token = conn.execute("""SELECT 1 FROM task_events WHERE task_id=? AND kind='remote_commands'
+            AND json_type(payload, '$.github_token')='false' LIMIT 1""", (task,)).fetchone()
+        if no_token:
+            terminal.pop('TERMINAL_SSH_TOKEN_NAME', None)
+            terminal['TERMINAL_SSH_EXCLUDE_TOKEN'] = remote['github_token_env']
+        else:
+            terminal['TERMINAL_SSH_TOKEN_NAME'] = remote['github_token_env']
         terminal.update(TERMINAL_ENV='ssh', TERMINAL_SSH_HOST=remote['host'], TERMINAL_SSH_USER=remote['user'],
                         TERMINAL_CWD=remote['cwd'], TERMINAL_SSH_SYNC_FILES='false', TERMINAL_SSH_RUN=f'{task}:{run}',
-                        TERMINAL_SSH_EXPORTS=json.dumps(remote['env']), TERMINAL_SSH_TOKEN_NAME=remote['github_token_env'])
+                        TERMINAL_SSH_EXPORTS=json.dumps(remote['env']))
         policy['terminal_json'] = json.dumps(terminal)
     except Exception as exc:  # health: allow BLE001 -- only fall back if the board records it
         if remote.get('keeps_work'):
@@ -637,6 +656,7 @@ def bind_remote(conn, context, policy):
 
 
 def _reachable(terminal, *, timeout=15):
+    from tools.environments.ssh import excluded_token_names, token_free_env
     # Probe independently: a dead multiplexed connection may still be hanging on a command.
     target = f"{terminal['TERMINAL_SSH_USER']}@{terminal['TERMINAL_SSH_HOST']}"
     # SSH requires whole seconds; the subprocess still enforces the exact budget.
@@ -646,7 +666,7 @@ def _reachable(terminal, *, timeout=15):
     if terminal.get('TERMINAL_SSH_PORT', '22') != '22':
         cmd.extend(['-p', str(terminal['TERMINAL_SSH_PORT'])])
     try:
-        return subprocess.run([*cmd, target, 'true'],
+        return subprocess.run([*cmd, target, 'true'], env=token_free_env(excluded_token_names(terminal)),
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False

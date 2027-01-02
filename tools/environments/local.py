@@ -308,7 +308,7 @@ def _finalize_child_env(env: dict) -> dict:
     scope = get_terminal_scope() or {}
     if scope.get('TERMINAL_SSH_RUN'):
         # Only the SSH transport needs this credential, never a host command.
-        env.pop(scope['TERMINAL_SSH_TOKEN_NAME'], None)
+        env.pop(scope.get('TERMINAL_SSH_TOKEN_NAME') or scope['TERMINAL_SSH_EXCLUDE_TOKEN'], None)
         env.pop('LC_HERMES_GH_TOKEN', None)
     from agent.delegation_context import delegated_child_subprocess_env
     return delegated_child_subprocess_env(env)
