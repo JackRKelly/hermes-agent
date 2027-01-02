@@ -308,8 +308,17 @@ def test_work_in_another_profile_resets_refusal(helper):
     assert not _may_start(conn, task)
 
 
+def _timeout():
+    return subprocess.TimeoutExpired('helper', 45)
+
+
+def _connection_exit():
+    return subprocess.CompletedProcess([], remote.CONNECTION_EXIT, '', 'ssh failed')
+
+
 @pytest.mark.parametrize('reachable', [True, False])
-def test_start_timeout_checks_connection_and_retries_once(helper, spawn_fn, spawns, monkeypatch, reachable):
+@pytest.mark.parametrize('first', [_timeout, _connection_exit], ids=['timeout', 'connection_exit'])
+def test_start_timeout_checks_connection_and_retries_once(helper, spawn_fn, spawns, monkeypatch, reachable, first):
     conn, _ = helper
     _running(conn, 16, 'busy')
     task = _card(conn, 'slow', 'builder')
@@ -319,7 +328,7 @@ def test_start_timeout_checks_connection_and_retries_once(helper, spawn_fn, spaw
         card = kb.get_task(conn, task)
         assert card
         params = dict(task_id=task, run_id=card.current_run_id, claim_lock=card.claim_lock)
-        calls = Mock(side_effect=[subprocess.TimeoutExpired('helper', 45),
+        calls = Mock(side_effect=[first(),
                                   subprocess.CompletedProcess([], 0 if reachable else 255)])
         tokens = {'TEST_REMOTE_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'LC_HERMES_GH_TOKEN'}
         with monkeypatch.context() as patch:
