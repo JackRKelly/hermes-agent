@@ -377,17 +377,17 @@ class _KanbanDispatcher:
             for slug in self._board_slugs():
                 if attempted >= auto_decompose_per_tick or self.stopping():
                     break
-                if _pause.paused(slug):  # decomposing creates and launches cards: held with the board
-                    continue
                 # Pin the board via env for the call: the decomposer connects
                 # with no board kwarg (same pattern as the dashboard specify endpoint).
                 prev_env = os.environ.get("HERMES_KANBAN_BOARD")
                 try:
                     os.environ["HERMES_KANBAN_BOARD"] = slug
                     try:
-                        triage_ids = _decomp.list_triage_ids()
+                        # Decomposing creates and launches cards: held with the board. Read in here, so a board that
+                        # cannot be read costs only itself this step, never the other boards their tick.
+                        triage_ids = [] if _pause.paused(slug) else _decomp.list_triage_ids()
                     except Exception as exc:
-                        logger.debug("kanban auto-decompose: list_triage_ids failed on board %s (%s)", slug, exc)
+                        logger.debug("kanban auto-decompose: cannot read board %s (%s)", slug, exc)
                         triage_ids = []
                     for tid in triage_ids:
                         if attempted >= auto_decompose_per_tick or self.stopping():

@@ -4,6 +4,7 @@ Regression for the Dec 31 failures: cards kept starting on a paused queue (refil
 a tick that had already read its rows, a reviewer lost on a review card, a scheduled wake).
 """
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -474,3 +475,25 @@ def test_unreadable_pause_state_lets_the_jobs_run(db, home, monkeypatch):
 
     monkeypatch.setattr(kanban_pause, '_existing', broken)
     assert _due(home) == {'intake'}
+
+
+def test_the_gateway_loop_holds_decomposing_and_outlives_an_unreadable_board(db, home, monkeypatch):
+    """A board whose file is broken costs only itself: the healthy board still gets its tick."""
+    from hermes_cli import kanban_decompose
+    from tests.gateway.test_kanban_dispatcher_restart_stop import GO, _run_watcher
+
+    tid, listed, started, real = card(db), [], [], dispatch.dispatch_once
+    kb.create_board('broken', name='broken')
+    kb.kanban_db_path('broken').write_text('not sqlite')
+    monkeypatch.setattr(kanban_decompose, 'list_triage_ids',
+                        lambda: listed.append(os.environ['HERMES_KANBAN_BOARD']) or [])
+    monkeypatch.setattr(dispatch, 'dispatch_once', lambda conn, **kw: real(
+        conn, spawn_fn=lambda task, workspace: started.append(task.id), **kw))
+
+    run_slash('pause')
+    _run_watcher(monkeypatch, [GO])
+    assert (listed, started) == ([], [])
+
+    run_slash('resume')
+    _run_watcher(monkeypatch, [GO])
+    assert (listed, started) == (['default'], [tid])
