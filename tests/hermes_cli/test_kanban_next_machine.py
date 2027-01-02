@@ -154,3 +154,39 @@ def test_concurrent_retry_releases_first_slot(board, fleet, monkeypatch):
         finally:
             finish.set()
         assert future.result()
+
+
+def test_returning_failure_names_the_helper_line(board, fleet, monkeypatch):
+    conn, db, (one, _) = board
+    _fake(monkeypatch, lambda name, _: (5 if name == 'mac' else 0, 'disk'))
+    assert remote._place(one, db)
+    kb.block_task(conn, one['task_id'], reason='pause')
+    kb.unblock_task(conn, one['task_id'])
+    run = kb.claim_task(conn, one['task_id'])
+    retry = dict(one, run_id=run.current_run_id, claim_lock=run.claim_lock)
+    _fake(monkeypatch, lambda *_: (4, '  branch far behind dev\nmore\n'))
+    assert not remote._place(retry, db)
+    assert latest(conn, retry) == {'machine': 'pc', 'keeps_work': True, 'reason': 'prepare failed: branch far behind dev'}
+
+
+def _prepare_reason(fleet, monkeypatch, code, stderr, flags):
+    monkeypatch.setattr(subprocess, 'run', lambda argv, **_: subprocess.CompletedProcess(argv, code, '', stderr))
+    return remote._prepare(remote._config(), fleet[0], 't', 1, 1e12, list(flags)).reason
+
+
+@pytest.mark.parametrize('code,stderr,flags,expected', [
+    (4, 'x' * 300, ('--returning',), 'prepare failed: ' + 'x' * 240),
+    (4, '', ('--returning',), 'prepare failed'),
+    (1, 'Traceback (most recent call last):\n  File "/x/y.py"', ('--returning',), 'prepare failed'),
+    # The caller words a --no-place stop itself ("waiting for a place on <machine>").
+    (4, 'ignored', ('--returning', '--no-place'), 'prepare failed'),
+    # A first placement (no flags) keeps its plain reason.
+    (4, 'ignored', (), 'prepare failed'),
+])
+def test_returning_failure_reason(fleet, monkeypatch, code, stderr, flags, expected):
+    assert _prepare_reason(fleet, monkeypatch, code, stderr, flags) == expected
+
+
+def test_returning_failure_never_echoes_the_credential(fleet, monkeypatch):
+    monkeypatch.setenv('TEST_REMOTE_TOKEN', 'sekrit-value')
+    assert _prepare_reason(fleet, monkeypatch, 4, 'leaked sekrit-value here', ('--returning',)) == 'prepare failed'
