@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -19,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 # The ready helper answers fast or the card runs today's way.
 CHECK_TIMEOUT_S = 10
+_SLOT_LOCK = threading.Lock()
 
 
 def _limit(machine, profile):
@@ -94,14 +96,17 @@ def whole_agent_plan(policy):
         profile = context['profile']
         if not machine or 'cwd' not in receipt or receipt.get('agent') or not _limit(machine, profile):
             return None
-        if _count_all_boards(context, machine['name'], profile) >= _limit(machine, profile):
-            ready, reason = None, 'whole agents full'
-        else:
-            ready, reason = _ready(cfg.get('agent_ready'), machine['name'], profile)
-        if ready is None:
-            _record(context, receipt, {'agent_reason': reason})
-            return None
-        _record(context, receipt, {'agent': 'there'})
+        # One gateway process starts every run, so this lock makes count-then-record one step: two
+        # cards starting together cannot both take the last slot.
+        with _SLOT_LOCK:
+            if _count_all_boards(context, machine['name'], profile) >= _limit(machine, profile):
+                ready, reason = None, 'whole agents full'
+            else:
+                ready, reason = _ready(cfg.get('agent_ready'), machine['name'], profile)
+            if ready is None:
+                _record(context, receipt, {'agent_reason': reason})
+                return None
+            _record(context, receipt, {'agent': 'there'})
         return {**ready, **{k: receipt[k] for k in ('machine', 'host', 'user', 'cwd', 'env')}}
     except Exception:  # health: allow BLE001 -- the way that works today is the only fallback
         logger.exception('whole agent plan failed; running today\'s way')

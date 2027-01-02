@@ -145,6 +145,7 @@ class Desk:
         if name in ('memory', 'session_search'):
             return self._inline(name, args)
         import model_tools
+        logger.info('desk ran %s', name)
         return model_tools.handle_function_call(name, args, skip_pre_tool_call_hook=True,
                                                 skip_tool_request_middleware=True, **frame.get('kwargs', {}))
 
@@ -265,6 +266,8 @@ def execute_desk(frame, channel, plan):
     store = RuntimeSessionStore(rpc, scope, mw.outbox_dir(frame['home'], scope['execution_id']), adopted)
     from gateway.session_kanban import bind_worker_context
     bind_worker_context(frame)
+    from agent import shell_hooks
+    shell_hooks.FORCE_FAIL_CLOSED = True  # decision 8: a guard that cannot answer stops the action
     from gateway.session_policy import policy_scope, register_worker_hooks, restore_policy
     policy = restore_policy(frame['policy'])
     register_worker_hooks(policy)

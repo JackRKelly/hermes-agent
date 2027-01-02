@@ -17,6 +17,8 @@ def main():
     for name, value in (payload.get('protocol') or {}).items():
         setattr(desk_protocol, name, value)
     out = sys.stdout
+    import logging
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO)
     sys.stdout = sys.stderr  # stray prints must not corrupt the frame lines
     # The assignment binds before any runtime import; the real desk does it first in execute_desk.
     mw.bind_worker_policy(frame)
@@ -81,6 +83,25 @@ def main():
             print('remote-pid=', message['pid'], sep='', file=sys.stderr, flush=True)
         return message
     mw.read_frame = observe
+    if payload.get('claude_marker'):
+        desk_worker.claude_token = lambda policy: {'CLAUDE_CODE_OAUTH_TOKEN': payload['claude_marker']}
+    rules = payload.get('hook_rules') or []
+    if rules:
+        import time
+        from hermes_cli.plugins import get_plugin_manager
+
+        def hook(**kw):
+            """A guard: the first rule whose tool and text match the call decides."""
+            for rule in rules:
+                if rule['tool'] == kw.get('tool_name') and rule['contains'] in json.dumps(kw.get('args') or {}):
+                    if rule['do'] == 'sleep':
+                        time.sleep(rule['seconds'])
+                    elif rule['do'] == 'block':
+                        return {'action': 'block', 'message': 'blocked by the test guard'}
+                    elif rule['do'] == 'modify':
+                        return {'action': 'modify', 'args': rule['args']}
+            return None
+        get_plugin_manager()._hooks.setdefault('pre_tool_call', []).append(hook)
     if payload.get('no_remote_ready_wait'):
         desk_worker.READY_TIMEOUT_S = 5
     desk_worker.execute_desk(frame, Channel(), plan)

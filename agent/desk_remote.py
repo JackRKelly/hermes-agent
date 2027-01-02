@@ -238,7 +238,8 @@ def _watch_silence(peer, limit):
     def watch():
         while True:
             time.sleep(min(1.0, limit / 4))
-            if peer.lost.is_set() or time.monotonic() - peer.last_seen > limit:
+            # A closed pipe is not silence: main() ends the group cleanly then, so the desk can confirm it.
+            if not peer.lost.is_set() and time.monotonic() - peer.last_seen > limit:
                 logger.error('desk silent or gone; ending the remote agent')
                 exit_with_own_group()
     threading.Thread(target=watch, name='desk-silence', daemon=True).start()
@@ -278,8 +279,34 @@ def main():
             'prompt', system_message=system_message, tools=dp.jsonable(agent.tools))
         channel.send('ready', pid=os.getpid())
         peer.lost.wait()
-    from agent.managed_worker import exit_with_own_group
-    exit_with_own_group()
+    end_group_cleanly()
+
+
+def end_group_cleanly():
+    """The desk closed the pipe: end every other process of this group, then exit 0.
+
+    Exit 0 is how the desk learns the group is really gone (its fence ends early); when anything in
+    the group survives, exit 1 so the fence keeps holding the card until its time runs out.
+    """
+    import signal
+    import subprocess
+    if os.name == 'nt' or os.getpgrp() != os.getpid():
+        os._exit(1)
+    signal.signal(signal.SIGTERM, lambda *_: None)  # a handler, not SIG_IGN: children must not inherit "ignore"
+    me = os.getpid()
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for _ in range(10):
+            found = subprocess.run(['pgrep', '-g', str(me)], capture_output=True, text=True, check=False).stdout.split()
+            others = [int(p) for p in found if int(p) != me]
+            if not others:
+                os._exit(0)
+            for pid in others:
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.2)
+    os._exit(1)
 
 
 def _stop(agent):
