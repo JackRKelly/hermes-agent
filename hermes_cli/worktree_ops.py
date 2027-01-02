@@ -1180,10 +1180,21 @@ def _prune_candidates(worktrees_dir: Path, max_age_hours: int, now: float) -> li
     return candidates
 
 
+NOT_A_WORKTREE = "not-worktree"
+
+
+def is_worktree_root(path) -> bool:
+    """Whether *path* owns a ``.git`` file or folder. Without one, git run inside walks up and
+    answers for the enclosing checkout (every sibling tree as untracked), so the folder must
+    never be queried, archived or removed: it may hold the only copy of someone's work."""
+    return os.path.lexists(os.path.join(path, ".git"))
+
+
 def _classify_prune_candidates(repo_root: str, candidates: list) -> list:
     """Phase 2, parallel read-only classification -> ``[(entry, mtime, force, verdict, lock_state)]``.
 
-    verdict in ``dirty`` / ``unpushed`` / ``locked-live`` / ``reap`` / ``reap-keep-branch``. Each
+    verdict in ``dirty`` / ``unpushed`` / ``locked-live`` / ``reap`` / ``reap-keep-branch`` /
+    ``not-worktree`` (no ``.git`` of its own: no git is run in it). Each
     check is a read-only query on a distinct worktree (no repo-wide lock), so a bounded pool is
     safe; mutation stays serial. ``git cherry`` verdicts are memoized on disk.
     """
@@ -1203,6 +1214,8 @@ def _classify_prune_candidates(repo_root: str, candidates: list) -> list:
 
     def _classify(item):
         entry, mtime, force = item
+        if not is_worktree_root(entry):
+            return (entry, mtime, force, NOT_A_WORKTREE, None)
         # Never delete real work regardless of age: only clean, merged/pushed trees are reaped.
         if _worktree_is_dirty(str(entry), repo_root, timeout=5):
             return (entry, mtime, force, "dirty", None)
@@ -1249,7 +1262,8 @@ def _classify_prune_candidates(repo_root: str, candidates: list) -> list:
 
 
 # Preserving verdicts -> reason reported for trees past the stale-work cutoff.
-_PRESERVE_REASONS = {"dirty": "uncommitted changes", "unpushed": "unpushed commits"}
+_PRESERVE_REASONS = {"dirty": "uncommitted changes", "unpushed": "unpushed commits",
+                     NOT_A_WORKTREE: "no .git of its own; not a worktree"}
 
 
 def removal_blocked(path: str) -> Optional[tuple[str, str]]:

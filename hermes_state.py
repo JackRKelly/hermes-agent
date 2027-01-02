@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
 from hermes_state_common import (
     TITLE_SOURCE_DERIVED as _TITLE_SOURCE_DERIVED, TITLE_SOURCE_LLM as _TITLE_SOURCE_LLM,
     TITLE_SOURCE_USER as _TITLE_SOURCE_USER,
-    escape_like as _escape_like, _placeholders,
+    escape_like as _escape_like, meta_prefix_range, _placeholders,
     stat_db_file_identity as _stat_db_file_identity,
 )
 from hermes_state_holders import read_only_db_uri
@@ -1712,12 +1712,12 @@ class SessionDB(
 
     def list_meta_prefix(self, prefix: str) -> list[tuple[str, str]]:
         """``[(key, value), ...]`` for state_meta keys starting with the literal
-        ``prefix`` (LIKE wildcards escaped) — e.g. ``loop:<session_id>`` rows."""
+        ``prefix`` (wildcard characters literal) — e.g. ``loop:<session_id>`` rows. A key-range
+        read (index SEARCH), not LIKE: the idle timers call this every few seconds."""
         if not prefix:
             return []
-        rows = self._read_all(
-            "SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\'", (_escape_like(prefix) + "%",),
-        )
+        where, params = meta_prefix_range(prefix)
+        rows = self._read_all(f"SELECT key, value FROM state_meta WHERE {where}", params)
         return [(row[0], row[1]) for row in rows]
 
 

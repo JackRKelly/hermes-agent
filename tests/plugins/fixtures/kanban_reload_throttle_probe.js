@@ -1,104 +1,121 @@
-// Behavioral probe for the board's live-event reloads: extracts eventsNeedBoardReload()
-// and createReloadThrottle() from the shipped dashboard bundle (no build step: the bundle
-// IS the source) and drives them on a fake clock. Exits 0 and prints "PASS" when a
-// heartbeat-only batch does not reload, the first reload after a quiet spell fires within
-// 250 ms, a steady event stream reloads at most once per 3 s (trailing, never dropping the
-// last change), and cancel() drops a pending reload.
-// Run via: node kanban_reload_throttle_probe.js <path-to-bundle>
-const fs = require("fs");
-
-const src = fs.readFileSync(process.argv[2], "utf8");
-
-function extract(name) {
-  const start = src.indexOf(`function ${name}(`);
-  if (start === -1) { console.error(`${name} not found in bundle`); process.exit(1); }
-  const bodyStart = src.indexOf("{", src.indexOf(")", start));
-  let depth = 0, end = bodyStart;
-  for (; end < src.length; end++) {
-    if (src[end] === "{") depth++;
-    else if (src[end] === "}") { depth--; if (depth === 0) break; }
-  }
-  return src.slice(start, end + 1);
+// Drive the shipped IIFE through its socket and toolbar, counting SDK requests.
+const assert = require('node:assert/strict');
+const { mock } = require('node:test');
+mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 });
+const advance = ms => mock.timers.tick(ms);
+global.document = new EventTarget();
+function visibility(state) {
+  document.visibilityState = state;
+  document.dispatchEvent(new Event('visibilitychange'));
 }
-
-const names = ["eventsNeedBoardReload", "createReloadThrottle"];
-const mod = new Function(names.map(extract).join("\n") + `\nreturn { ${names.join(", ")} };`)();
-
-// Fake clock: timers fire in due order as time advances.
-let now = 100000;
-let seq = 0;
-let timers = [];
-const clock = {
-  now() { return now; },
-  setTimeout(fn, ms) { const id = ++seq; timers.push({ id, at: now + ms, fn }); return id; },
-  clearTimeout(id) { timers = timers.filter((t) => t.id !== id); },
+visibility('visible');
+let socket, page, refresh;
+global.WebSocket = class {
+  constructor() { socket = this; }
+  close() {}
 };
-function advance(ms) {
-  const end = now + ms;
-  for (;;) {
-    timers.sort((a, b) => a.at - b.at);
-    const next = timers[0];
-    if (!next || next.at > end) break;
-    timers.shift();
-    now = next.at;
-    next.fn();
+function send(...kinds) {
+  socket.onmessage({ data: JSON.stringify({ events: kinds.map(kind => ({ kind })) }) });
+}
+
+// Minimal SDK host: preserve state across the initial fetch and loaded render.
+const state = [], effects = [], cleanup = [];
+let slot = 0;
+const hooks = {
+  useState(initial) {
+    const i = slot++;
+    if (!(i in state)) state[i] = typeof initial === 'function' ? initial() : initial;
+    return [state[i], value => { state[i] = typeof value === 'function' ? value(state[i]) : value; }];
+  },
+  useRef(initial) { return hooks.useState({ current: initial })[0]; },
+  useMemo: fn => fn(),
+  useCallback(fn, deps) {
+    const i = slot++;
+    if (!state[i] || deps.some((v, j) => v !== state[i].deps[j])) state[i] = { fn, deps };
+    return state[i].fn;
+  },
+  useEffect(fn, deps) {
+    const i = slot++;
+    if (deps && state[i] && deps.every((v, j) => v === state[i][j])) return;
+    state[i] = deps;
+    effects.push(() => { cleanup[i]?.(); cleanup[i] = fn(); });
+  },
+};
+const reads = { board: 0, caps: 0 };
+global.location = new URL('http://localhost/kanban');
+global.window = Object.assign(new EventTarget(), {
+  location,
+  __HERMES_PLUGINS__: { register(_name, component) { page = component; } },
+  __HERMES_PLUGIN_SDK__: {
+    components: {}, utils: { cn: () => '' }, hooks,
+    React: { ...hooks, Component: class {}, createElement(type, props, ...children) {
+      if (props?.onRefresh) refresh = props.onRefresh;
+      return { type, children };
+    } },
+    buildWsUrl: async () => 'ws://localhost/events',
+    async fetchJSON(url) {
+      const endpoint = new URL(url, location).pathname.split('/').pop();
+      if (endpoint in reads) reads[endpoint]++;
+      return { columns: [], boards: [] };
+    },
+  },
+});
+require(require('node:path').resolve(process.argv[2]));
+
+async function run() {
+  for (let render = 0; render < 2; render++) {
+    slot = 0;
+    page().children.at(-1).type();
+    effects.splice(0).forEach(effect => effect());
+    await new Promise(resolve => setImmediate(resolve));
   }
-  now = end;
+  assert.deepEqual(reads, { board: 1, caps: 1 });
+  send('heartbeat', 'heartbeat');
+  advance(500);
+  assert.equal(reads.board, 1);
+  send('heartbeat', 'commented');
+  advance(249);
+  assert.equal(reads.board, 1);
+  advance(1);
+  assert.equal(reads.board, 2);
+
+  for (let i = 0; i < 49; i++) { send('commented'); advance(200); }
+  assert.equal(reads.board, 2, 'early live reload');
+  refresh();
+  assert.equal(reads.board, 3, 'manual refresh must bypass throttle');
+  send('status_changed');
+  advance(200);
+  assert.equal(reads.board, 4, 'missing trailing reload');
+
+  send('commented'); // already scheduled when the page hides
+  visibility('hidden');
+  for (let i = 0; i < 70; i++) { send('commented'); advance(1000); }
+  assert.deepEqual(reads, { board: 4, caps: 1 }, 'background reads');
+  visibility('visible');
+  assert.deepEqual(reads, { board: 5, caps: 2 });
+  visibility('hidden');
+  send('heartbeat');
+  visibility('visible');
+  advance(10000);
+  assert.deepEqual(reads, { board: 5, caps: 2 }, 'duplicate catch-up');
+  send('commented');
+  advance(250);
+  assert.equal(reads.board, 6, 'slow reload after quiet');
+  advance(19750);
+  assert.equal(reads.caps, 3, 'caps polling did not resume');
+  visibility('hidden'); // no visible timer pending for this batch
+  send('commented');
+  advance(1000);
+  assert.equal(reads.board, 6);
+  visibility('visible');
+  assert.deepEqual(reads, { board: 7, caps: 3 }, 'hidden-only event missed');
+  send('commented');
+  visibility('hidden');
+  advance(30000);
+  cleanup.forEach(fn => fn?.());
+  visibility('visible');
+  advance(30000);
+  assert.deepEqual(reads, { board: 7, caps: 3 }, 'reload after unmount');
+  console.log('PASS');
 }
-
-const failures = [];
-function check(cond, msg) { if (!cond) failures.push(msg); }
-
-// 1. Heartbeats alone never reload; any other kind in the batch does.
-check(!mod.eventsNeedBoardReload([{ kind: "heartbeat" }, { kind: "heartbeat" }]), "heartbeat-only batch reloads");
-check(mod.eventsNeedBoardReload([{ kind: "heartbeat" }, { kind: "status_changed" }]), "mixed batch does not reload");
-check(mod.eventsNeedBoardReload([{ kind: "commented" }]), "comment batch does not reload");
-
-// 2. First reload after quiet: <= 250 ms.
-const loads = [];
-const throttle = mod.createReloadThrottle(clock, 250, 3000);
-const load = () => loads.push(now);
-throttle.schedule(load);
-advance(249);
-check(loads.length === 0, "reload fired before the 250 ms quiet delay");
-advance(1);
-check(loads.length === 1, `first reload did not fire at 250 ms (loads=${loads.length})`);
-
-// 3. Steady stream: one event every 200 ms for 12 s => at most one load per 3 s.
-const streamStart = now;
-for (let t = 0; t < 12000; t += 200) { throttle.schedule(load); advance(200); }
-advance(3000);  // let the trailing reload land
-const streamLoads = loads.filter((at) => at > streamStart);
-for (let i = 1; i < loads.length; i++) {
-  check(loads[i] - loads[i - 1] >= 3000, `two reloads ${loads[i] - loads[i - 1]} ms apart`);
-}
-check(streamLoads.length >= 4 && streamLoads.length <= 5, `stream produced ${streamLoads.length} reloads in 12 s`);
-check(loads[loads.length - 1] >= streamStart + 12000 - 200, "the last change in the stream was dropped");
-
-// 4. After a quiet spell longer than the interval, the next reload is fast again.
-advance(10000);
-const before = loads.length;
-throttle.schedule(load);
-advance(250);
-check(loads.length === before + 1, "reload after a quiet spell was not fast");
-
-// 5. The newest load function wins (filters changed while a reload was pending).
-const seen = [];
-throttle.schedule(() => seen.push("old"));
-throttle.schedule(() => seen.push("new"));
-advance(3000);
-check(seen.join(",") === "new", `pending reload ran ${seen.join(",")}`);
-
-// 6. cancel() drops a pending reload.
-const afterCancel = loads.length;
-advance(10000);
-throttle.schedule(load);
-throttle.cancel();
-advance(5000);
-check(loads.length === afterCancel, "cancelled reload still fired");
-
-if (failures.length) {
-  console.log("FAIL\n" + failures.join("\n"));
-  process.exit(1);
-}
-console.log("PASS");
+run().finally(() => mock.timers.reset());

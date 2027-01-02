@@ -25,6 +25,7 @@ def adoptable_sessions(path) -> list[dict]:
     offered again, which makes a second run a no-op."""
     from hermes_state import SessionDB
     from gateway.owner_identity import host_owner_subject
+    from hermes_state_common import meta_prefix_range
     from hermes_state_local import POLICY_PREFIX
     from hermes_state_local_migration import LEGACY_LOCAL_SOURCES, LEGACY_PREFIX, not_client_labels, validate_legacy_row
     from hermes_state_runtime import RuntimeStoreError
@@ -41,8 +42,11 @@ def adoptable_sessions(path) -> list[dict]:
                 f" OR (source NOT IN ({','.join('?' * len(refused))}) AND ifnull(session_key,'')=''"
                 " AND ifnull(chat_id,'')='' AND ifnull(origin_json,'')='') ORDER BY started_at, id",
                 local + refused)]
+            (policy_where, policy_params), (legacy_where, legacy_params) = (
+                meta_prefix_range(POLICY_PREFIX), meta_prefix_range(LEGACY_PREFIX))
             bound = {row[0] for row in conn.execute(
-                'SELECT key FROM state_meta WHERE key LIKE ? OR key LIKE ?', (POLICY_PREFIX + '%', LEGACY_PREFIX + '%'))}
+                f'SELECT key FROM state_meta WHERE ({policy_where}) OR ({legacy_where})',
+                policy_params + legacy_params)}
         found, seen = [], set()
         for sid in ids:
             tip_id = db.get_compression_tip(sid) or sid
