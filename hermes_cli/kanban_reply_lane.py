@@ -31,6 +31,29 @@ def conversation(row):
     return thread.removeprefix('msg:').removeprefix('slack-support:') if message else None
 
 
+def claim_exception(conn, task_id, assignee, lane, settings):
+    """Keep opted-in replies and approved sends moving during a profile wind-down."""
+    from hermes_cli.kanban_db_dispatch_caps import _fast_lane_rows_sql
+
+    if not settings:
+        return False
+    if lane == 'send':
+        return settings.approved_sends > 0
+    if not settings.reply_only or not settings.created_by or assignee not in DRAFT_ASSIGNEES:
+        return False
+    if lane == 'reply':
+        return True
+    # A full run can come through any lane. Don't extend the exception to later
+    # runs (e.g. an approval) or trust a copied header on a worker-created card.
+    previous = kb.latest_run(conn, task_id)
+    if not previous or previous.outcome != 'reply_handoff':
+        return False
+    row = conn.execute(
+        f"SELECT t.* FROM tasks t WHERE t.id=? AND t.assignee=? AND {_fast_lane_rows_sql(settings)}",
+        (task_id, assignee, *settings.created_by)).fetchone()
+    return bool(row and conversation(row))
+
+
 def eligible_rows(conn, settings, trusted):
     """No second fast claim, including after approval; never resume a human park."""
     return conn.execute(

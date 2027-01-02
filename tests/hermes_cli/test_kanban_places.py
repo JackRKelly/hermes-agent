@@ -256,3 +256,20 @@ def test_log_only_on_change(fleet, spawn_fn, caplog, hold):
             assert f"total {count}/{cfg['max_total']}" in lines[-1]
             if count == 1:
                 _running(conn, 1, 'other')
+
+
+@pytest.mark.parametrize('busy', [7, 16])
+def test_cpu_hold_order_and_one_place(fleet, spawn_fn, spawns, busy):
+    """In a CPU hold the one ordinary start goes to the top card; one free place takes one card.
+
+    ``busy=16`` is the full main Mac: the remote_only start must still happen.
+    """
+    conn, _ = fleet
+    _running(conn, busy, 'busy')
+    top = _card(conn, 'top', priority=9999)
+    _card(conn, 'review', 'reviewer', priority=9050, status='review')
+    builders = [_card(conn, str(i), 'builder', priority=3 - i) for i in range(3)]
+    _tick(conn, spawn_fn, cpu_tick=CpuTick(POLICY, busy + 10))
+    assert builders[0] in spawns and len(spawns) == (2 if busy == 7 else 1)
+    assert kb._latest_event(conn, builders[0], 'remote_only')
+    assert (top in spawns) == (busy == 7)
