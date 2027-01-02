@@ -289,18 +289,8 @@ def reap_worker_zombies() -> list[int]:
 
 
 def _pid_alive(pid: Optional[int]) -> bool:
-    """Return True if ``pid`` is still running on this host.
-
-    Uses ``gateway.status._pid_exists`` (OpenProcess on Windows, ``os.kill(pid, 0)``
-    on POSIX). **DO NOT** call ``os.kill(pid, 0)`` directly on Windows — there
-    ``sig=0`` is ``CTRL_C_EVENT`` broadcast to the console group, potentially
-    killing unrelated processes.
-
-    Zombies (exited, not yet reaped) still pass the existence check, so a
-    worker would look "alive" forever between exit and reap. Linux: peek at
-    ``/proc/<pid>/status`` and treat ``State: Z`` as dead; macOS: ask ``ps``
-    for the BSD ``stat`` field and treat ``Z`` as dead.
-    """
+    """Reject missing and zombie workers. Use the gateway probe because
+    ``os.kill(pid, 0)`` can broadcast CTRL_C_EVENT on Windows."""
     if not pid or pid <= 0:
         return False
     from gateway.status import _pid_exists
@@ -319,23 +309,32 @@ def _pid_alive(pid: Optional[int]) -> bool:
             # proc entry gone → already reaped; treat as dead.
             pass
     elif sys.platform == "darwin":
-        try:
-            proc = subprocess.run(
-                ["ps", "-o", "stat=", "-p", str(int(pid))],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True, encoding='utf-8', errors='replace',
-                timeout=1,
-                check=False,
-            )
-            if proc.returncode != 0:
-                return False
-            if "Z" in (proc.stdout or "").strip():
-                return False
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            # If the secondary probe fails, keep the kill(0) answer.
-            pass
+        return _darwin_pid_alive(int(pid))
     return True
+
+
+def _darwin_pid_alive(pid: int) -> bool:
+    # The submitter watch runs every second. Keep the second probe (the gateway
+    # can fall back to existence alone) but don't fork ps on every tick.
+    try:
+        from psutil import STATUS_ZOMBIE, Error, NoSuchProcess, Process
+    except ImportError:
+        pass
+    else:
+        try:
+            return Process(pid).status() != STATUS_ZOMBIE
+        except NoSuchProcess:
+            return False
+        except (Error, OSError, AttributeError):
+            pass
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding='utf-8', errors='replace', timeout=1, check=False,
+        )
+        return proc.returncode == 0 and "Z" not in (proc.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        return True  # Keep the positive existence answer if neither status probe works.
 
 
 # ``worker_started_at`` value for a spawn whose fingerprint could not be captured. Distinct from the
@@ -1756,15 +1755,9 @@ def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
     return bool(to) and "from" in data and data["from"] != to
 
 
-def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
-    """``hermes_cli.profiles.profile_exists``, or ``None`` when it cannot be
-    imported (local import avoids a cycle; callers fall back to trusting the
-    assignee).
-
-    When ``kanban.dispatch_profiles`` is set (#110995) the returned predicate
-    additionally requires the assignee to be listed, fail-closed — so a card
-    assigned to ``default`` is only claimable by homes that opted into it.
-    Foreign assignees land in the existing ``skipped_nonspawnable`` bucket.
+def _profile_exists_fn(*, lane_exception: Optional[Callable[[], bool]] = None) -> Optional[Callable[[str], bool]]:
+    """If profiles cannot be imported, return ``None`` so callers trust the assignee.
+    Only a miss on a nonempty list needs the extra lane provenance queries.
     """
     try:
         from hermes_cli.profiles import normalize_profile_name, profile_exists
@@ -1779,7 +1772,9 @@ def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
             canon = normalize_profile_name(name)
         except ValueError:
             return False
-        return canon in allowlist and bool(profile_exists(name))
+        if canon not in allowlist and not (allowlist and lane_exception and lane_exception()):
+            return False
+        return bool(profile_exists(name))
 
     return _gated
 
@@ -1787,15 +1782,13 @@ def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
 def _dispatch_profile_allowlist(normalize_profile_name) -> Optional[frozenset]:
     """Per-home claim allowlist ``kanban.dispatch_profiles`` (#110995).
 
-    On a shared board (one ``kanban.db`` mounted across several Hermes homes),
-    every home's ``profile_exists`` returns True for ``default`` — the root
-    profile every home has — so a card assigned to ``default`` is claimable by
-    every home's dispatcher. A home opts out of foreign claims by declaring
-    which assignees it may claim::
+    Every home has ``default``. To avoid foreign claims on a shared board, list assignees::
 
         kanban:
           dispatch_profiles: ["sage", "researcher"]   # or "sage,researcher"
 
+    With at least one valid name, enabled fast lanes may also claim reserved replies,
+    their full run after handoff and approved sends for existing local profiles.
     Returns ``None`` only when the key is absent from the user config (upstream
     behavior: any existing profile is claimable). A present value is
     fail-closed: an empty list, ``null`` or a bare ``dispatch_profiles:`` claims
@@ -1823,11 +1816,16 @@ def _dispatch_profile_allowlist(normalize_profile_name) -> Optional[frozenset]:
             "claims no cards; omit the key to allow any existing profile"
         )
         return frozenset()
-    names = [str(n) for n in raw] if isinstance(raw, (list, tuple)) else str(raw).split(",")
+    from hermes_cli.profiles import validate_profile_name
+    names = raw.split(",") if isinstance(raw, str) else raw
+    if not isinstance(names, (list, tuple)):
+        return frozenset()
     allowed = set()
     for n in names:
         try:
-            allowed.add(normalize_profile_name(n))
+            name = normalize_profile_name(n)
+            validate_profile_name(name)
+            allowed.add(name)
         except ValueError:
             continue
     return frozenset(allowed)
@@ -2144,6 +2142,7 @@ def _dispatch_lane_task(
     per_profile_running: dict[str, int],
     disk: Optional[_kbdg.DiskSnapshot] = None,
     soft_hold_ok: bool = False,
+    fast_lane: Optional[_kbcaps.FastLaneSettings] = None,
     claims_stopped: Optional[Callable[[], bool]] = None,
     remote_only: bool = False, places=None,
 ) -> bool:
@@ -2158,8 +2157,8 @@ def _dispatch_lane_task(
     # Only the reserved lane can request a bounded first draft claim.
     reply = lane == 'reply'
     from hermes_cli import kanban_reply_lane
-    # Control-plane assignees without a profile would loop ready -> crash -> ready.
-    profile_exists = _profile_exists_fn()
+    profile_exists = _profile_exists_fn(lane_exception=lambda: kanban_reply_lane.claim_exception(
+        conn, task_id, assignee, lane, fast_lane))
     if profile_exists is not None and not profile_exists(assignee):
         result.skipped_nonspawnable.append(task_id)
         # Show why the card stays ready (#122422). Missing profiles don't expire, so repeat
@@ -2411,7 +2410,7 @@ def _dispatch_once_locked(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running, disk=disk,
-        claims_stopped=claims_stopped, places=places,
+        claims_stopped=claims_stopped, fast_lane=fast_lane, places=places,
     )
     host, total = _kbcaps.placement_caps(places, max_in_progress, per_profile_running)
     fast = _kbcaps.run_fast_lane(conn, result, fast_lane, lane_kwargs, max_spawn, host)
