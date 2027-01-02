@@ -1096,6 +1096,23 @@ Each `kanban.remote_commands.machines` entry can also limit individual profiles:
 
 Both limits must have room, including for returning cards. Zero excludes that profile. Unlisted profiles, or all profiles when the map is omitted, use only the machine total. Use nonempty profile names and nonnegative integers; an invalid map disables remote placement. `hermes kanban caps` shows the split, for example `windows-pc 4/6 (reviewer 3/3, builder 1/3)`.
 
+**Whole agent on the other machine (off by default).** A placed card normally runs only its commands on the other machine; the worker, the model loop and Claude stay on the main Mac. To move the whole agent, list the profile under `whole_agents` on the machine and name a ready helper:
+
+```yaml
+kanban:
+  remote_commands:
+    agent_ready: ~/.hermes/scripts/agent-ready
+    machines:
+      - name: new-mac
+        whole_agents: {crew-pilot-claude-reviewer: 1}   # profile -> how many may run there at once
+```
+
+Both keys are read at every start, so removing `whole_agents` (or setting a count to 0) needs no restart and running cards finish. It applies only after the normal placement succeeded and while fewer whole agents of that profile run on that machine. Hermes then runs `<agent_ready> check --machine NAME --profile PROFILE` (10 s limit). Exit 0 with `{"ok": true, "python": "/abs/python", "repo": "/abs/repo", "home": "/abs/home"}` means go. Anything else, including no helper, a timeout or bad JSON, runs the card as before (agent here, commands there) and records the reason as `agent_reason` on the run's `remote_commands` event. A run that went there carries `"agent": "there"` on that event.
+
+The gateway starts a small **desk** process (`agent.desk_worker`) where it starts `agent.managed_worker`; the desk starts `python -m agent.managed_worker --remote-agent` on the other machine over SSH. The model loop, `terminal`, `process_manage`, file tools, `execute_code` and `vision_analyze` run there. Every `kanban_*` and `action_item_*` tool, `notify_jack`, `memory`, `session_search`, skill tools, all hooks and middleware, session history and the system prompt stay on the main Mac, and the other machine never opens `kanban.db` or `state.db`. Any other tool (for example `delegate_task`, browser tools) is refused by name. A hook runs at the desk before each action, and no answer, a broken answer or a lost link means the action does not run, even for a hook with `fail_closed: false`. The only secret sent is `HERMES_REMOTE_CLAUDE_TOKEN` from the profile's private settings, through the SSH pipe, as `CLAUDE_CODE_OAUTH_TOKEN` in the Claude process only. The read-only GitHub token is not sent: `gh` and pushes are hook-routed to the main Mac (`_run_on_main_mac`).
+
+If the link drops, SSH gives up after 5 minutes, and the worker there ends itself and its process group after 6 minutes without a sign from the desk. The same card does not start again until the old worker is confirmed gone or 7 minutes have passed since the desk's last sign. Commands that the terminal tool starts in their own session are not in that group, as for today's worker. A Hermes restart is needed once to load this.
+
 With `kanban.remote_commands` enabled, the dispatcher can mark a ready or review attempt `remote_only` during CPU pressure. It checks the profile, previous placement and available places, including starts awaiting placement. Only the worker runs the preparation helper. If preparation fails or there is no place, the card returns to its queue without a failure. Work retained remotely still needs its original machine. A later failure binding the prepared terminal can still fall back locally for work that isn't retained. The CPU log's `remote` count tracks conditional starts, not successful placements; check the run's latest `remote_commands` event for the result.
 
 A refusal during an ordinary start never blocks a later remote-only start. A `remote_only` receipt lists enabled machines it couldn't ask under `untried`, including when the shared time ran out. Losing a place to another start before the helper is asked keeps every enabled machine under `untried`. A machine that timed out, or whose helper exited 5 (broken connection, paused for 10 minutes), gets one more try (`retry_timeouts`) once it is no longer paused, including work retained on that machine. A second timeout or exit 5 counts as a refusal. Exit 6 is a refusal at once. Both lists respect pauses and available places for the profile.
