@@ -137,7 +137,11 @@ zero outside a kanban task (footprint ladder rung 3).
   atomically claims, and spawns assigned profiles. Runs **inside the gateway** by default
   (`kanban.dispatch_in_gateway: true`). Standalone: `plugins/kanban/systemd/hermes-kanban-dispatcher.service`.
 - **New card worktrees are cloned, not checked out** (`hermes_cli/kanban_worktree_clone.py`, called
-  from `kanban_db_workspace._add_worktree`). A clean reference worktree lives at
+  from `kanban_db_workspace._add_worktree`). Clone and seed run in a bounded stdlib child with
+  the caller's Git environment so per-file work never waits for the gateway's Python lock.
+  Share within 1,000 changed paths of the marker; otherwise refresh to the configured base
+  (default HEAD) only for cards within 1,000 paths of it. Old branches outside both limits
+  use normal checkout without scanning or moving the reference. A clean reference lives at
   `<git-common-dir>/hermes-reference/tree` (detached, no card ever works in it; `ready` marker =
   its commit; `lock` = flock, cards shared, refresh exclusive). Each top-level entry of it (it
   holds only tracked files) is APFS `clonefile`d once, directories whole, into
@@ -152,8 +156,8 @@ zero outside a kanban task (footprint ladder rung 3).
   via `is_reference_path`. The assistant disk janitor does list it (it is a linked worktree) but
   skips any tree holding `.keep-full-checkout`, which the reference carries (untracked, so it never
   reaches a card); without it the janitor's sparse-checkout would fail the clean check. A builder
-  killed mid-copy leaves a `staging/<name>` tree plus a `<name>.lock` the kernel released; the next
-  clone reaps such trees (a live builder holds its lock). Never point a card, a sweeper or an
+  killed mid-copy leaves a `staging/<name>` tree plus a `<name>.lock` the kernel released; the caller before
+  fallback or the next clone reaps such trees (a live builder holds its lock). Never point a card, a sweeper or an
   editor at the reference.
 - **Plugin assets:** `plugins/kanban/dashboard/` (web UI) + systemd unit. `kanban_db.connect` is its
   own connection helper — do not alias it to `projects_db.connect` (a path-proximity generator did).

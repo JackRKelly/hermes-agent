@@ -5,6 +5,10 @@ On APFS a file can share its data blocks with another file (``clonefile(2)``), s
 is made by cloning the top-level entries of one clean reference worktree (it holds only tracked
 files) and letting Git move only the difference between the reference commit and the card's commit.
 
+The gateway supplies the hardened Git environment to an isolated interpreter for both cloning
+and seeding: per-file stats and ls-files parsing must not compete for its Python lock. Share
+within 1,000 changed files, otherwise refresh only to the repository base for cards near it.
+
 Layout, all inside the repository's common git dir (so ``.worktrees/`` sweepers never see it):
 
     <common>/hermes-reference/tree      the reference worktree (detached HEAD, no card works here)
@@ -39,9 +43,8 @@ from hermes_cli import git_index_restat as git_restat
 logger = logging.getLogger(__name__)
 
 REFERENCE_DIRNAME = "hermes-reference"
-# Past this many commits between the reference and a card's commit the diff Git must rewrite is no
-# longer small, so the reference is refreshed first (a refresh rewrites only that diff once).
-MAX_COMMITS_BEHIND = 200
+# Checkout cost follows changed paths, not the number of commits.
+MAX_CHANGED_FILES = 1000
 # Short: a card that cannot get the reference quickly falls back to a normal checkout.
 LOCK_WAIT_SECONDS = 10.0
 # Below ``kanban_db_workspace.WORKTREE_ADD_TIMEOUT`` so the fallback checkout still fits the claim.
@@ -294,15 +297,8 @@ def _reap_dead_staging(root: Path, refdir: Path, git: _Git) -> None:
             os.close(fd)
 
 
-def _prepare(root: Path, deadline_s: float = CLONE_DEADLINE_SECONDS) -> tuple[_Git, Path]:
-    """The git runner and the ``hermes-reference`` dir (created) of *root*'s repository."""
-    from hermes_cli._subprocess_compat import FILTER_DISCOVERY_FAILED, noninteractive_repo_git_env
-
-    if sys.platform != "darwin":
-        raise CloneUnavailable("not macOS/APFS")
-    env = noninteractive_repo_git_env(root)
-    if env is None:
-        raise CloneUnavailable(FILTER_DISCOVERY_FAILED)
+def _prepare(root: Path, env: dict, deadline_s: float = CLONE_DEADLINE_SECONDS) -> tuple[_Git, Path]:
+    """Use the environment already hardened by the gateway, never load its config here."""
     git = _Git(env, time.monotonic() + deadline_s)
     common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
     refdir = common / REFERENCE_DIRNAME
@@ -310,15 +306,16 @@ def _prepare(root: Path, deadline_s: float = CLONE_DEADLINE_SECONDS) -> tuple[_G
     return git, refdir
 
 
-def _behind(git: _Git, tree: Path, ref_commit: str, wanted: str) -> int:
-    """Commits between the reference and *wanted* in either direction (a missing object counts as far)."""
-    out = git(tree, "rev-list", "--left-right", "--count", f"{ref_commit}...{wanted}", check=False)
-    rc, _, counts = out.partition("\n")
-    return sum(int(n) for n in counts.split()) if rc == "0" else MAX_COMMITS_BEHIND + 1
+def _near(git: _Git, root: Path, left: str, right: str) -> bool:
+    """Count paths including renames as delete + add. Missing commits are never close."""
+    out = git(root, "diff-tree", "-r", "--name-only", "--no-renames", "-z", "--end-of-options",
+              left, right, "--", check=False)
+    rc, _, paths = out.partition("\n")
+    return rc == "0" and paths.count("\0") <= MAX_CHANGED_FILES
 
 
-def _refresh(git: _Git, refdir: Path, wanted: str) -> None:
-    """Move the reference to *wanted* in place, under the exclusive lock.
+def _refresh(git: _Git, refdir: Path, base: str, wanted: str) -> None:
+    """Move the reference to the base in place, under the exclusive lock.
 
     The marker goes first and returns last, so a crash or a failed step leaves a reference that
     :func:`_ready_commit` rejects; the next card falls back and :func:`seed_reference` rebuilds it.
@@ -327,11 +324,15 @@ def _refresh(git: _Git, refdir: Path, wanted: str) -> None:
     with _locked(refdir / "lock", exclusive=True) as got:
         if not got:
             raise CloneUnavailable("reference is in use; not refreshing now")
-        if _ready_commit(git, refdir) is not None and _behind(
-                git, tree, _read_marker(refdir) or "", wanted) <= MAX_COMMITS_BEHIND:
+        current = _ready_commit(git, refdir)
+        if current is None:
+            # An invalid marker (including a missing object) must not block reseeding.
+            _marker(refdir).unlink(missing_ok=True)
+            raise CloneUnavailable("reference missing, dirty or half-refreshed")
+        if _near(git, tree, current, wanted):
             return  # another card refreshed it while we waited
         _marker(refdir).unlink(missing_ok=True)
-        git(tree, "reset", "-q", "--hard", wanted)
+        git(tree, "reset", "-q", "--hard", base)
         git(tree, "clean", "-fdxq")
         if not _pristine(git, tree):
             raise CloneFailed("refreshed reference is not clean")
@@ -340,7 +341,7 @@ def _refresh(git: _Git, refdir: Path, wanted: str) -> None:
 
 
 def clone_from_reference(root: Path, target: Path, branch: str, branch_exists: bool,
-                         start: str = "HEAD") -> bool:
+                         start: str, env: dict) -> bool:
     """Create the linked worktree *target* for *branch* by cloning the reference -> True, or False
     when the caller must run a normal ``git worktree add`` (nothing is left behind either way).
 
@@ -354,7 +355,7 @@ def clone_from_reference(root: Path, target: Path, branch: str, branch_exists: b
     compared again after the copy.
     """
     try:
-        git, refdir = _prepare(root)
+        git, refdir = _prepare(root, env)
         _reap_dead_staging(root, refdir, git)  # first: a dead tree still holds its card's branch
         return _clone(git, root, refdir, target, branch, branch_exists, start)
     except CloneUnavailable as exc:
@@ -374,20 +375,25 @@ def _clone(git: _Git, root: Path, refdir: Path, target: Path, branch: str, branc
         raise CloneUnavailable("reference is on another volume")
     if os.path.lexists(target):
         raise CloneUnavailable("target path already exists")  # the normal path reports it, cheaply
-    wanted = git(root, "rev-parse", "--verify", branch if branch_exists else start).strip()
+    base = git(root, "rev-parse", "--verify", start).strip()
+    wanted = git(root, "rev-parse", "--verify", branch).strip() if branch_exists else base
     for attempt in range(2):
         with _locked(refdir / "lock", exclusive=False) as got:
             if not got:
                 raise CloneUnavailable("reference is being refreshed")
-            ref_commit = _ready_commit(git, refdir)
+            ref_commit = _read_marker(refdir)
             if ref_commit is None:
                 raise CloneUnavailable("reference missing, dirty or half-refreshed")
-            if _behind(git, tree, ref_commit, wanted) <= MAX_COMMITS_BEHIND:
+            if _near(git, root, ref_commit, wanted):
+                if _ready_commit(git, refdir) != ref_commit:
+                    raise CloneUnavailable("reference missing, dirty or half-refreshed")
                 _materialize(git, root, refdir, target, branch, branch_exists, ref_commit, wanted)
                 return True
         if attempt:
             break
-        _refresh(git, refdir, wanted)
+        if wanted != base and not _near(git, root, base, wanted):
+            raise CloneUnavailable("branch too far from reference and base")
+        _refresh(git, refdir, base, wanted)
     raise CloneUnavailable("reference still far behind after refresh")
 
 
@@ -413,17 +419,26 @@ def _materialize(git: _Git, root: Path, refdir: Path, target: Path, branch: str,
             raise
 
 
-def seed_reference(root: Path, source: Path) -> None:
-    """Make *source*, a card's just-created clean worktree, the reference when none is usable.
+def seed_reference(root: Path, source: Path, start: str, env: dict) -> None:
+    """Seed the base from a nearby clean card when no reference is usable.
 
     Cloning from it writes no data, so the first card of a repository pays its checkout once and the
     reference costs only a clone. Best effort: never raises, gives up at once if another process
     holds the lock.
     """
     try:
-        git, refdir = _prepare(root)
+        git, refdir = _prepare(root, env)
         with _locked(refdir / "lock", exclusive=True, wait=0.0) as got:
-            if not got or _ready_commit(git, refdir) is not None:
+            if not got:
+                return
+            source_commit = git(source, "rev-parse", "HEAD").strip()
+            marked = _read_marker(refdir)
+            if marked and not _near(git, root, marked, source_commit):
+                return  # old branch: avoid even status and ls-files on the reference
+            if _ready_commit(git, refdir) is not None:
+                return
+            commit = git(root, "rev-parse", "--verify", start).strip()
+            if source_commit != commit and not _near(git, root, commit, source_commit):
                 return
             _marker(refdir).unlink(missing_ok=True)
             _reap_dead_staging(root, refdir, git)
@@ -431,7 +446,6 @@ def seed_reference(root: Path, source: Path) -> None:
                 _remove_tree(root, refdir / "tree", git)
             if not _pristine(git, source):
                 raise CloneUnavailable("source tree is not clean")
-            commit = git(source, "rev-parse", "HEAD").strip()
             with _staging_slot(refdir, f"tree.{uuid.uuid4().hex[:8]}") as building:
                 try:
                     git(root, "worktree", "add", "--no-checkout", "--detach", str(building), commit)

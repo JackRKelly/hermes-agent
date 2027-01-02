@@ -8,7 +8,6 @@ import psutil
 import pytest
 
 from hermes_cli import kanban_db_workspace as ws
-from hermes_cli import kanban_worktree_clone as clone
 
 
 def git(repo, *args, check=True):
@@ -143,8 +142,15 @@ def test_clone_path_uses_the_configured_base(repo, monkeypatch):
     root, old, new = repo
     add(root, 'seed')  # no setting yet: a normal checkout of HEAD seeds the reference
     used = []
-    original = clone._materialize
-    monkeypatch.setattr(clone, '_materialize', lambda *a, **k: used.append(a[-1]) or original(*a, **k))
+    original = ws.run_copy
+
+    def observe(*args):
+        result = original(*args)
+        if result:
+            used.append(args[2])
+        return result
+
+    monkeypatch.setattr(ws, 'run_copy', observe)
     configure(monkeypatch, {str(root): 'origin/dev'})
     tree = add(root)
     assert used == [new]  # built by the clone path, from the configured sha

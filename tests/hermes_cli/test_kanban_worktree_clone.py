@@ -25,8 +25,16 @@ def commit(repo, message):
     git(repo, 'commit', '-q', '-m', message)
 
 
+def inline_copy(root, target, start, env, branch='', branch_exists=False):
+    """Run the worker body here so the fault injections and Git/index spies actually run."""
+    if branch:
+        return clone.clone_from_reference(root, target, branch, branch_exists, start, env)
+    clone.seed_reference(root, target, start, env)
+
+
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
+    monkeypatch.setattr(ws, 'run_copy', inline_copy)
     monkeypatch.setattr(psutil, 'process_iter', lambda *args: psutil.Process().children())
     monkeypatch.setenv('GIT_CONFIG_GLOBAL', os.devnull)
     root = tmp_path.resolve() / 'repo'
@@ -143,9 +151,10 @@ def test_clone_equals_normal_checkout(repo, reference, tmp_path, monkeypatch):
 def test_cloned_file_shares_data_with_the_reference(repo, reference, monkeypatch):
     (repo / 'big.bin').write_bytes(os.urandom(1 << 20))
     commit(repo, 'big')
-    monkeypatch.setattr(clone, 'MAX_COMMITS_BEHIND', 0)  # one commit behind counts as far: refresh now
-    clone._refresh(clone._prepare(repo)[0], reference, git(repo, 'rev-parse', 'HEAD'))
-    monkeypatch.setattr(clone, 'MAX_COMMITS_BEHIND', 200)
+    monkeypatch.setattr(clone, 'MAX_CHANGED_FILES', 0)  # one commit behind counts as far: refresh now
+    tip = git(repo, 'rev-parse', 'HEAD')
+    clone._refresh(clone._prepare(repo, dict(os.environ))[0], reference, tip, tip)
+    monkeypatch.setattr(clone, 'MAX_CHANGED_FILES', 1000)
     card = add(repo, 'card')
     mine, theirs = card / 'big.bin', reference / 'tree' / 'big.bin'
     assert mine.read_bytes() == theirs.read_bytes()
@@ -210,7 +219,7 @@ def test_unusable_reference_falls_back_then_is_rebuilt(repo, reference, tmp_path
     assert not used
     assert snapshot(card) == oracle(repo, tmp_path)
     assert git(card, 'status', '--porcelain') == ''
-    assert clone._ready_commit(clone._prepare(repo)[0], reference) == git(repo, 'rev-parse', 'HEAD')
+    assert clone._ready_commit(clone._prepare(repo, dict(os.environ))[0], reference) == git(repo, 'rev-parse', 'HEAD')
     assert staging_left(reference) == []
 
 
@@ -275,8 +284,7 @@ def test_fallback_leaves_nothing_half_made(repo, reference, tmp_path, monkeypatc
     finally:
         if release:
             release()
-    if failure in ('volume', 'lock'):
-        assert not used
+    assert bool(used) == (failure not in ('volume', 'lock'))
     assert snapshot(card) == oracle(repo, tmp_path)
     assert git(card, 'status', '--porcelain') == ''
     assert git(card, 'branch', '--show-current') == 'card'
@@ -306,13 +314,14 @@ def test_refresh_cannot_run_during_a_copy(repo, reference, tmp_path, monkeypatch
 
     monkeypatch.setattr(clone, '_populate', slow)
     monkeypatch.setattr(clone, 'LOCK_WAIT_SECONDS', 0.3)
-    runner = clone._prepare(repo)[0]
+    runner = clone._prepare(repo, dict(os.environ))[0]
     result = {}
     worker = threading.Thread(target=lambda: result.update(card=add(repo, 'card')))
     worker.start()
     assert in_copy.wait(60)
     with pytest.raises(clone.CloneUnavailable):
-        clone._refresh(runner, reference, git(repo, 'rev-parse', 'HEAD'))
+        tip = git(repo, 'rev-parse', 'HEAD')
+        clone._refresh(runner, reference, tip, tip)
     assert clone._read_marker(reference) == old
     assert git(reference / 'tree', 'rev-parse', 'HEAD') == old
     release.set()
@@ -371,7 +380,7 @@ def test_two_cards_at_once_get_whole_trees(repo, reference, tmp_path):
 
 
 def test_far_behind_reference_is_refreshed_first(repo, reference, tmp_path, monkeypatch):
-    monkeypatch.setattr(clone, 'MAX_COMMITS_BEHIND', 1)
+    monkeypatch.setattr(clone, 'MAX_CHANGED_FILES', 1)
     advance(repo, extra=3)
     used = clone_used(monkeypatch)
     card = add(repo, 'card')
@@ -382,7 +391,7 @@ def test_far_behind_reference_is_refreshed_first(repo, reference, tmp_path, monk
 
 
 def test_failed_refresh_leaves_an_unusable_reference_and_a_normal_card(repo, reference, tmp_path, monkeypatch):
-    monkeypatch.setattr(clone, 'MAX_COMMITS_BEHIND', 1)
+    monkeypatch.setattr(clone, 'MAX_CHANGED_FILES', 1)
     advance(repo, extra=3)
     original = clone._Git.__call__
 
@@ -398,7 +407,7 @@ def test_failed_refresh_leaves_an_unusable_reference_and_a_normal_card(repo, ref
     assert snapshot(card) == oracle(repo, tmp_path)
     monkeypatch.setattr(clone._Git, '__call__', original)
     # the card's own checkout seeded a usable reference again
-    assert clone._ready_commit(clone._prepare(repo)[0], reference) == git(repo, 'rev-parse', 'HEAD')
+    assert clone._ready_commit(clone._prepare(repo, dict(os.environ))[0], reference) == git(repo, 'rev-parse', 'HEAD')
 
 
 def test_sweepers_leave_the_reference_alone(repo, reference):
@@ -414,7 +423,7 @@ def test_sweepers_leave_the_reference_alone(repo, reference):
     worktree_sweep.execute_plan(str(repo), plan, worktree_sweep.sweep_settings())
     assert (reference / 'tree' / '.git').exists()
     git(repo, 'worktree', 'prune')
-    assert clone._ready_commit(clone._prepare(repo)[0], reference) == git(repo, 'rev-parse', 'HEAD')
+    assert clone._ready_commit(clone._prepare(repo, dict(os.environ))[0], reference) == git(repo, 'rev-parse', 'HEAD')
 
 
 def test_removing_a_card_tree_does_not_touch_the_reference(repo, reference):
@@ -423,7 +432,7 @@ def test_removing_a_card_tree_does_not_touch_the_reference(repo, reference):
     card = add(repo, 'card')
     assert remove_worktree_atomically(str(repo), card, force=True) is None
     assert not card.exists()
-    assert clone._ready_commit(clone._prepare(repo)[0], reference) is not None
+    assert clone._ready_commit(clone._prepare(repo, dict(os.environ))[0], reference) is not None
 
 
 def test_submodule_repo_is_not_cloned(repo, tmp_path, monkeypatch):
@@ -467,7 +476,7 @@ def test_killed_builder_does_not_block_the_retry(repo, reference, tmp_path):
         'from pathlib import Path\n'
         'from hermes_cli import kanban_worktree_clone as c\n'
         'c._populate = lambda *a: os.kill(os.getpid(), signal.SIGKILL)\n'
-        'c.clone_from_reference(Path(sys.argv[1]), Path(sys.argv[1]) / ".worktrees" / "card", "card", False)\n'
+        'c.clone_from_reference(Path(sys.argv[1]), Path(sys.argv[1]) / ".worktrees" / "card", "card", False, "HEAD", dict(os.environ))\n'
     )
     root = Path(clone.__file__).resolve().parent.parent
     env = {**os.environ, 'PYTHONPATH': str(root), 'GIT_CONFIG_GLOBAL': os.devnull}
@@ -484,9 +493,9 @@ def test_killed_builder_does_not_block_the_retry(repo, reference, tmp_path):
 def test_live_builders_staging_is_not_reaped(repo, reference):
     with clone._staging_slot(reference, 'card.live0000') as staging:
         git(repo, 'worktree', 'add', '-q', '--no-checkout', '--detach', str(staging))
-        clone._reap_dead_staging(repo, reference, clone._prepare(repo)[0])
+        clone._reap_dead_staging(repo, reference, clone._prepare(repo, dict(os.environ))[0])
         assert staging.is_dir()
-    clone._reap_dead_staging(repo, reference, clone._prepare(repo)[0])
+    clone._reap_dead_staging(repo, reference, clone._prepare(repo, dict(os.environ))[0])
     assert not staging.exists()
     assert staging_left(reference) == []
 
@@ -495,11 +504,11 @@ def test_janitor_opt_out_marker_keeps_the_reference_usable(repo, reference, monk
     tree = reference / 'tree'
     marker = tree / clone.KEEP_FULL_MARKER
     assert marker.exists()  # the disk janitor skips a tree holding this file
-    assert clone._ready_commit(clone._prepare(repo)[0], reference) is not None
+    assert clone._ready_commit(clone._prepare(repo, dict(os.environ))[0], reference) is not None
     (tree / '.env').write_text('secret')  # any other untracked file still disqualifies it
-    assert clone._ready_commit(clone._prepare(repo)[0], reference) is None
+    assert clone._ready_commit(clone._prepare(repo, dict(os.environ))[0], reference) is None
     (tree / '.env').unlink()
-    monkeypatch.setattr(clone, 'MAX_COMMITS_BEHIND', 1)
+    monkeypatch.setattr(clone, 'MAX_CHANGED_FILES', 1)
     advance(repo, extra=3)
     card = add(repo, 'card')  # a refresh runs `clean -x`, which must not leave the marker missing
     assert marker.exists()

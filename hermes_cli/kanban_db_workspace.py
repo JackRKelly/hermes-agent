@@ -1,5 +1,8 @@
 """Task workspace lifecycle: scratch/dir/worktree resolution (incl. git worktree creation), post-completion cleanup with containment guards, worker tmux teardown and the first-use scratch-workspace tip.
 
+APFS clone and seed run in an isolated child. Existing branches keep their own tip;
+the start point controls reference refresh even for those branches.
+
 Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
 late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 ``kanban_db.<name>`` keeps working.
@@ -19,9 +22,7 @@ from typing import Optional
 from typing import TYPE_CHECKING
 import contextlib
 
-from hermes_cli.kanban_worktree_clone import (
-    clone_from_reference as _clone_from_reference, seed_reference as _seed_reference,
-)
+from hermes_cli.kanban_worktree_child import run_copy
 from hermes_cli.kanban_worktree_base import start_point as _start_point
 from hermes_cli.worktree_ops import (
     PARALLEL_CHECKOUT, _worktree_registry, release_lsp_clients, remove_worktree_atomically,
@@ -848,10 +849,7 @@ def _add_worktree(root: Path, target: Path, branch: str) -> None:
         raise RuntimeError(f"Cannot add {target}: {FILTER_DISCOVERY_FAILED}")
     env["LC_ALL"] = "C"  # Git translates the initializing lock reason.
     branch_exists = _git_branch_exists(root, branch)
-    # Only a branch that does not exist yet has a start point; an existing one (or a half-made
-    # tree's retry) keeps its own commit.
-    start = "HEAD" if branch_exists else _start_point(root)
-    args = [str(target), branch] if branch_exists else ["-b", branch, str(target), start]
+    start = _start_point(root)
     registry = _worktree_registry(str(root))
     if registry is None:
         raise RuntimeError(f"Cannot verify {target} is unregistered")
@@ -859,8 +857,13 @@ def _add_worktree(root: Path, target: Path, branch: str) -> None:
         raise RuntimeError(f"{target} is registered but missing; run `git worktree prune` in {root}")
     # Share the files of a clean reference tree instead of rewriting them all; False = nothing was
     # made and the normal checkout below runs.
-    if _clone_from_reference(root, target, branch, branch_exists, start):
+    copied = run_copy(root, target, start, env, branch, branch_exists)
+    if copied:
         return
+    if copied is None and not branch_exists:
+        # A crashed builder may have created the branch before it died. Never delete it.
+        branch_exists = _git_branch_exists(root, branch)
+    args = [str(target), branch] if branch_exists else ["-b", branch, str(target), start]
     # Exclusive creation gives only this launch permission to clean up on failure.
     target.mkdir(parents=True)
     owned = target.lstat()
@@ -894,7 +897,7 @@ def _add_worktree(root: Path, target: Path, branch: str) -> None:
             raise RuntimeError(f"{exc}; cleanup failed for {target}: {cleanup}") from cleanup
         raise
     # The tree is whole and untouched, so it can become the reference when there is none.
-    _seed_reference(root, target)
+    run_copy(root, target, start, env)
 
 
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
