@@ -9,9 +9,10 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_whole_agent import fence_reason
 from tests.agent import whole_agent_support as support
-from tests.agent.whole_agent_support import placed
+
 from tests.waiting import wait_until
 
+pytest_plugins = ['tests.agent.whole_agent_support']  # the `placed` fixture
 pytestmark = pytest.mark.platforms('posix')
 
 MARKER = 'sk-MARKER-whole-agent-secret-0123456789'

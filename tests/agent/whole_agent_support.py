@@ -17,6 +17,7 @@ from hermes_cli import kanban_remote_commands as remote
 from tests.waiting import wait_until
 
 REPO = Path(__file__).resolve().parents[2]
+_HELD = threading.Event()  # never set: a wait on it is a model that does not reply
 
 
 class Model(BaseHTTPRequestHandler):
@@ -35,7 +36,7 @@ class Model(BaseHTTPRequestHandler):
             self.server.requests.append(body)
             step = self.server.script.get() if not self.server.script.empty() else {'say': 'done'}
             if step.get('wait'):
-                threading.Event().wait(step['wait'])  # simulate a model that never replies during the probe
+                _HELD.wait(step['wait'])  # simulate a model that never replies during the probe
         message = {'role': 'assistant', 'content': step.get('say')}
         finish = 'stop'
         if step.get('calls'):
@@ -170,8 +171,8 @@ def place_card(conn, db, tmp_path, there, monkeypatch, title='placed card', conf
     return task, run, claimed
 
 
-@pytest.fixture
-def placed(tmp_path, monkeypatch):
+@pytest.fixture(name='placed')
+def placed_fixture(tmp_path, monkeypatch):
     """A claimed card on a throwaway board, already placed on 'the other machine' (a folder)."""
     from tests.gateway.test_managed_turn_contract import assignment
     for name in ('HERMES_KANBAN_DB', 'HERMES_KANBAN_BOARD', 'HERMES_DELEGATED_CHILD'):

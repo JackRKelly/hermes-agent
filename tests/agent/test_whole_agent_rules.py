@@ -16,8 +16,9 @@ from agent import desk_protocol as dp
 from hermes_cli import kanban_remote_commands as remote
 from hermes_cli import kanban_whole_agent as whole
 from tests.agent import whole_agent_support as support
-from tests.agent.whole_agent_support import placed
 
+
+pytest_plugins = ['tests.agent.whole_agent_support']  # the `placed` fixture
 pytestmark = pytest.mark.platforms('posix')
 
 

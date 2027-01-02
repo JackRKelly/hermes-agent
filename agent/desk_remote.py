@@ -333,7 +333,8 @@ def end_group_cleanly():
     me = os.getpid()
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for _ in range(10):
-            probe = subprocess.run(['pgrep', '-g', str(me)], capture_output=True, text=True, check=False)
+            probe = subprocess.run(['pgrep', '-g', str(me)], capture_output=True, text=True, check=False,
+                                   timeout=5)
             # macOS pgrep excludes ancestors, so 1 (no matches) is the normal clean result there.
             if probe.returncode not in (0, 1):
                 os._exit(1)
