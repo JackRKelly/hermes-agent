@@ -131,3 +131,26 @@ def fence_reason(task_id):
         return None
     except (OSError, ValueError, KeyError, TypeError):
         return 'cannot read the remote agent fence'  # fail closed: two writers are worse than a wait
+
+
+async def worker_argv(policy, argv):
+    """The command the gateway starts for this attempt: the desk when the agent goes there, else *argv*.
+
+    A card whose last remote worker is not confirmed gone waits here, at most until the fence ends on
+    its own, so the old and the new worker are never both alive (decision 13).
+    """
+    import asyncio
+    import sys
+    if not getattr(policy, 'kanban_json', None):
+        return argv
+    context = json.loads(policy.kanban_json)
+    deadline = time.monotonic() + FENCE_S + 5
+    while (reason := fence_reason(context['task_id'])) is not None:
+        if time.monotonic() > deadline:
+            raise RuntimeError(reason)
+        await asyncio.sleep(2)
+    plan = await asyncio.to_thread(whole_agent_plan, policy)
+    if plan is None:
+        return argv
+    from agent.desk_protocol import strip_secrets
+    return [sys.executable, '-m', 'agent.desk_worker', '--plan', json.dumps(strip_secrets(plan))]

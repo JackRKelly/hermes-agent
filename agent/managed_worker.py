@@ -497,4 +497,8 @@ def main():
 
 
 if __name__ == '__main__':
+    if '--remote-agent' in sys.argv[1:]:
+        # The model loop of a whole-agent card, started by the desk over SSH (agent/desk_remote.py).
+        from agent.desk_remote import main as remote_main
+        raise SystemExit(remote_main())
     raise SystemExit(main())
