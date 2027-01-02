@@ -355,6 +355,7 @@ def test_placed_tools(board, tmp_path, monkeypatch, without_token):
 if [[ -e "${0%/*}/no-token" ]]; then
     [[ -z ${TEST_REMOTE_TOKEN+x}${GH_TOKEN+x}${GITHUB_TOKEN+x}${LC_HERMES_GH_TOKEN+x} ]] || exit 91
     [[ "$*" != *SendEnv=* ]] || exit 92
+    [[ "$*" != *"bash -"* || "$*" == *"unset GH_TOKEN GITHUB_TOKEN LC_HERMES_GH_TOKEN TEST_REMOTE_TOKEN "* ]] || exit 93
 fi
 while [[ $# -gt 0 && $1 != u@h ]]; do shift; done
 shift

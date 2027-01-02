@@ -67,7 +67,9 @@ def _prepare(cfg, machine, task, run, deadline, flags):
                     github_token_env=cfg['github_token_env'], **_placement_options(data, flags))
     except subprocess.TimeoutExpired:
         # A slow checkout is not evidence that other cards cannot use this host.
-        target = dict(TERMINAL_SSH_USER=machine['user'], TERMINAL_SSH_HOST=machine['host'])
+        # The helper never answered, so this card may still have asked for no token.
+        target = dict(TERMINAL_SSH_USER=machine['user'], TERMINAL_SSH_HOST=machine['host'],
+                      TERMINAL_SSH_EXCLUDE_TOKEN=cfg['github_token_env'])
         down = not flags and not _reachable(target, timeout=5)
         return _Failure('prepare timed out', unavailable=down, timed_out=True)
     except Exception:  # health: allow BLE001 -- never put raw helper output or exceptions on the board
