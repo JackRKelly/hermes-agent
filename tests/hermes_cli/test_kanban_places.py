@@ -152,12 +152,69 @@ def test_machine_failures(fleet, monkeypatch, code):
     row = dict(assignee='builder', id='fresh')
     assert remote.remote_places(conn).eligible(row)
     cfg['machines'].pop()
-    assert remote.remote_places(conn).eligible(row) == (code == 3)
-    assert ('paused until' in kanban_caps.caps_snapshot()['places']) == (code != 3)
+    assert remote.remote_places(conn).eligible(row) == (code not in (None, 5))
+    assert ('paused until' in kanban_caps.caps_snapshot()['places']) == (code in (None, 5))
     next_task, = _running(conn, 1, 'builder')
     assert _prepare(conn, next_task, monkeypatch, 0)
     kb.block_task(conn, next_task, reason='done')
     assert remote.remote_places(conn).eligible(row)
+
+
+@pytest.mark.parametrize('code', [4, None, -9, 6, 5])
+def test_only_machine_failure_pauses_retained(fleet, spawn_fn, monkeypatch, code):
+    conn, cfg = fleet
+    task = _returning(conn)
+    _tick(conn, spawn_fn)
+    if code == 5:
+        # Even on the restoration path an explicit machine failure is authoritative.
+        cfg['machines'][0]['max_running'] = 0
+    assert not _prepare(conn, task, monkeypatch, code)
+    row = kb._latest_event(conn, task, 'remote_commands')
+    assert row
+    event = json.loads(row[0])
+    assert event['machine'] == 'mac' and event['keeps_work']
+    assert event.get('unavailable', []) == (['mac'] if code == 5 else [])
+    assert ('mac' in remote.remote_places(conn).paused) == (code == 5)
+
+
+@pytest.mark.parametrize('bad', [None, [], {'builder': -1}, {'builder': True}, {'builder': 1.5},
+                                 {'builder': '1'}, {'': 1}, {1: 2}])
+def test_bad_profile_limits(fleet, bad):
+    conn, cfg = fleet
+    cfg['machines'][0]['max_running_by_profile'] = bad
+    assert remote.remote_places(conn) is None
+
+
+def test_full_lanes_allow_five_of_each_elsewhere(fleet, spawn_fn, spawns):
+    conn, cfg = fleet
+    cfg['profiles'].append('reviewer')
+    cfg['machines'][0].update(max_running=12, max_running_by_profile={'reviewer': 5, 'builder': 5})
+    for profile in cfg['profiles']:
+        local, = _running(conn, 1, profile)
+        _event(conn, local, machine=None, reason='local')
+        for i in range(6):
+            _card(conn, str(i), profile, priority=int(profile == 'builder'))
+    _tick(conn, spawn_fn, max_in_progress=2, max_in_progress_per_profile=1)
+    assert len(spawns) == 10
+    assert all(kb._latest_event(conn, t, 'remote_only') for t in spawns)
+    assert 'mac 10/12 (reviewer 5/5, builder 5/5)' in kanban_caps.caps_snapshot()['places']
+
+
+def test_retained_profile_wait(fleet):
+    conn, cfg = fleet
+    cfg['profiles'].append('reviewer')
+    cfg['machines'][0].update(max_running=3, max_running_by_profile={'builder': 1})
+    task = _returning(conn)
+    busy, = _running(conn, 1, 'builder')
+    _event(conn, busy, machine='mac', cwd='/work', keeps_work=True)
+    places = remote.remote_places(conn)
+    assert places.waiting(task, 'builder', False)
+    assert not places.eligible(dict(id=task, assignee='builder'))
+    assert places.eligible(dict(id='other', assignee='reviewer'))
+    kb.block_task(conn, busy, reason='done')
+    assert not remote.remote_places(conn).waiting(task, 'builder', False)
+    cfg['machines'][0]['max_running_by_profile']['builder'] = 0
+    assert remote.remote_places(conn).waiting(task, 'builder', False)
 
 
 def test_pressure(fleet, spawn_fn, spawns, monkeypatch):

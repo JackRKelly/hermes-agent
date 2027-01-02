@@ -2,6 +2,7 @@
 import json
 import logging
 from collections import Counter
+from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
 import math
@@ -23,8 +24,16 @@ def _config():
     return root.get('kanban', {}).get('remote_commands', {})
 
 
+@dataclass(frozen=True)
+class _Failure:
+    # Machine health must not be inferred from a helper's free-form explanation.
+    reason: str
+    unavailable: bool = False
+    skipped: bool = False
+
+
 def _prepare(cfg, machine, task, run, deadline, flags):
-    """Return a final receipt, or a safe failure string if another machine may try."""
+    """Return a final receipt or a classified, credential-checked failure."""
     try:
         result = subprocess.run([os.path.expanduser(cfg['prepare']), '--task', task, '--run', str(run),
                                  '--machine', json.dumps(machine), *flags], capture_output=True, text=True, check=False,
@@ -35,11 +44,14 @@ def _prepare(cfg, machine, task, run, deadline, flags):
         if secret and (secret in result.stdout or secret in (result.stderr or '')):
             if result.returncode == 3 and not flags:
                 return {'machine': None, 'reason': 'prepare failed'}
-            raise ValueError('unexpected credential')
+            return _Failure('prepare failed', unavailable=result.returncode == 5)
         if result.returncode == 3:
             return {'machine': None, 'reason': ((result.stderr or '').strip() or 'local').splitlines()[0][:240]}
-        if result.returncode == 5 and not flags:
-            return ((result.stderr or '').strip() or 'unavailable').splitlines()[0][:240]
+        if result.returncode == 5:
+            reason = 'prepare failed' if flags else ((result.stderr or '').strip() or 'unavailable').splitlines()[0][:240]
+            return _Failure(reason, unavailable=True)
+        if result.returncode == 6:
+            return _Failure(((result.stderr or '').strip() or 'unsupported').splitlines()[0][:240], skipped=True)
         if result.returncode or '--no-place' in flags:
             raise ValueError('prepare failed')
         data = json.loads(result.stdout)
@@ -52,10 +64,9 @@ def _prepare(cfg, machine, task, run, deadline, flags):
         return dict(machine=machine['name'], host=machine['host'], user=machine['user'], cwd=cwd, env=env,
                     github_token_env=cfg['github_token_env'], **({'keeps_work': True} if flags or data.get('keeps_work') is True else {}))
     except subprocess.TimeoutExpired:
-        reason = 'prepare timed out'
+        return _Failure('prepare timed out', unavailable=not flags)
     except Exception:  # health: allow BLE001 -- never put raw helper output or exceptions on the board
-        reason = 'prepare failed'
-    return {'machine': machine['name'], 'keeps_work': True, 'reason': reason} if flags else reason
+        return _Failure('prepare failed')
 
 
 def _previous(conn, task, profile):
@@ -70,7 +81,14 @@ def _machines(cfg, previous):
     return [m for m in cfg['machines'] if not previous.get('keeps_work') or m['name'] == previous['machine']]
 
 
-def _free(machines, used):
+def _validate_profile_limits(machine):
+    limits = machine.get('max_running_by_profile', {})
+    if not isinstance(limits, dict) or any(
+            not isinstance(p, str) or not p.strip() or type(n) is not int or n < 0 for p, n in limits.items()):
+        raise ValueError('invalid max_running_by_profile')
+
+
+def _free(machines, used, profile=None, by_profile=None):
     # Largest share of free places, so an empty one-place PC beats a busy eight-place Mac (by count
     # the PC would wait until the Mac had 7 used). A full machine is never a candidate, which also
     # keeps max_running 0 out of the division. max keeps config order on ties.
@@ -78,7 +96,12 @@ def _free(machines, used):
     def room(m):
         return m['max_running'] - used.get(m['name'], 0)
 
-    available = [m for m in machines if m.get('enabled', True) is True and m.get('host') and m.get('user') and room(m) > 0]
+    def accepts(m):
+        limit = m.get('max_running_by_profile', {}).get(profile)
+        return limit is None or (by_profile is not None and by_profile[m['name'], profile] < limit)
+
+    available = [m for m in machines if m.get('enabled', True) is True and m.get('host') and m.get('user')
+                 and room(m) > 0 and accepts(m)]
     return max(available, key=lambda m: Fraction(room(m), m['max_running']), default=None), len(available)
 
 
@@ -97,6 +120,7 @@ class _Places:
             _invalid_total()
             self.limit = None
         self.used, self.placed, self.remote = Counter(), Counter(), Counter()
+        self.by_profile, self.placed_by_profile = Counter(), Counter()
         self.history, self.paused, self.success = {}, {}, {}
         self.waits, self.covered, self.loaded = {}, set(), False
         # Per card/profile: (event id, created_at, refused run was remote_only) of the last placement event.
@@ -136,14 +160,13 @@ class _Places:
             self.total += 1
             data = json.loads(payload) if payload else {}
             name = data.get('machine')
-            if name:
-                self.used[name] += 1
-            elif not payload:
+            if not payload:
                 pending.append((task, profile, marked))
             # A reservation can fall back until a receipt arrives, unless marked.
-            if marked or (name and data.get('cwd')):
-                if name:
-                    self.placed[name] += 1
+            placed = marked or (name and data.get('cwd'))
+            if name:
+                self._count(name, profile, placed)
+            if placed:
                 if conn is self.conn and profile in self.cfg['profiles']:
                     self.remote[profile] += 1
             else:
@@ -152,13 +175,23 @@ class _Places:
             self.started(task, profile, marked, conn)
         return self.total - before
 
+    def _count(self, name, profile, placed):
+        self.used[name] += 1
+        self.by_profile[name, profile] += 1
+        if placed:
+            self.placed[name] += 1
+            self.placed_by_profile[name, profile] += 1
+
     def line(self, cap):
         parts = [f'main Mac {self.main}/{cap or "-"}']
         for m in self.cfg['machines']:
             name = m['name']
             until = self.paused.get(name)
             pause = time.strftime(' paused until %H:%M:%S %Z', time.localtime(until)) if until else ''
-            parts.append(f"{name} {self.placed[name]}/{m['max_running'] if m.get('enabled', True) else 0}{pause}")
+            profiles = ', '.join(f"{p.removeprefix('crew-pilot-claude-')} {self.placed_by_profile[name, p]}/{limit}"
+                                 for p, limit in m.get('max_running_by_profile', {}).items())
+            detail = f' ({profiles})' if profiles else ''
+            parts.append(f"{name} {self.placed[name]}/{m['max_running'] if m.get('enabled', True) else 0}{detail}{pause}")
         return ', '.join([*parts, f'total {self.total}/{self.limit or cap or "-"}'])
 
     def waiting(self, task, profile, dry_run):
@@ -168,7 +201,7 @@ class _Places:
         if not last.get('keeps_work'):
             return False
         machines = _machines(self.cfg, last)
-        if not machines or not machines[0].get('enabled', True) or _free(machines, self.used)[0]:
+        if not machines or not machines[0].get('enabled', True) or self._choice(last, False, profile)[0]:
             return False
         # Scope the clock to the attempt retaining work, not the lifetime of the card.
         self._load()
@@ -244,7 +277,7 @@ class _Places:
             last, run = self._last(row['id'], row['assignee'])
             if run and self._refused((row['id'], row['assignee']), last):
                 return False
-            machine, _ = self._choice(last, True)
+            machine, _ = self._choice(last, True, row['assignee'])
             return machine is not None
         except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError):
             return False
@@ -267,22 +300,20 @@ class _Places:
         # Event stamps are whole seconds, so compare whole seconds: a tie keeps the refusal.
         return self.helper is None or int(self.helper) <= stamp
 
-    def _choice(self, last, marked):
-        return _free([m for m in _machines(self.cfg, last) if not marked or m['name'] not in self.paused], self.used)
+    def _choice(self, last, marked, profile):
+        machines = [m for m in _machines(self.cfg, last) if not marked or m['name'] not in self.paused]
+        return _free(machines, self.used, profile, self.by_profile)
 
     def started(self, task, profile, marked=False, conn=None):
         """Charge a pending start now so later rows cannot reuse its place this tick."""
         if profile in self.cfg['profiles']:
             try:
                 last, _ = _previous(conn, task, profile) if conn else self._last(task, profile)
-                machine, _ = self._choice(last, marked)
+                machine, _ = self._choice(last, marked, profile)
             except (sqlite3.Error, ValueError, TypeError, AttributeError, KeyError):
-                machine, _ = _free(self.cfg['machines'], self.used)
+                machine, _ = _free(self.cfg['machines'], self.used, profile, self.by_profile)
             if machine:
-                name = machine['name']
-                self.used[name] += 1
-                if marked:
-                    self.placed[name] += 1
+                self._count(machine['name'], profile, marked)
 
 
 def remote_places(conn, board=None):
@@ -303,6 +334,7 @@ def remote_places(conn, board=None):
             if type(m.get('enabled', True)) is not bool or type(m['max_running']) is not int or m['max_running'] < 0:
                 return None
             fields.extend([m['name'], m['host'], m['user']])
+            _validate_profile_limits(m)
         if not all(isinstance(s, str) and s.strip() for s in fields):
             return None
         from hermes_cli import kanban_db_dispatch as dispatch
@@ -313,8 +345,20 @@ def remote_places(conn, board=None):
         return None
 
 
+def _reserved_places(conn):
+    # Count the latest receipt per running attempt, including unfinished reservations.
+    used, by_profile = Counter(), Counter()
+    for name, profile, count in conn.execute("""SELECT json_extract(e.payload,'$.machine'), r.profile, count(*) FROM task_runs r
+            JOIN task_events e ON e.id=(SELECT max(id) FROM task_events WHERE task_id=r.task_id
+                AND run_id=r.id AND kind='remote_commands') WHERE r.status='running' GROUP BY 1,2"""):
+        used[name] += count
+        by_profile[name, profile] = count
+    return used, by_profile
+
+
 def _reserve(conn, cfg, task, run, previous, failures):
-    enabled = cfg.get('enabled') is True and isinstance(cfg.get('profiles'), list) and os.environ.get('HERMES_PROFILE') in cfg['profiles']
+    profile = os.environ.get('HERMES_PROFILE')
+    enabled = cfg.get('enabled') is True and isinstance(cfg.get('profiles'), list) and profile in cfg['profiles']
     returning = previous.get('keeps_work') is True
     if not enabled and not returning:
         return None, [], 0
@@ -329,11 +373,9 @@ def _reserve(conn, cfg, task, run, previous, failures):
                 return None, None, 0
         elif row:
             return None, None, 0
-        used = dict(conn.execute("""SELECT json_extract(e.payload,'$.machine'), count(*) FROM task_runs r
-            JOIN task_events e ON e.id=(SELECT max(id) FROM task_events WHERE task_id=r.task_id
-                AND run_id=r.id AND kind='remote_commands') WHERE r.status='running' GROUP BY 1"""))
+        used, by_profile = _reserved_places(conn)
         machines = [m for m in _machines(cfg, previous) if m['name'] not in failures]
-        free, count = _free(machines, used) if enabled else (None, 0)
+        free, count = _free(machines, used, profile, by_profile) if enabled else (None, 0)
         if failures and not free:
             return None, [], 0
         flags = []
@@ -349,6 +391,17 @@ def _reserve(conn, cfg, task, run, previous, failures):
         return machine, flags, count
 
 
+def _receipt(result, failures):
+    down = [name for name, error in failures.items() if error.unavailable]
+    if down:
+        result['unavailable'] = down
+    # Keep the refusal visible even when a later machine succeeds (no failure reason on success).
+    skipped = {name: error.reason for name, error in failures.items() if error.skipped}
+    if skipped:
+        result['skipped'] = skipped
+    return result
+
+
 def _try_machines(conn, cfg, task, run, previous, deadline):
     """Return the final receipt or, without one, whether an ordinary start may proceed."""
     failures = {}
@@ -361,30 +414,25 @@ def _try_machines(conn, cfg, task, run, previous, deadline):
             break
         now = time.monotonic()
         if now >= deadline and not flags:
-            failures[machine['name']] = 'prepare timed out'
+            failures[machine['name']] = _Failure('prepare timed out', unavailable=True)
             break
         limit = now + (deadline - now) / count if count > 1 and not flags else deadline
         result = _prepare(cfg, machine, task, run, limit, flags)
         if isinstance(result, dict):
-            if result.get('keeps_work') and result.get('reason'):
-                failures[machine['name']] = result['reason']
-                if '--no-place' in flags:
-                    result['reason'] = f"waiting for a place on {machine['name']}"
-            # A place taken between the check and the start is a wait, not a broken machine:
-            # pausing it would block every fresh remote_only start there for 10 minutes.
-            down = [n for n in failures if '--no-place' not in flags or n != machine['name']]
-            if down:
-                result['unavailable'] = down
-            return result, True
+            return _receipt(result, failures), True
         failures[machine['name']] = result
+        if flags:
+            # Only the original machine can restore retained work, even on exit 6.
+            reason = f"waiting for a place on {machine['name']}" if '--no-place' in flags else result.reason
+            return _receipt(dict(machine=machine['name'], keeps_work=True, reason=reason), failures), True
         if count <= 1 or time.monotonic() >= deadline:
             break
     # Preserve single-host reasons and leave space for later machines even after noisy stderr.
-    reason = next(iter(failures.values()))
+    reason = next(iter(failures.values())).reason
     if len(cfg['machines']) > 1:
         width = max(5, (240 + len('; ')) // len(failures) - len('; '))
-        reason = '; '.join(f'{name[:width // 2]}: {why}'[:width] for name, why in failures.items())
-    return {'machine': None, 'reason': reason[:240], 'unavailable': list(failures)}, True
+        reason = '; '.join(f'{name[:width // 2]}: {why.reason}'[:width] for name, why in failures.items())
+    return _receipt({'machine': None, 'reason': reason[:240]}, failures), True
 
 
 def prepare_run(params, db):
@@ -442,6 +490,8 @@ def _place(params, db):
             if optional:
                 conn.execute('PRAGMA busy_timeout=50')
             cfg = _config()
+            for machine in cfg.get('machines', []):
+                _validate_profile_limits(machine)
             if marker and (paused := json.loads(marker[0] or '{}').get('paused')):
                 cfg = dict(cfg, machines=[m for m in cfg['machines'] if m['name'] not in paused])
             deadline = time.monotonic() + float(cfg.get('prepare_timeout_seconds', 90))
