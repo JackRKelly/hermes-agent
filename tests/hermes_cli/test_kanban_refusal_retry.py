@@ -354,3 +354,55 @@ def test_budget_expired_before_reservation_is_untried(helper, spawn_fn, spawns, 
     assert not remote.remote_places(conn).paused
     _sweep(conn, run, monkeypatch)
     assert _may_start(conn, task)
+
+
+def test_first_try_losing_the_slot_race_leaves_every_machine_untried(helper, spawn_fn, spawns, monkeypatch):
+    conn, cfg = helper
+    _running(conn, 16, 'busy')
+    cfg['machines'][0]['max_running_by_profile'] = limits = {'builder': 1}
+    task = _card(conn, 'race', 'builder')
+    _tick(conn, spawn_fn)
+    assert spawns == [task]
+    card = kb.get_task(conn, task)
+    assert card
+    run = dict(task_id=task, run_id=card.current_run_id)
+    limits['builder'] = 0  # another claim took the place between dispatch and reservation
+    assert not _prepare(conn, task, monkeypatch, 0)
+    _sweep(conn, run, monkeypatch)
+    assert latest(conn, run)['untried'] == [cfg['machines'][0]['name']]
+    limits['builder'] = 1
+    assert _may_start(conn, task)
+
+
+def test_broken_connection_gets_one_retry_after_the_pause(helper, spawn_fn, spawns, monkeypatch):
+    conn, _ = helper
+    _running(conn, 16, 'busy')
+    task = _card(conn, 'down', 'builder')
+    for attempt in (1, 2):
+        _tick(conn, spawn_fn)
+        assert spawns == [task] * attempt
+        card = kb.get_task(conn, task)
+        assert card
+        run = dict(task_id=task, run_id=card.current_run_id)
+        assert not _prepare(conn, task, monkeypatch, 5)
+        _sweep(conn, run, monkeypatch)
+        assert not _may_start(conn, task)  # paused
+        conn.execute("UPDATE task_events SET created_at=created_at-601 WHERE kind='remote_commands'")
+    for _ in range(4):
+        _tick(conn, spawn_fn)
+    assert spawns == [task, task]
+    with kb.write_txn(conn):
+        kb._append_event(conn, task, 'edited', {'fields': ['body']})
+    assert _may_start(conn, task)
+
+
+def test_unsupported_machine_exit_six_stays_a_refusal(helper, spawn_fn, spawns, monkeypatch):
+    conn, _ = helper
+    _running(conn, 16, 'busy')
+    task = _card(conn, 'skip', 'builder')
+    _tick(conn, spawn_fn)
+    card = kb.get_task(conn, task)
+    assert card
+    assert not _prepare(conn, task, monkeypatch, 6)
+    _sweep(conn, dict(task_id=task, run_id=card.current_run_id), monkeypatch)
+    assert not _may_start(conn, task)

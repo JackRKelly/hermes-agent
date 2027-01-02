@@ -386,7 +386,7 @@ def _reserved_places(conn):
     return used, by_profile
 
 
-def _reserve(conn, cfg, task, run, previous, failures, marker):
+def _reserve(conn, cfg, task, run, previous, failures, marker, candidates):
     profile = os.environ.get('HERMES_PROFILE')
     enabled = cfg.get('enabled') is True and isinstance(cfg.get('profiles'), list) and profile in cfg['profiles']
     returning = previous.get('keeps_work') is True
@@ -415,18 +415,20 @@ def _reserve(conn, cfg, task, run, previous, failures, marker):
             machine = machines[0]
             flags = ['--returning'] if free else ['--returning', '--no-place']
         # A competing claim can take the retry's last place before we ask the helper.
-        reservation = {'machine': machine['name']} if machine else _no_place(marker)
+        reservation = {'machine': machine['name']} if machine else _no_place(marker, candidates)
         if returning:
             reservation['keeps_work'] = True
         kb._append_event(conn, task, 'remote_commands', reservation, run_id=run)
         return machine, flags, count
 
 
-def _no_place(marker):
-    # Losing a slot race spends neither a first attempt nor a timeout retry.
+def _no_place(marker, candidates):
+    # Losing a slot race spends neither a first attempt nor a timeout retry. A first try has no
+    # untried list yet, so every enabled candidate stays untried; an empty list would read as spent.
     receipt = {'machine': None, 'reason': 'no free place'}
     retries = marker.get('retry_timeouts', [])
-    untried = [name for name in marker.get('untried', []) if name not in retries]
+    known = marker['untried'] if 'untried' in marker else [m['name'] for m in candidates if m.get('enabled', True)]
+    untried = [name for name in known if name not in retries]
     if untried:
         receipt['untried'] = untried
     if retries:
@@ -459,7 +461,7 @@ def _try_machines(conn, cfg, task, run, previous, deadline, marker):
     failures = {}
     while True:
         # No machine: flags None = not this run's place, do not start; flags [] = no place.
-        machine, flags, count = _reserve(conn, cfg, task, run, previous, failures, marker)
+        machine, flags, count = _reserve(conn, cfg, task, run, previous, failures, marker, candidates)
         if not machine:
             if not failures or flags is None:
                 return None, flags is not None
@@ -494,10 +496,11 @@ def _refusal(cfg, failures):
 
 
 def _remaining(receipt, candidates, failures, marker):
-    # Carry unused retries across partial attempts, but never replenish a spent one.
+    # Carry unused retries across partial attempts, but never replenish a spent one. A broken
+    # connection (exit 5) is retried like a timeout after its pause, but not retained work: that is bound to one machine.
     prior = marker.get('retry_timeouts', [])
     retries = [name for name in prior if name not in failures]
-    retries.extend(name for name, error in failures.items() if error.timed_out and name not in prior)
+    retries.extend(name for name, error in failures.items() if (error.timed_out or (error.unavailable and not receipt.get('keeps_work'))) and name not in prior)
     if retries:
         receipt['retry_timeouts'] = retries
     untried = [m['name'] for m in candidates if m.get('enabled', True)
