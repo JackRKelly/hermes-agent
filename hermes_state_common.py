@@ -58,6 +58,28 @@ def escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def meta_prefix_range(prefix: str) -> tuple[str, tuple[str, ...]]:
+    """``(where_sql, params)`` matching ``state_meta.key`` values that start with the literal ``prefix``.
+
+    A half-open key range (``key >= prefix AND key < <prefix with its last character raised>``) rather
+    than ``LIKE``/``GLOB``: SQLite then ``SEARCH``es the primary-key index instead of scanning the whole
+    table, which the gateway's idle timers paid for every few seconds. The range is case-sensitive and
+    treats ``% _ * ? [`` literally (``LIKE`` is ASCII case-insensitive); every stored prefix is lower-case
+    ASCII written verbatim, so no stored key relied on that. An empty prefix matches every key.
+    """
+    upper = None
+    for i in range(len(prefix) - 1, -1, -1):
+        code = ord(prefix[i]) + 1
+        if code == 0xD800:  # skip surrogates: they cannot be stored as UTF-8
+            code = 0xE000
+        if code <= 0x10FFFF:
+            upper = prefix[:i] + chr(code)
+            break
+    if upper is None:  # empty, or every character already the maximum: no upper bound
+        return "key >= ?", (prefix,)
+    return "key >= ? AND key < ?", (prefix, upper)
+
+
 _PREVIEW_CONTENT_SQL = "REPLACE(REPLACE(m.content, X'0A', ' '), X'0D', ' ')"
 # User-invoked and gateway auto-load scaffolds both get the head+tail excerpt window:
 # the typed request sits at the tail (auto-load) or behind the instruction marker.
