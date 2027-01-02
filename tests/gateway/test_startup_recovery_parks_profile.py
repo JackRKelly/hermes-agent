@@ -15,18 +15,20 @@ from gateway.config import Platform
 
 
 def _runtime(tmp_path, monkeypatch, failing):
+    from gateway.session import AsyncSessionStore
     from gateway.session_authorities import SessionAuthorities
     launch = (tmp_path / "root").resolve()
     homes = {n: (tmp_path / "profiles" / n).resolve() for n in ("beta", "gamma")}
     for home in (launch, *homes.values()):
         home.mkdir(parents=True)
     registry = SessionAuthorities(launch, multiplexed=True)
+    store = SimpleNamespace(list_sessions=list)
     runner = SimpleNamespace(
         session_authorities=registry, session_control_server=None, _running_agents={},
         config=SimpleNamespace(multiplex_profiles=True, _runtime_profile_homes=tuple(homes.items())),
         session_runtime_descriptor={"served_profiles": []},
         session_ticket_store=SimpleNamespace(profile_ids=frozenset()),
-        session_store=SimpleNamespace(list_sessions=list))
+        session_store=store, async_session_store=AsyncSessionStore(store))
 
     async def no_native_sessions(bindings):
         return {}
