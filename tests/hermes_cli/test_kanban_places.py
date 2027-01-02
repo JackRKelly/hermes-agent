@@ -232,13 +232,27 @@ def test_taken_place_is_not_a_pause(fleet, spawn_fn, monkeypatch):
     assert 'unavailable' not in event and not remote.remote_places(conn).paused
 
 
-def test_log_only_on_change(fleet, spawn_fn, caplog):
-    conn, _ = fleet
-    task = _returning(conn)
-    busy, = _running(conn, 1, 'builder')
-    _event(conn, busy, machine='mac', cwd='/work')
+@pytest.mark.parametrize('hold', ['wait', 'total', 'main', 'profile'])
+def test_log_only_on_change(fleet, spawn_fn, caplog, hold):
+    conn, cfg = fleet
+    if hold == 'wait':
+        task = _returning(conn)
+        busy, = _running(conn, 1, 'builder')
+        _event(conn, busy, machine='mac', cwd='/work')
+    else:
+        if hold == 'total':
+            cfg['max_total'] = 1
+        _running(conn, 1, 'engineering')
+        task = _card(conn, 'local')
+    cap = 1 if hold == 'main' else 16
     with caplog.at_level('INFO', logger='hermes_cli.kanban_db_dispatch_caps'):
-        for _ in range(5):
-            _tick(conn, spawn_fn)
-    assert kb.get_task(conn, task).status == 'ready'
-    assert len([r for r in caplog.records if r.getMessage().startswith('kanban dispatch: main Mac')]) == 1
+        for count in (1, 2):
+            for _ in range(10):
+                _tick(conn, spawn_fn, max_in_progress=cap, max_in_progress_per_profile=1)
+            card = kb.get_task(conn, task)
+            assert card and card.status == 'ready'
+            lines = [m for m in caplog.messages if m.startswith('kanban dispatch: main Mac')]
+            assert len(lines) == count
+            assert f"total {count}/{cfg['max_total']}" in lines[-1]
+            if count == 1:
+                _running(conn, 1, 'other')

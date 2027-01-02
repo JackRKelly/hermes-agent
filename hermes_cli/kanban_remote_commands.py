@@ -172,14 +172,13 @@ class _Places:
                 kb._append_event(self.conn, task, 'remote_wait',
                                  {'reason': f"waiting for a place on {last['machine']}"}, run_id=run)
             self.waits[run] = time.time()
-        self.noted = True
         return True
 
     def _load(self):
-        """Read every candidate card's latest placement and wait start in two queries.
+        """Batch placement history, covered card IDs and wait starts in three queries.
 
         One query per card would make the tick's cost grow with the queue (it runs under the
-        dispatch lock); a fixed pair keeps it flat. Cards not covered fall back to `_previous`.
+        dispatch lock). Cards not covered fall back to `_previous`.
         """
         if self.loaded:
             return

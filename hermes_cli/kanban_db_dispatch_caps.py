@@ -374,12 +374,12 @@ def ready_reservation(conn, review_rows, spawn_budget, per_profile_cap, per_prof
 _LOGGED: dict[str, str] = {}
 
 
-def log_places(result: DispatchResult, places: Optional[_Places], cap: Optional[int]) -> DispatchResult:
-    """Log the per-machine counts when a card waited or started elsewhere and they changed.
+def log_places(result: DispatchResult, places: Optional[_Places], cap: Optional[int], *, held=False) -> DispatchResult:
+    """Log changed per-machine counts on holds and conditional starts.
 
     Unchanged lines are skipped: a card that waits for half an hour would otherwise log every tick.
     """
-    if places and places.noted:
+    if places and (held or places.noted or result.held_cap or result.skipped_per_profile_capped):
         line = places.line(cap)
         if _LOGGED.get(places.path) != line:
             _LOGGED[places.path] = line
@@ -463,6 +463,8 @@ class RowBudget:
                 or (ready and self.ready is not None and self.ready_spawned >= self.ready
                     and row["id"] not in self.fast.urgent)):
             result.held_cap += int(ready)
+            if self.places:  # Legacy held_cap excludes reviews.
+                self.places.noted = True
             return True
         if self._local_hold(row, result):
             return True
@@ -489,6 +491,7 @@ class RowBudget:
         if conditional or (self.places.limit and (full or capped)):
             self.remote_only = self.places.eligible(row)
         if self.places.limit and full and not self.remote_only:
+            self.places.noted = True
             result.held_limit = 'host'
             result.held_cap += int(row['status'] == 'ready')
             return True

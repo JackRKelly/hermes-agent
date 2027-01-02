@@ -2424,7 +2424,7 @@ def _dispatch_once_locked(
     rows = _kbcaps.rows_after_fast_lane(rows, fast)
     if not may_spawn:
         result.held_cap = sum(1 for r in rows if r["status"] == "ready")
-        return _kbcaps.log_places(result, places, max_in_progress)
+        return _kbcaps.log_places(result, places, max_in_progress, held=bool(rows))
     budget = _kbcaps.RowBudget(conn, board, rows, fast, spawn_budget, cpu_tick, per_profile_cap,
                                per_profile_running, places, max_in_progress)
     default_assignee = _resolve_default_assignee(default_assignee)
