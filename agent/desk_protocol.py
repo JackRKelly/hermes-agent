@@ -50,7 +50,7 @@ def refusal(name):
             f"terminal, file, code and vision tools plus the board, memory and skill tools are offered.")
 
 
-_SECRET_KEY = re.compile(r'(token|secret|passw|api[_-]?key|credential|private[_-]?key|auth|bearer)', re.I)
+_SECRET_KEY = re.compile(r'(token|secret|passw|api[_-]?key|credential|private[_-]?key|auth|bearer)', re.IGNORECASE)
 _SECRET_VALUE = re.compile(r'^(sk-|ghp_|gho_|ghs_|github_pat_|xox[abprs]-|Bearer\s|AKIA|eyJ[A-Za-z0-9_-]{20,}\.)')
 
 

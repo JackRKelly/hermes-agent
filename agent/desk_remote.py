@@ -94,10 +94,10 @@ class Remote:
 
 def _install_seams(remote):
     """Route hooks, middleware, desk tools and the refusal list through the desk (decisions 6-8)."""
-    import hermes_cli.middleware as middleware
-    import hermes_cli.plugins as plugins
+    from hermes_cli import middleware
+    from hermes_cli import plugins
     import model_tools
-    import tools.kanban_tools as kanban_tools
+    from tools import kanban_tools
     from agent import inline_tool_executors
 
     def pre_tool_call(tool_name, args, **context):

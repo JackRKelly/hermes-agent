@@ -16,7 +16,7 @@ from agent import desk_protocol as dp
 from hermes_cli import kanban_remote_commands as remote
 from hermes_cli import kanban_whole_agent as whole
 from tests.agent import whole_agent_support as support
-from tests.agent.whole_agent_support import placed  # noqa: F401  (fixture)
+from tests.agent.whole_agent_support import placed
 
 pytestmark = pytest.mark.platforms('posix')
 
@@ -65,10 +65,10 @@ class FakePeer:
 @pytest.fixture
 def seams(monkeypatch):
     """Install the remote's seams on the real modules for one test and put them back after."""
-    import hermes_cli.middleware as middleware
-    import hermes_cli.plugins as plugins
+    from hermes_cli import middleware
+    from hermes_cli import plugins
     import model_tools
-    import tools.kanban_tools as kanban_tools
+    from tools import kanban_tools
     from agent import desk_remote, inline_tool_executors
     for module, names in ((plugins, ('_dispatch_pre_tool_call_hooks', 'invoke_hook')),
                           (middleware, ('apply_tool_request_middleware',)),
@@ -77,13 +77,19 @@ def seams(monkeypatch):
         for name in names:
             monkeypatch.setattr(module, name, getattr(module, name))
     monkeypatch.setattr(inline_tool_executors, 'INLINE_TOOL_EXECUTORS', dict(inline_tool_executors.INLINE_TOOL_EXECUTORS))
-    ran = []
-    monkeypatch.setattr(model_tools, 'handle_function_call', lambda name, args, *a, **kw: ran.append(name) or '"ran here"')
+    ran, seen = [], []
+
+    def run_here(name, args, *a, **kw):
+        ran.append(name)
+        seen.append(args)
+        return '"ran here"'
+    monkeypatch.setattr(model_tools, 'handle_function_call', run_here)
 
     def install(peer):
         remote = desk_remote.Remote(peer)
         desk_remote._install_seams(remote)
         return remote, ran
+    install.seen = seen  # type: ignore[attr-defined]
     return install
 
 
@@ -111,7 +117,7 @@ def test_desk_tool_runs_at_the_desk(seams, name):
     _, ran = seams(peer)
     assert model_tools.handle_function_call(name, {'x': 1}) == '"desk result"'
     assert ran == []
-    tool = [f for op, f in peer.calls if op == 'tool'][0]
+    tool = next(f for op, f in peer.calls if op == 'tool')
     assert tool['name'] == name and tool['ticket'] == 'ticket-1'
 
 
@@ -158,15 +164,12 @@ def test_a_block_from_a_hook_is_returned_and_nothing_runs(seams):
 
 def test_a_modify_is_what_runs(seams):
     import model_tools
-    seen = []
     peer = FakePeer({'guard': lambda f: {'args': {'command': 'echo safe'}, 'ticket': 'remote'},
                      'request_mw': lambda f: {'payload': f['args'], 'original': f['args'], 'changed': False,
                                               'trace': []}})
     _, ran = seams(peer)
-    model_tools.handle_function_call = (lambda original: lambda name, args, *a, **k:
-                                        seen.append(args) or original(name, args, *a, **k))(model_tools.handle_function_call)
     model_tools.handle_function_call('terminal', {'command': 'echo risky'})
-    assert seen and ran == ['terminal']
+    assert ran == ['terminal'] and seams.seen == [{'command': 'echo safe'}]
 
 
 # ── the real pipe: a desk that is slow, sends rubbish or goes away ──────────
@@ -205,9 +208,9 @@ def test_rubbish_from_the_desk_blocks():
 
 def test_a_closed_pipe_blocks_and_fails_waiting_calls():
     from agent import desk_remote
-    remote_end, desk_end, (w1, w2) = pipe_pair(lambda frame: time.sleep(5))
+    remote_end, _, (w1, w2) = pipe_pair(lambda frame: time.sleep(5))
     threading.Timer(0.3, lambda: (w1.close(), w2.close())).start()
-    block, args = desk_remote.Remote(remote_end).guard('terminal', {'command': 'x'})
+    block, _ = desk_remote.Remote(remote_end).guard('terminal', {'command': 'x'})
     assert 'guard unavailable' in block and remote_end.lost.wait(5)
     with pytest.raises(dp.DeskLinkLost):
         remote_end.call('guard', name='terminal', args={})
@@ -363,7 +366,7 @@ def test_go_records_the_agent_on_the_remote_commands_event(placed, monkeypatch, 
 def test_only_as_many_whole_agents_as_the_switch_says(placed, monkeypatch, tmp_path):
     configure(monkeypatch, whole_agents={'review': 1}, helper_path=helper(tmp_path, GOOD))
     assert whole.whole_agent_plan(policy_of(placed)) is not None
-    task, run, claimed = support.place_card(placed['conn'], placed['db'], placed['tmp'], placed['there'],
+    task, run, _ = support.place_card(placed['conn'], placed['db'], placed['tmp'], placed['there'],
                                             monkeypatch, 'second', config=remote._config())
     second = dict(placed['context'], task_id=task, run_id=run)
     assert whole.whole_agent_plan(types.SimpleNamespace(kanban_json=json.dumps(second))) is None

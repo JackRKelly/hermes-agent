@@ -9,7 +9,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_whole_agent import fence_reason
 from tests.agent import whole_agent_support as support
-from tests.agent.whole_agent_support import placed  # noqa: F401  (fixture)
+from tests.agent.whole_agent_support import placed
 
 pytestmark = pytest.mark.platforms('posix')
 
