@@ -120,6 +120,32 @@ def test_stale_tick_cannot_assign_or_drop_a_provider_override(db, home):
     assert kb.get_task(db, tid).model_override is None
 
 
+def test_resume_after_skipped_backstop_requires_a_fresh_claim(db, home, monkeypatch):
+    from hermes_cli import kanban_override_policy as policy
+    from hermes_cli.kanban_db_preclaim import claim_routed
+    from tests.hermes_cli.test_kanban_override_policy import POLICY_EMPTY
+
+    tid = card(db, model_override='some-model', provider_override='venice')
+    (home / 'config.yaml').write_text(POLICY_EMPTY)
+    run_slash('pause')
+    backstop = policy.backstop_override
+
+    def resume_after_skip(*args):
+        result = backstop(*args)
+        assert result is False
+        run_slash('resume')
+        return result
+
+    with monkeypatch.context() as race:
+        race.setattr(policy, 'backstop_override', resume_after_skip)
+        assert claim_routed(db, tid, 'engineering', 'ready', ttl_seconds=None) is None
+    assert kanban_pause.read(db) is None
+    assert kb.get_task(db, tid).status == 'ready'
+    assert kb.get_task(db, tid).provider_override == 'venice'
+    assert claim_routed(db, tid, 'engineering', 'ready', ttl_seconds=None) is not None
+    assert kb.get_task(db, tid).provider_override is None
+
+
 def test_unblock_from_another_process_does_not_start_the_card(db):
     tid = card(db)
     assert kb.schedule_task(db, tid, reason='ci wait')
@@ -243,19 +269,24 @@ def test_stop_running_wins_over_a_claim_that_was_not_spawned_yet(db, monkeypatch
 
 
 def test_pause_and_resume_leave_the_board_as_it_was(db, home):
+    def snapshot():
+        tables = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name!='board_pause'")
+        return {name: [tuple(row) for row in db.execute(f'SELECT * FROM "{name}"')] for (name,) in tables}
+
     kb.create_task(db, title='unassigned')
     (home / 'config.yaml').write_text('kanban:\n  max_in_progress: 3\n  max_in_progress_per_profile: 1\n')
     for n in range(4):
         card(db, priority=n)
     kb.schedule_task(db, card(db), reason='wait')
     config = (home / 'config.yaml').read_bytes()
-    before = (rows(db), [tuple(r) for r in db.execute('SELECT * FROM task_events ORDER BY id')])
+    before = snapshot()
     run_slash('pause --reason "new Mac work" --intake off')
     run_slash('pause --keep-replies')
     assert tick(db, default_assignee='engineering') == []
     assert not dispatch.dispatch_once(db, dry_run=True, default_assignee='engineering').auto_assigned_default
+    assert snapshot() == before
     run_slash('resume')
-    assert (rows(db), [tuple(r) for r in db.execute('SELECT * FROM task_events ORDER BY id')]) == before
+    assert snapshot() == before
     assert (home / 'config.yaml').read_bytes() == config
     assert state()['paused'] is False
 
@@ -322,17 +353,18 @@ def test_sign_and_health_show_the_pause(db):
     assert not run_slash('list').startswith('PAUSED')
 
 
-def _job(home, name, *, enabled=True):
+def _job(home, name, *, enabled=True, job_id=None):
     with jobs.use_cron_store(home):
         job = jobs.create_job(prompt=name, name=name, schedule='every 1h', model='fixture', deliver='local')
         stored = jobs.load_jobs()
         row = next(r for r in stored if r['id'] == job['id'])
+        row['id'] = job_id or job['id']
         row['next_run_at'] = (jobs._hermes_now() - jobs.timedelta(seconds=30)).isoformat()
         row['enabled'] = enabled
         if not enabled:
             row['state'] = 'paused'
         jobs.save_jobs(stored)
-    return job['id']
+    return row['id']
 
 
 def _due(home):
@@ -348,7 +380,7 @@ def test_intake_off_holds_listed_jobs_in_every_store(db, home):
     reply, off = _job(home, 'reply'), _job(home, 'off', enabled=False)
     _job(home, 'plain')
     (home / 'config.yaml').write_text(
-        f'kanban:\n  pause:\n    intake_jobs: [{intake}, {in_profile}, {off}]\n    reply_jobs: [{reply}]\n')
+        f'kanban:\n  pause:\n    intake_jobs: ["{intake}", "{in_profile}", "{off}"]\n    reply_jobs: ["{reply}"]\n')
     run_slash('pause')  # intake on: cards are recorded, the jobs keep running
     assert _due(home) == {'intake', 'reply', 'plain'}
     run_slash('pause --intake off')
@@ -368,9 +400,27 @@ def test_intake_off_holds_listed_jobs_in_every_store(db, home):
         assert next(j for j in jobs.load_jobs() if j['id'] == off)['enabled'] is False  # never switched on
 
 
+def test_numeric_job_ids_in_yaml_hold_only_the_listed_jobs(db, home):
+    intake = _job(home, 'intake', job_id='574609305955')
+    reply = _job(home, 'reply', job_id='012345670123')
+    off = _job(home, 'off', enabled=False, job_id='001234567890')
+    _job(home, 'plain', job_id='574609305956')
+    (home / 'config.yaml').write_text(
+        f'kanban:\n  pause:\n    intake_jobs: [{intake}, "{off}"]\n    reply_jobs: [{reply}]\n')
+    run_slash('pause --intake off')
+    assert _due(home) == {'plain'}
+    current = state()
+    assert {j['id'] for j in current['jobs_held']} == {intake, reply}
+    assert [j['id'] for j in current['jobs_off']] == [off]
+    run_slash('pause --keep-replies')
+    assert _due(home) == {'plain', 'reply'}
+    run_slash('resume')
+    assert _due(home) == {'intake', 'plain', 'reply'}
+
+
 def test_unreadable_pause_state_lets_the_jobs_run(db, home, monkeypatch):
     intake = _job(home, 'intake')
-    (home / 'config.yaml').write_text(f'kanban:\n  pause:\n    intake_jobs: [{intake}]\n')
+    (home / 'config.yaml').write_text(f'kanban:\n  pause:\n    intake_jobs: ["{intake}"]\n')
     run_slash('pause --intake off')
     assert _due(home) == set()
 

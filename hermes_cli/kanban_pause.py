@@ -196,12 +196,20 @@ def _start(conn, ids):
     return int(any(outcomes.values()))
 
 
+def _job_id(value):
+    # Cron generates 12-character IDs. YAML 1.1 reads 0 + 11 octal digits
+    # as an integer smaller than any 12-digit decimal. Restore the lost zeros.
+    if type(value) is int and 0 <= value < 8**11:
+        return f'{value:012o}'
+    return str(value)
+
+
 def _job_sets(state):
     from hermes_cli.config_effective import load_user_config_effective
     from hermes_constants import get_default_hermes_root
     config = load_user_config_effective(get_default_hermes_root() / 'config.yaml') or {}
     pause = (config.get('kanban') or {}).get('pause') or {}
-    intake, replies = (set(pause.get(key) or []) for key in ('intake_jobs', 'reply_jobs'))
+    intake, replies = ({_job_id(v) for v in pause.get(key) or []} for key in ('intake_jobs', 'reply_jobs'))
     all_jobs = intake | replies
     if not state or state.intake == 'on':
         return all_jobs, set()
