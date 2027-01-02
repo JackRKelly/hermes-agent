@@ -87,7 +87,8 @@ class PromptAgent:
 class Desk:
     """The handlers for the remote agent's calls, each run with the card's policy scope bound."""
 
-    def __init__(self, frame, policy, store, peer_box):
+    def __init__(self, frame, policy, store, peer_box, *, commands_at_desk=False):
+        self.commands_at_desk = commands_at_desk
         self.frame, self.policy, self.store = frame, policy, store
         self.peer_box = peer_box
         self.tickets = {}
@@ -116,9 +117,16 @@ class Desk:
         from model_tools import get_tool_definitions
         tools = get_tool_definitions(enabled_toolsets=list(self.policy.toolsets), quiet_mode=True,
                                      skip_tool_search_assembly=True)
-        return [t for t in tools if dp.tool_route(t['function']['name']) == 'desk']
+        if self.commands_at_desk:
+            # Include the session's bridge schemas as well as its concrete deferred tools.
+            assembled = get_tool_definitions(enabled_toolsets=list(self.policy.toolsets), quiet_mode=True)
+            names = {t['function']['name'] for t in tools}
+            tools = tools + [t for t in assembled if t['function']['name'] not in names]
+        return [t for t in tools if dp.tool_route(t['function']['name'], self.commands_at_desk) == 'desk']
 
     def op_command_env(self, frame):
+        if self.commands_at_desk:
+            return {}
         # As in SSHEnvironment, look up just the configured read-only credential for each spawn.
         from tools.environments.remote_common import load_hermes_env_vars, resolve_passthrough_env
         name = json.loads(self.policy.terminal_json).get('TERMINAL_SSH_TOKEN_NAME')
@@ -132,12 +140,15 @@ class Desk:
         from hermes_cli.plugins import _dispatch_pre_tool_call_hooks
         from tools.terminal_scope import hook_runs_locally
         name, args = frame['name'], frame['args']
+        route = dp.tool_route(name, self.commands_at_desk)
+        if self.commands_at_desk and not route:
+            return {'blocked': dp.refusal(name, True)}
         block, modified = _dispatch_pre_tool_call_hooks(name, args, **frame['context'])
         if block is not None:
             return {'blocked': block}
         final = modified if modified is not None else args
         reply = {'args': dp.jsonable(final), 'ticket': 'remote'}
-        if dp.tool_route(name) == 'desk' or (name == 'terminal' and hook_runs_locally(final)):
+        if route == 'desk' or (name == 'terminal' and hook_runs_locally(final)):
             # A hook sent this command to the main Mac: the remote gets a one-use ticket, never the route.
             ticket = uuid.uuid4().hex
             with self.lock:
@@ -170,13 +181,38 @@ class Desk:
                 raise ValueError('unknown ticket')
             args = held[1]
         else:
-            raise ValueError(dp.refusal(name))
+            raise ValueError(dp.refusal(name, self.commands_at_desk))
+        if self.commands_at_desk and name == 'tool_call':
+            return self._bridge(args, frame.get('kwargs', {}))
         if name in ('memory', 'session_search'):
             return self._inline(name, args)
         import model_tools
         logger.info('desk ran %s', name)
         return model_tools.handle_function_call(name, args, skip_pre_tool_call_hook=True,
                                                 skip_tool_request_middleware=True, **frame.get('kwargs', {}))
+
+    def _bridge(self, args, kwargs):
+        """The wrapper's ticket never authorizes the underlying action. Resolve scope and guard it afresh."""
+        import model_tools
+        from hermes_cli.middleware import apply_tool_request_middleware
+        from tools.tool_search import normalize_tool_call_entries
+        entries, error = normalize_tool_call_entries(args)
+        if error:
+            return json.dumps({'error': error})
+        for entry in entries:
+            if not dp.tool_route(entry['name'], True):
+                return json.dumps({'error': dp.refusal(entry['name'], True)})
+        result, target = model_tools._dispatch_bridge_tool('tool_call', args, list(self.policy.toolsets), None)
+        if not target:
+            return result
+        name, payload = target
+        context = {k: kwargs[k] for k in ('task_id', 'session_id', 'turn_id', 'tool_call_id', 'api_request_id')
+                   if k in kwargs}
+        payload = apply_tool_request_middleware(name, payload, **context).payload
+        grant = self.op_guard(dict(name=name, args=payload, context=context))
+        if 'blocked' in grant:
+            return json.dumps({'error': grant['blocked']})
+        return self.op_tool(dict(name=name, args=payload, ticket=grant['ticket'], kwargs=kwargs))
 
     def _inline(self, name, args):
         """``memory`` and ``session_search`` read the main Mac's own stores."""
@@ -241,7 +277,7 @@ def remote_bootstrap(frame, plan, policy, secrets):
            'HERMES_SESSION_SOURCE': 'kanban', 'HERMES_KANBAN_WORKSPACE': plan['cwd']})
     secrets = {k: secrets[k] for k in dp.SECRET_NAMES if k in secrets}
     return {'frame': sent, 'cwd': plan['cwd'], 'home': plan['home'], 'env': env, 'secrets': secrets,
-            'silence_limit_s': dp.SILENCE_LIMIT_S}
+            'silence_limit_s': dp.SILENCE_LIMIT_S, 'commands_at_desk': plan.get('commands_at_desk') is True}
 
 
 def claude_token(policy):
@@ -320,7 +356,7 @@ def execute_desk(frame, channel, plan):
     try:
         with policy_scope(policy):
             scoped = contextvars.copy_context()
-            desk = Desk(frame, policy, store, None)
+            desk = Desk(frame, policy, store, None, commands_at_desk=plan.get('commands_at_desk') is True)
             remote = RemoteProcess(ssh_command(plan, json.loads(policy.terminal_json)))
             write_fence(context['task_id'], context['run_id'], plan['machine'])
             peer, link = start_link(remote, desk, scoped, channel, frame, plan, policy, context)

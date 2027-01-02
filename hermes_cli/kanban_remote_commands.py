@@ -17,6 +17,7 @@ from pathlib import Path
 from hermes_cli import kanban_db as kb
 from hermes_cli.config_effective import load_user_config_effective
 from hermes_cli.kanban_db_connect import connect_closing
+from hermes_cli import kanban_desk_placement as desk
 from hermes_constants import get_default_hermes_root
 
 
@@ -120,8 +121,12 @@ def _invalid_total():
 class _Places:
     """One tick's estimate. Only the submitter makes a binding reservation."""
 
-    def __init__(self, conn, cfg, board=None):
+    def __init__(self, conn, cfg, board=None, *, binding=False):
         self.conn, self.cfg = conn, cfg
+        self.binding = binding
+        self.desk = desk.profiles(cfg)
+        self.desk_running = 0
+        self.agents, self.ready = Counter(), {}
         self.limit = cfg.get('max_total')
         if 'max_total' in cfg and (type(self.limit) is not int or self.limit < 1):
             _invalid_total()
@@ -170,14 +175,17 @@ class _Places:
             self.total += 1
             data = json.loads(payload) if payload else {}
             name = data.get('machine')
-            if not payload:
+            if not payload and not self.binding:
                 pending.append((task, profile, marked))
             # A reservation can fall back until a receipt arrives, unless marked.
-            placed = marked or (name and data.get('cwd'))
+            placed = marked or (name and (data.get('cwd') or data.get('commands_at_desk')))
+            if data.get('agent') == 'there':
+                self.agents[name, profile] += 1
+                self.desk_running += int(data.get('commands_at_desk') is True)
             if name:
                 self._count(name, profile, placed)
             if placed:
-                if conn is self.conn and profile in self.cfg['profiles']:
+                if conn is self.conn and (profile in self.cfg['profiles'] or profile in self.desk):
                     self.remote[profile] += 1
             else:
                 self.main += 1
@@ -205,7 +213,7 @@ class _Places:
         return ', '.join([*parts, f'total {self.total}/{self.limit or cap or "-"}'])
 
     def waiting(self, task, profile, dry_run):
-        if profile not in self.cfg['profiles']:
+        if profile in self.desk or profile not in self.cfg['profiles']:
             return False
         last, run = self._last(task, profile)
         if not last.get('keeps_work'):
@@ -279,6 +287,8 @@ class _Places:
 
     def eligible(self, row):
         """Check estimated room, including pending runs that have no placement yet."""
+        if row['assignee'] in self.desk:
+            return desk.candidate(self, row['id'], row['assignee']) is not None
         if row['assignee'] not in self.cfg['profiles']:
             return False
         try:
@@ -298,6 +308,8 @@ class _Places:
     def marker(self, task, profile):
         """Freeze the tick's restrictions for pending estimates and the submitter."""
         marker = {'paused': list(self.paused)} if self.paused else {}
+        if profile in self.desk:
+            return dict(marker, commands_at_desk=True)
         last, run = self._last(task, profile)
         if self.helper is not None:
             marker['helper_digest'] = self.helper
@@ -334,6 +346,11 @@ class _Places:
 
     def started(self, task, profile, marked=False, conn=None, marker=None):
         """Charge a pending start now so later rows cannot reuse its place this tick."""
+        if profile in self.desk:
+            if marked and (machine := desk.choice(self, profile)):
+                self._count(machine['name'], profile, True)
+                self.agents[machine['name'], profile] += 1
+            return
         if profile in self.cfg['profiles']:
             try:
                 last, _ = _previous(conn, task, profile) if conn else self._last(task, profile)
@@ -346,13 +363,17 @@ class _Places:
                 self._count(machine['name'], profile, marked)
 
 
-def remote_places(conn, board=None):
+def remote_places(conn, board=None, *, binding=False):
     """Estimate once per pressured board, counting unplaced runs and failing closed on config errors."""
     try:
         cfg = _config()
+        if desk.profiles(cfg) and 'profiles' not in cfg:
+            cfg = dict(cfg, profiles=[])
         if cfg.get('enabled') is not True or not isinstance(cfg['profiles'], list) or not isinstance(cfg['machines'], list):
             return None
-        fields = [*cfg['profiles'], cfg['prepare'], cfg['github_token_env']]
+        fields = list(cfg['profiles'])
+        if fields or not desk.profiles(cfg):
+            fields.extend([cfg['prepare'], cfg['github_token_env']])
         if cfg.get('workspaces') is not None:
             if not isinstance(cfg['workspaces'], list):
                 return None
@@ -368,7 +389,7 @@ def remote_places(conn, board=None):
         if not all(isinstance(s, str) and s.strip() for s in fields):
             return None
         from hermes_cli import kanban_db_dispatch as dispatch
-        places = _Places(conn, cfg, board)
+        places = _Places(conn, cfg, board, binding=binding)
         dispatch.count_running_tasks_other_boards(board, count=places._read)
         return places
     except (Exception, SystemExit):  # health: allow BLE001 -- unreadable config cannot lift the hold
@@ -560,7 +581,7 @@ def _place(params, db):
         marked = bool(marker)
         previous, last_run = _run_history(conn, task, run)
         if last_run == run:
-            if marked and 'cwd' not in previous:
+            if marked and 'cwd' not in previous and not previous.get('commands_at_desk'):
                 return _stop(conn, params, 'no prepared remote place', marked=True)
             return not previous.get('keeps_work') or 'cwd' in previous
         optional = not marked and not previous.get('keeps_work')
@@ -568,9 +589,12 @@ def _place(params, db):
             if optional:
                 conn.execute('PRAGMA busy_timeout=50')
             cfg = _config()
+            profile = os.environ.get('HERMES_PROFILE')
+            restrictions = json.loads(marker[0] or '{}') if marker else {}
+            if profile in desk.profiles(cfg) or restrictions.get('commands_at_desk'):
+                return desk.place(conn, params, cfg, profile, marked, previous)
             for machine in cfg.get('machines', []):
                 _validate_profile_limits(machine)
-            restrictions = json.loads(marker[0] or '{}') if marker else {}
             deadline = time.monotonic() + float(cfg.get('prepare_timeout_seconds', 90))
             placement, optional_start = _try_machines(conn, cfg, task, run, previous, deadline, restrictions)
             if not placement:
@@ -600,7 +624,7 @@ def bind_remote(conn, context, policy):
         return
     remote = json.loads(row[0])
     try:
-        if remote['machine'] is None:
+        if remote['machine'] is None or remote.get('commands_at_desk'):
             return
         terminal = json.loads(policy['terminal_json'])
         terminal.update(TERMINAL_ENV='ssh', TERMINAL_SSH_HOST=remote['host'], TERMINAL_SSH_USER=remote['user'],

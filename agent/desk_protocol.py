@@ -25,6 +25,7 @@ REMOTE_TOOLS = frozenset({'terminal', 'process_manage', 'read_file', 'write_file
 # Tools that run at the desk with today's code (they need the board, memory, skills or session history).
 DESK_TOOLS = frozenset({'notify_jack', 'memory', 'session_search', 'skill_view', 'skills_list', 'skill_manage'})
 DESK_TOOL_PREFIXES = ('kanban_', 'action_item_')
+DESK_EXTRAS = frozenset({'web_search', 'web_extract', 'tool_search', 'tool_describe', 'tool_call', 'browser_exec'})
 
 # The only secret names a run may send, and only through the SSH pipe.
 SECRET_NAMES = ('CLAUDE_CODE_OAUTH_TOKEN',)
@@ -36,8 +37,10 @@ class DeskLinkLost(RuntimeError):
     """The pipe to the desk closed or went silent: nothing may run on a guess."""
 
 
-def tool_route(name):
+def tool_route(name, commands_at_desk=False):
     """``'remote'``, ``'desk'`` or None (refused). An allow-list: a tool on no list never runs."""
+    if commands_at_desk and (name in REMOTE_TOOLS or name in DESK_EXTRAS):
+        return 'desk'
     if name in REMOTE_TOOLS:
         return 'remote'
     if name in DESK_TOOLS or (isinstance(name, str) and name.startswith(DESK_TOOL_PREFIXES)):
@@ -45,7 +48,9 @@ def tool_route(name):
     return None
 
 
-def refusal(name):
+def refusal(name, commands_at_desk=False):
+    if commands_at_desk:
+        return f"Tool '{name}' is unavailable. Comment and hand the card back with [main-mac-only]."
     return (f"Tool '{name}' is not available in this run: the agent runs on another machine and only the "
             f"terminal, file, code and vision tools plus the board, memory and skill tools are offered.")
 

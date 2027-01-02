@@ -192,14 +192,46 @@ def pipe_pair(on_call, *, remote_call=None):
     return remote_end, desk_end, ends
 
 
-def test_slow_guard_answer_blocks(monkeypatch):
+@pytest.mark.parametrize('at_desk', [False, True])
+def test_slow_guard_answer_blocks(monkeypatch, at_desk):
     from agent import desk_remote
     monkeypatch.setattr(dp, 'GUARD_TIMEOUT_S', 0.5)
     release = threading.Event()
     remote_end, _, _ = pipe_pair(lambda frame: release.wait(5) and {'args': frame['args'], 'ticket': 'remote'})
-    block, args = desk_remote.Remote(remote_end).guard('terminal', {'command': 'x'})
+    block, args = desk_remote.Remote(remote_end, at_desk).guard('terminal', {'command': 'x'})
     release.set()
     assert 'guard unavailable' in block and args is None
+
+
+def test_desk_only_bridge_guard_and_ticket(monkeypatch):
+    from types import SimpleNamespace
+    from agent.desk_worker import Desk
+    from hermes_cli import plugins
+    import model_tools
+    desk = Desk({}, SimpleNamespace(toolsets=['terminal']), None, None, commands_at_desk=True)
+    seen = []
+
+    def guard(name, args, **kw):
+        seen.append(name)
+        return ('not allowed' if name == 'process_manage' else None), None
+
+    def call(target):
+        args = {'calls': [{'name': target, 'arguments': {'action': 'list'}}]}
+        grant = desk.op_guard(dict(name='tool_call', args=args, context={}))
+        frame = dict(grant, name='tool_call')
+        result = desk.op_tool(frame)
+        with pytest.raises(ValueError, match='unknown ticket'):
+            desk.op_tool(frame)
+        return result
+
+    monkeypatch.setattr(plugins, '_dispatch_pre_tool_call_hooks', guard)
+    monkeypatch.setattr(model_tools, 'handle_function_call', lambda *a, **k: pytest.fail('blocked tool ran'))
+    assert 'not allowed' in call('process_manage')
+    assert seen == ['tool_call', 'process_manage'] and not desk.tickets
+    for name in ('delegate_task', 'computer_use', 'unlisted'):
+        result = call(name)
+        assert name in result and '[main-mac-only]' in result
+    assert desk.op_command_env({}) == {}
 
 
 def test_rubbish_from_the_desk_blocks():
