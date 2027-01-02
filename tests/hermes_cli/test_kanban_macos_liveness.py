@@ -6,7 +6,7 @@ import sys
 import psutil
 import pytest
 
-from hermes_cli.kanban_db_dispatch import _pid_alive, _process_fingerprint, _worker_alive
+from hermes_cli.kanban_db_dispatch import _darwin_pid_alive, _pid_alive, _process_fingerprint, _worker_alive
 from tests.waiting import wait_until
 
 
@@ -25,6 +25,8 @@ def test_pid_alive_without_ps(monkeypatch):
         # Don't poll or wait until we've observed the unreaped child.
         process = psutil.Process(child.pid)
         wait_until(lambda: process.status() == psutil.STATUS_ZOMBIE, timeout=5)
+        # The gateway can reject a zombie before _pid_alive reaches the Darwin probe.
+        assert not _darwin_pid_alive(child.pid)
         assert not _pid_alive(child.pid)
         child.wait()
         assert not _pid_alive(child.pid)
@@ -46,4 +48,5 @@ def test_pid_alive_falls_back_to_ps(monkeypatch, missing):
     pid = os.getpid()
     assert _pid_alive(pid)
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, "Z+"))
+    assert not _darwin_pid_alive(pid)
     assert not _pid_alive(pid)
